@@ -1,0 +1,771 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use tracing::info;
+
+use bazel_delta::bazel::{BazelQueryOptions, QueryMode, discover_default_seeds, query_build_graph};
+use bazel_delta::bzlmod::build_external_pushdown_query;
+use bazel_delta::git;
+use bazel_delta::graph::{NodeId, TargetKind};
+use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
+use bazel_delta::label::parse_label;
+use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, diff_snapshots};
+
+#[derive(Parser)]
+#[command(
+    name = "bazel-delta",
+    version,
+    about = "Absurdly fast Bazel 8 & 9 target determinator and bazel-diff alternative"
+)]
+struct Cli {
+    /// Enable verbose logging (`-v` for info, `-vv` for debug).
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Binary,
+    Json,
+}
+
+impl From<FormatArg> for SnapshotFormat {
+    fn from(v: FormatArg) -> Self {
+        match v {
+            FormatArg::Binary => SnapshotFormat::Binary,
+            FormatArg::Json => SnapshotFormat::Json,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CacheKeyKind {
+    Snapshot,
+    Stat,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Generate BLAKE3 Merkle-DAG target hashes for the current workspace state.
+    GenerateHashes {
+        /// Output snapshot file path.
+        output: PathBuf,
+
+        /// Path to the Bazel workspace root.
+        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+        workspace_path: PathBuf,
+
+        /// Path to the bazel binary.
+        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+        bazel_path: String,
+
+        /// Bazel query expression to hash.
+        #[arg(short = 'q', long, default_value = "//...:*")]
+        query: String,
+
+        /// Use `bazel cquery` (configuration & platform-aware `select()` resolution).
+        #[arg(long)]
+        cquery: bool,
+
+        /// Target platform label for `--cquery` (passed as `--platforms=<label>`).
+        #[arg(long)]
+        platforms: Option<String>,
+
+        /// Optional `--universe_scope` for `--cquery`.
+        #[arg(long = "universe-scope")]
+        universe_scope: Option<String>,
+
+        /// Optional path to persistent `(mtime, size, ino)` file hash cache.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+
+        /// Output snapshot format (`binary` is zstd-compressed BDLT; `json` is bazel-diff compatible).
+        #[arg(long, value_enum, default_value_t = FormatArg::Binary)]
+        format: FormatArg,
+
+        /// Additional seed files whose changes invalidate all targets.
+        #[arg(long = "seed-filepaths", value_delimiter = ',')]
+        seed_filepaths: Vec<PathBuf>,
+
+        /// Disable automatic inclusion of MODULE.bazel / MODULE.bazel.lock / .bazelrc as seed files.
+        #[arg(long)]
+        no_default_seeds: bool,
+
+        /// Include non-rule targets (source files, generated files, etc.) in the snapshot.
+        #[arg(long)]
+        include_all_targets: bool,
+
+        /// Pass `--keep_going` to `bazel query`.
+        #[arg(long)]
+        keep_going: bool,
+
+        /// Pass `--noimplicit_deps` to `bazel query`.
+        #[arg(long)]
+        noimplicit_deps: bool,
+
+        /// Optional HTTP(S) PUT URL to automatically upload the generated snapshot
+        /// (also configurable via `BAZEL_DELTA_UPLOAD_URL`).
+        #[arg(long = "upload-url", env = "BAZEL_DELTA_UPLOAD_URL")]
+        upload_url: Option<String>,
+
+        /// Skip automatic snapshot upload even if `BAZEL_DELTA_UPLOAD_URL` is set.
+        #[arg(long)]
+        no_upload: bool,
+
+        /// Extra Bazel startup flags.
+        #[arg(long = "bazelStartupOptions", value_delimiter = ' ')]
+        startup_flags: Vec<String>,
+
+        /// Extra Bazel query command flags.
+        #[arg(long = "bazelCommandOptions", value_delimiter = ' ')]
+        command_flags: Vec<String>,
+    },
+
+    /// Compute impacted targets by diffing two hash snapshots.
+    GetImpactedTargets {
+        /// Starting (baseline) hash snapshot file.
+        #[arg(short = 's', long = "startingHashes")]
+        starting_hashes: PathBuf,
+
+        /// Final (target) hash snapshot file.
+        #[arg(short = 'f', long = "finalHashes")]
+        final_hashes: PathBuf,
+
+        /// Optional output file (prints to stdout if omitted).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+
+        /// Filter by rule class (supports leading/trailing `*`, e.g. `*_test`).
+        #[arg(long = "rule-class", value_delimiter = ',')]
+        rule_classes: Vec<String>,
+
+        /// Only include targets with at least one of these tags.
+        #[arg(long = "include-tag", value_delimiter = ',')]
+        include_tags: Vec<String>,
+
+        /// Exclude targets with any of these tags (e.g. `manual`).
+        #[arg(long = "exclude-tag", value_delimiter = ',')]
+        exclude_tags: Vec<String>,
+
+        /// Include targets tagged `manual` (excluded by default to match Bazel `//...` semantics).
+        #[arg(long)]
+        include_manual: bool,
+
+        /// Output as JSON object (`{ "added": [...], "modified": [...], "removed": [...] }`).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fast single-query reverse-dependency target determinator from changed files or a git ref.
+    Rdeps {
+        /// Path to the Bazel workspace root.
+        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+        workspace_path: PathBuf,
+
+        /// Path to the bazel binary.
+        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+        bazel_path: String,
+
+        /// Bazel query expression for the target universe.
+        #[arg(short = 'q', long, default_value = "//...")]
+        query: String,
+
+        /// Explicit workspace-relative changed file paths.
+        #[arg(long = "changed-files", value_delimiter = ',')]
+        changed_files: Vec<String>,
+
+        /// Git base ref to diff against (e.g. `origin/main` or `HEAD~1`).
+        #[arg(long = "git-base")]
+        git_base: Option<String>,
+
+        /// Optional git head ref (defaults to working tree if omitted).
+        #[arg(long = "git-head")]
+        git_head: Option<String>,
+
+        /// Exclude targets with any of these tags.
+        #[arg(long = "exclude-tag", value_delimiter = ',')]
+        exclude_tags: Vec<String>,
+    },
+
+    /// Git-aware PR target determinator: diffs HEAD (or working tree) against `--base <ref>`,
+    /// narrows changed files + changed `MODULE.bazel.lock` external repos, and returns impacted targets.
+    Diff {
+        /// Git base ref to diff against (e.g. `origin/main` or `HEAD~1`).
+        /// Auto-inferred from `GITHUB_BASE_REF` when `--gha` is set.
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Optional git head ref (defaults to working tree, or `HEAD` when `--gha` is set).
+        #[arg(long)]
+        head: Option<String>,
+
+        /// GitHub Actions mode: auto-infer `--base`/`--head` from GitHub Actions env vars.
+        #[arg(long)]
+        gha: bool,
+
+        /// Path to the Bazel workspace root.
+        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+        workspace_path: PathBuf,
+
+        /// Path to the bazel binary.
+        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+        bazel_path: String,
+
+        /// Bazel query expression for the target universe.
+        #[arg(short = 'q', long, default_value = "//...:*")]
+        query: String,
+
+        /// Use `bazel cquery` (configuration & platform-aware `select()` resolution).
+        #[arg(long)]
+        cquery: bool,
+
+        /// Target platform label for `--cquery`.
+        #[arg(long)]
+        platforms: Option<String>,
+
+        /// Filter by rule class (supports leading/trailing `*`, e.g. `*_test`).
+        #[arg(long = "rule-class", value_delimiter = ',')]
+        rule_classes: Vec<String>,
+
+        /// Exclude targets with any of these tags (e.g. `manual`).
+        #[arg(long = "exclude-tag", value_delimiter = ',')]
+        exclude_tags: Vec<String>,
+
+        /// Optional base snapshot path or HTTP(S) URL loaded concurrently while Bazel runs.
+        #[arg(long = "base-snapshot")]
+        base_snapshot: Option<String>,
+
+        /// Include targets tagged `manual` (excluded by default to match Bazel `//...` semantics).
+        #[arg(long)]
+        include_manual: bool,
+
+        /// Output structured JSON (`changed_files`, `changed_external_repos`, `impacted_targets`).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print a deterministic, self-versioning CI cache key for snapshots or stat caches.
+    CacheKey {
+        /// Cache kind (`snapshot` or `stat`).
+        #[arg(long, value_enum, default_value_t = CacheKeyKind::Snapshot)]
+        kind: CacheKeyKind,
+
+        /// Platform label or slug (e.g. `//:linux_x86_64` or `linux-x86_64`).
+        #[arg(long, default_value = "default")]
+        platform: String,
+
+        /// Git commit SHA or ref to embed in the key (auto-inferred from `GITHUB_SHA` when `--gha` is set).
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+
+        /// GitHub Actions mode: auto-infer `--ref` from `GITHUB_SHA`.
+        #[arg(long)]
+        gha: bool,
+    },
+
+    /// Inspect metadata and statistics of a hash snapshot file.
+    Inspect {
+        /// Snapshot file path.
+        snapshot: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let filter = match cli.verbose {
+        0 => "warn",
+        1 => "info",
+        _ => "debug",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
+    match cli.command {
+        Commands::GenerateHashes {
+            output,
+            workspace_path,
+            bazel_path,
+            query,
+            cquery,
+            platforms,
+            universe_scope,
+            cache,
+            format,
+            mut seed_filepaths,
+            no_default_seeds,
+            include_all_targets,
+            keep_going,
+            noimplicit_deps,
+            upload_url,
+            no_upload,
+            startup_flags,
+            command_flags,
+        } => {
+            let t0 = Instant::now();
+            if !no_default_seeds {
+                seed_filepaths.extend(discover_default_seeds(&workspace_path));
+            }
+            let opts = BazelQueryOptions {
+                bazel_bin: bazel_path,
+                workspace_path: workspace_path.clone(),
+                query_expression: query,
+                mode: if cquery {
+                    QueryMode::Cquery
+                } else {
+                    QueryMode::Query
+                },
+                platforms,
+                universe_scope,
+                startup_flags,
+                command_flags,
+                keep_going,
+                noimplicit_deps,
+            };
+            let graph = query_build_graph(&opts)?;
+            let hashes = compute_graph_hashes(
+                &graph,
+                &HashConfig {
+                    seed_filepaths,
+                    workspace_root: Some(workspace_path),
+                    bzlmod_digests: None,
+                    cache_path: cache,
+                },
+            )?;
+            let snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
+            snapshot
+                .write_to_path(&output, format.into())
+                .with_context(|| format!("failed to write snapshot to {}", output.display()))?;
+
+            info!(
+                targets = snapshot.entries.len(),
+                files_hashed = hashes.files_hashed,
+                files_cached = hashes.files_cached,
+                elapsed_ms = t0.elapsed().as_millis(),
+                "wrote target hash snapshot"
+            );
+
+            if !no_upload {
+                if let Some(url) = upload_url {
+                    upload_snapshot_to_url(&output, &url)?;
+                    info!(url = %url, "uploaded target hash snapshot");
+                }
+            }
+        }
+
+        Commands::GetImpactedTargets {
+            starting_hashes,
+            final_hashes,
+            output,
+            rule_classes,
+            include_tags,
+            mut exclude_tags,
+            include_manual,
+            json,
+        } => {
+            if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
+                exclude_tags.push("manual".to_string());
+            }
+            let t0 = Instant::now();
+            let s1 = Snapshot::read_from_path(&starting_hashes)
+                .with_context(|| format!("failed to read {}", starting_hashes.display()))?;
+            let s2 = Snapshot::read_from_path(&final_hashes)
+                .with_context(|| format!("failed to read {}", final_hashes.display()))?;
+
+            let filter = DiffFilter {
+                target_kinds: vec![TargetKind::Rule],
+                rule_classes,
+                include_tags,
+                exclude_tags,
+            };
+            let diff = diff_snapshots(&s1, &s2, &filter);
+            info!(
+                added = diff.added.len(),
+                modified = diff.modified.len(),
+                removed = diff.removed.len(),
+                elapsed_ms = t0.elapsed().as_millis(),
+                "computed impacted targets"
+            );
+
+            let rendered = if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "added": diff.added,
+                    "modified": diff.modified,
+                    "removed": diff.removed,
+                }))?
+            } else {
+                diff.impacted().join("\n")
+            };
+
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, format!("{rendered}\n"))?;
+            } else if !rendered.is_empty() {
+                println!("{rendered}");
+            }
+        }
+
+        Commands::Rdeps {
+            workspace_path,
+            bazel_path,
+            query,
+            mut changed_files,
+            git_base,
+            git_head,
+            exclude_tags,
+        } => {
+            if let Some(base) = git_base {
+                changed_files.extend(git::changed_files(
+                    &workspace_path,
+                    &base,
+                    git_head.as_deref(),
+                )?);
+            }
+            let opts = BazelQueryOptions {
+                bazel_bin: bazel_path,
+                workspace_path,
+                query_expression: query,
+                ..Default::default()
+            };
+            let graph = query_build_graph(&opts)?;
+            let mut seed_nodes = Vec::new();
+            for f in &changed_files {
+                let norm = f.replace('\\', "/");
+                if let Some(&id) = graph.path_to_source_node.get(&norm) {
+                    seed_nodes.push(id);
+                }
+            }
+            let impacted = graph.reverse_deps(&seed_nodes);
+            let mut labels: Vec<&str> = impacted
+                .into_iter()
+                .filter_map(|id| {
+                    let node = &graph.nodes[id.0 as usize];
+                    if node.kind != TargetKind::Rule {
+                        return None;
+                    }
+                    if !exclude_tags.is_empty()
+                        && node
+                            .tags
+                            .iter()
+                            .any(|&t| exclude_tags.iter().any(|ex| ex == graph.interner.resolve(t)))
+                    {
+                        return None;
+                    }
+                    Some(graph.label_of(id))
+                })
+                .collect();
+            labels.sort_unstable();
+            for l in labels {
+                println!("{l}");
+            }
+        }
+
+        Commands::Diff {
+            base,
+            head,
+            gha,
+            workspace_path,
+            bazel_path,
+            query,
+            cquery,
+            platforms,
+            rule_classes,
+            mut exclude_tags,
+            base_snapshot,
+            include_manual,
+            json,
+        } => {
+            if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
+                exclude_tags.push("manual".to_string());
+            }
+            let base = match base {
+                Some(b) => b,
+                None if gha => std::env::var("GITHUB_BASE_REF")
+                    .map(|r| format!("origin/{r}"))
+                    .context("--gha requires --base or GITHUB_BASE_REF")?,
+                None => anyhow::bail!("--base is required (or pass --gha in GitHub Actions)"),
+            };
+            let head = head.or_else(|| if gha { Some("HEAD".to_string()) } else { None });
+
+            let t0 = Instant::now();
+            // Load optional base snapshot concurrently while git + Bazel run.
+            let base_snap_handle = base_snapshot.map(|src| {
+                std::thread::spawn(move || load_snapshot_from_path_or_url(&src))
+            });
+
+            let changed_files = git::changed_files(&workspace_path, &base, head.as_deref())?;
+            let changed_repos =
+                git::diff_bzlmod_lockfile(&workspace_path, &base, head.as_deref())?;
+
+            let global_seed_changed = changed_files
+                .iter()
+                .any(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"));
+
+            // When external repos changed in `MODULE.bazel.lock` and the user kept the default
+            // main-repo query (`//...:*`), push the exact changed repos into Bazel's `rdeps`
+            // filter so Bazel traces direct + transitive external edges in Skyframe without
+            // serializing untouched external repositories.
+            let effective_query = if !changed_repos.is_empty() && query == "//...:*" {
+                let base_universe = if cquery { "//..." } else { "//...:*" };
+                build_external_pushdown_query(&changed_repos, base_universe)
+            } else {
+                query
+            };
+
+            let opts = BazelQueryOptions {
+                bazel_bin: bazel_path,
+                workspace_path,
+                query_expression: effective_query,
+                mode: if cquery {
+                    QueryMode::Cquery
+                } else {
+                    QueryMode::Query
+                },
+                platforms,
+                ..Default::default()
+            };
+            let graph = query_build_graph(&opts)?;
+
+            let impacted_ids: Vec<NodeId> = if global_seed_changed {
+                (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
+            } else {
+                let mut seeds = Vec::new();
+                for f in &changed_files {
+                    if let Some(&id) = graph.path_to_source_node.get(f) {
+                        seeds.push(id);
+                    }
+                    // Adversarial fix: editing `pkg/BUILD.bazel` or `pkg/BUILD` (e.g. changing
+                    // `copts`) doesn't create a rule->BUILD dep edge; seed all rules in `pkg`.
+                    if let Some(pkg) = build_file_package(f) {
+                        for (i, node) in graph.nodes.iter().enumerate() {
+                            if node.kind == TargetKind::Rule {
+                                if let Some(p) = parse_label(graph.interner.resolve(node.label)) {
+                                    if p.is_main_repo() && p.package == pkg {
+                                        seeds.push(NodeId(i as u32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed_repos.is_empty() {
+                    for (i, node) in graph.nodes.iter().enumerate() {
+                        let lbl = graph.interner.resolve(node.label);
+                        if let Some(parsed) = parse_label(lbl) {
+                            if !parsed.is_main_repo() {
+                                let repo = parsed.repo;
+                                let last_seg = repo.rsplit_once('+').map(|(_, s)| s).unwrap_or(repo);
+                                let base_seg = repo.split(['+', '~']).next().unwrap_or(repo);
+                                if changed_repos.iter().any(|r| {
+                                    r == repo || r == last_seg || r == base_seg
+                                }) {
+                                    seeds.push(NodeId(i as u32));
+                                }
+                            }
+                        }
+                    }
+                }
+                graph.reverse_deps(&seeds)
+            };
+
+            let mut impacted_targets: Vec<String> = impacted_ids
+                .into_iter()
+                .filter_map(|id| {
+                    let node = &graph.nodes[id.0 as usize];
+                    if node.kind != TargetKind::Rule {
+                        return None;
+                    }
+                    if !rule_classes.is_empty() {
+                        let rc = node
+                            .rule_class
+                            .map(|s| graph.interner.resolve(s))
+                            .unwrap_or("");
+                        let matched = rule_classes.iter().any(|pat| {
+                            if let Some(suf) = pat.strip_prefix('*') {
+                                rc.ends_with(suf)
+                            } else if let Some(pre) = pat.strip_suffix('*') {
+                                rc.starts_with(pre)
+                            } else {
+                                pat == rc
+                            }
+                        });
+                        if !matched {
+                            return None;
+                        }
+                    }
+                    if !exclude_tags.is_empty()
+                        && node.tags.iter().any(|&t| {
+                            let tag = graph.interner.resolve(t);
+                            exclude_tags.iter().any(|ex| ex == tag)
+                        })
+                    {
+                        return None;
+                    }
+                    Some(graph.label_of(id).to_owned())
+                })
+                .collect();
+
+            // If a base snapshot was loaded concurrently, union its exact Merkle-DAG diff.
+            if let Some(handle) = base_snap_handle {
+                if let Ok(Some(base_snap)) = handle.join() {
+                    let hashes = compute_graph_hashes(
+                        &graph,
+                        &HashConfig {
+                            seed_filepaths: Vec::new(),
+                            workspace_root: Some(opts.workspace_path.clone()),
+                            bzlmod_digests: None,
+                            cache_path: None,
+                        },
+                    )?;
+                    let head_snap = Snapshot::from_graph(&graph, &hashes, true);
+                    let filter = DiffFilter {
+                        target_kinds: vec![TargetKind::Rule],
+                        rule_classes: rule_classes.clone(),
+                        include_tags: Vec::new(),
+                        exclude_tags: exclude_tags.clone(),
+                    };
+                    let snap_diff = diff_snapshots(&base_snap, &head_snap, &filter);
+                    for lbl in snap_diff.impacted() {
+                        impacted_targets.push(lbl.to_owned());
+                    }
+                }
+            }
+            impacted_targets.sort_unstable();
+            impacted_targets.dedup();
+
+            info!(
+                changed_files = changed_files.len(),
+                changed_repos = changed_repos.len(),
+                impacted = impacted_targets.len(),
+                elapsed_ms = t0.elapsed().as_millis(),
+                "computed git-aware diff"
+            );
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "changed_files": changed_files,
+                        "changed_external_repos": changed_repos,
+                        "impacted_targets": impacted_targets,
+                    }))?
+                );
+            } else {
+                for t in impacted_targets {
+                    println!("{t}");
+                }
+            }
+        }
+
+        Commands::CacheKey {
+            kind,
+            platform,
+            git_ref,
+            gha,
+        } => {
+            let ver = env!("CARGO_PKG_VERSION");
+            let resolved_ref = match git_ref {
+                Some(r) => r,
+                None if gha => std::env::var("GITHUB_SHA")
+                    .context("--gha requires --ref or GITHUB_SHA")?,
+                None => "head".to_string(),
+            };
+            let slug: String = platform
+                .trim_start_matches("//")
+                .trim_start_matches(':')
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let (prefix, schema) = match kind {
+                CacheKeyKind::Snapshot => ("snap", "bdlt1"),
+                CacheKeyKind::Stat => ("stat", "bdlc2"),
+            };
+            println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
+        }
+
+        Commands::Inspect { snapshot } => {
+            let snap = Snapshot::read_from_path(&snapshot)?;
+            let rules = snap
+                .entries
+                .iter()
+                .filter(|e| e.kind == TargetKind::Rule)
+                .count();
+            println!("Snapshot: {}", snapshot.display());
+            println!("Total targets: {}", snap.entries.len());
+            println!("Rule targets:  {rules}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Uploads a generated snapshot file to an HTTP(S) URL via `curl -fsSL -T`.
+/// Honors optional `BAZEL_DELTA_UPLOAD_HEADER` (e.g. `Authorization: Bearer ...`).
+fn upload_snapshot_to_url(path: &std::path::Path, url: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-fsSL", "-T"]).arg(path);
+    if let Ok(hdr) = std::env::var("BAZEL_DELTA_UPLOAD_HEADER") {
+        if !hdr.trim().is_empty() {
+            cmd.args(["-H", &hdr]);
+        }
+    }
+    cmd.arg(url);
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to spawn curl to upload snapshot to `{url}`"))?;
+    if !status.success() {
+        anyhow::bail!("snapshot upload to `{url}` failed with status {status}");
+    }
+    Ok(())
+}
+
+/// Loads a `Snapshot` from a local file path or an HTTP(S) URL (via `curl -fsSL`).
+/// Returns `None` on cache miss / 404 so callers fall back cleanly to git-aware `rdeps`.
+fn load_snapshot_from_path_or_url(src: &str) -> Option<Snapshot> {
+    if src.starts_with("http://") || src.starts_with("https://") {
+        let tmp = std::env::temp_dir().join(format!(
+            "bazel-delta-base-{}.bdlt",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("curl")
+            .args(["-fsSL", "-o"])
+            .arg(&tmp)
+            .arg(src)
+            .status()
+            .ok()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        let snap = Snapshot::read_from_path(&tmp).ok();
+        let _ = std::fs::remove_file(&tmp);
+        snap
+    } else {
+        Snapshot::read_from_path(std::path::Path::new(src)).ok()
+    }
+}
+
+/// If `rel_path` is a `BUILD` or `BUILD.bazel` file, returns its Bazel package path.
+fn build_file_package(rel_path: &str) -> Option<&str> {
+    if rel_path == "BUILD" || rel_path == "BUILD.bazel" {
+        Some("")
+    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD.bazel") {
+        Some(pkg)
+    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD") {
+        Some(pkg)
+    } else {
+        None
+    }
+}

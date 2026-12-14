@@ -1,0 +1,102 @@
+name: Selective Bazel CI (bazel-delta)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # Bump when upgrading bazel-delta or changing snapshot semantics to cleanly rotate caches.
+  BAZEL_DELTA_VERSION: "0.1.0"
+  BDLT_SCHEMA: "bdlt1"
+  BDLC_SCHEMA: "bdlc2"
+
+jobs:
+  bazel-ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: //:linux_x86_64
+            platform_slug: linux-x86_64
+          - os: macos-14
+            platform: //:macos_arm64
+            platform_slug: macos-arm64
+          - os: windows-latest
+            platform: //:windows_x86_64
+            platform_slug: windows-x86_64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Shallow checkout containing HEAD and PR base.sha (no full history needed).
+          fetch-depth: 0
+
+      - name: Restore file stat cache
+        uses: actions/cache@v4
+        with:
+          path: .bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc
+          key: bazel-delta-stat-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.sha }}
+          restore-keys: |
+            bazel-delta-stat-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}-
+
+      # On push to main: publish versioned base snapshot for PRs to restore in ~100ms.
+      - name: Generate main snapshot
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          mkdir -p .bazel-delta/snapshots .bazel-delta/cache
+          bazel-delta generate-hashes \
+            ".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt" \
+            --cquery \
+            --platforms="${{ matrix.platform }}" \
+            --universe-scope="//..." \
+            --cache ".bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc"
+
+      - name: Save main snapshot to GitHub Actions cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt
+          key: bazel-delta-snap-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.sha }}
+
+      # On pull_request: restore exact base.sha snapshot (cache hit = 1x cquery + <1ms diff).
+      - id: base-snap
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt
+          key: bazel-delta-snap-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.event.pull_request.base.sha }}
+
+      - name: Compute impacted tests and run Bazel
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          mkdir -p .bazel-delta/snapshots .bazel-delta/cache
+          BASE_SNAP=".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt"
+          HEAD_SNAP=".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-head.bdlt"
+          STAT_CACHE=".bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc"
+
+          if [ "${{ steps.base-snap.outputs.cache-hit }}" == "true" ]; then
+            bazel-delta diff \
+              --base "${{ github.event.pull_request.base.sha }}" \
+              --head HEAD \
+              --cquery \
+              --platforms="${{ matrix.platform }}" \
+              --base-snapshot "$BASE_SNAP" > impacted.txt
+          else
+            # Cache miss fallback: still 1x Bazel invocation, zero git checkout.
+            bazel-delta diff \
+              --base "${{ github.event.pull_request.base.sha }}" \
+              --head HEAD \
+              --cquery \
+              --platforms="${{ matrix.platform }}" > impacted.txt
+          fi
+
+          if [ -s impacted.txt ]; then
+            xargs bazel test --build_tests_only=false --platforms="${{ matrix.platform }}" < impacted.txt
+          else
+            echo "No impacted targets for ${{ matrix.platform_slug }}."
+          fi

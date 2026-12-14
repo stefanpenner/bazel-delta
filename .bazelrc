@@ -1,0 +1,4 @@
+common --enable_bzlmod
+build --incompatible_strict_action_env
+build:release -c opt
+test --test_output=errors

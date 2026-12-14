@@ -1,0 +1,413 @@
+//! Ultra-fast binary (`BDLT` + zstd) and `bazel-diff`-compatible JSON snapshot formats,
+//! plus O(N + M) sorted-merge diffing with rich target filtering.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+use crate::graph::{BuildGraph, TargetKind};
+use crate::hasher::{GraphHashes, hex_decode, hex_encode};
+
+const MAGIC: &[u8; 4] = b"BDLT";
+const FORMAT_VERSION: u8 = 1;
+
+/// Output/input serialization format for target hash snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotFormat {
+    Binary,
+    Json,
+}
+
+/// A single target entry in a hash snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    pub label: String,
+    pub hash: [u8; 32],
+    pub kind: TargetKind,
+    pub rule_class: String,
+    pub tags: Vec<String>,
+}
+
+/// Sorted collection of target hashes for a Bazel workspace at a point in time.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    /// Sorted by `label` ascending for O(N + M) merge-diffing.
+    pub entries: Vec<SnapshotEntry>,
+}
+
+impl Snapshot {
+    /// Builds a sorted `Snapshot` from a `BuildGraph` and its computed `GraphHashes`.
+    /// By default, excludes `ExternalStub` nodes that were not emitted as actual targets.
+    pub fn from_graph(graph: &BuildGraph, hashes: &GraphHashes, rules_only: bool) -> Self {
+        let mut entries = Vec::with_capacity(graph.nodes.len());
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if node.kind == TargetKind::ExternalStub {
+                continue;
+            }
+            if rules_only && node.kind != TargetKind::Rule {
+                continue;
+            }
+            let label = graph.interner.resolve(node.label).to_owned();
+            let rule_class = node
+                .rule_class
+                .map(|s| graph.interner.resolve(s).to_owned())
+                .unwrap_or_default();
+            let tags = node
+                .tags
+                .iter()
+                .map(|&s| graph.interner.resolve(s).to_owned())
+                .collect();
+            entries.push(SnapshotEntry {
+                label,
+                hash: hashes.node_hashes[i],
+                kind: node.kind,
+                rule_class,
+                tags,
+            });
+        }
+        entries.sort_unstable_by(|a, b| a.label.cmp(&b.label));
+        Self { entries }
+    }
+
+    /// Writes the snapshot to `path` in either zstd-compressed `BDLT` binary or `bazel-diff` JSON format.
+    pub fn write_to_path(&self, path: &Path, format: SnapshotFormat) -> io::Result<()> {
+        let file = File::create(path)?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
+        match format {
+            SnapshotFormat::Binary => self.write_binary(writer),
+            SnapshotFormat::Json => self.write_json(writer),
+        }
+    }
+
+    /// Reads a snapshot from `path`, auto-detecting `BDLT` binary vs JSON format.
+    pub fn read_from_path(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut peek = [0u8; 4];
+        let n = reader.read(&mut peek)?;
+        if n == 4 && &peek == MAGIC {
+            Self::read_binary_after_magic(reader)
+        } else {
+            // Re-open or chain the peeked bytes for JSON parsing.
+            let chained = io::Read::chain(&peek[..n], reader);
+            Self::read_json(chained)
+        }
+    }
+
+    pub fn write_binary<W: Write>(&self, mut out: W) -> io::Result<()> {
+        out.write_all(MAGIC)?;
+        out.write_all(&[FORMAT_VERSION])?;
+        let mut encoder = zstd::Encoder::new(out, 3)?;
+        encoder.write_all(&(self.entries.len() as u64).to_le_bytes())?;
+        for e in &self.entries {
+            write_str(&mut encoder, &e.label)?;
+            encoder.write_all(&e.hash)?;
+            encoder.write_all(&[kind_to_u8(e.kind)])?;
+            write_str(&mut encoder, &e.rule_class)?;
+            encoder.write_all(&(e.tags.len() as u32).to_le_bytes())?;
+            for tag in &e.tags {
+                write_str(&mut encoder, tag)?;
+            }
+        }
+        encoder.finish()?;
+        Ok(())
+    }
+
+    fn read_binary_after_magic<R: Read>(mut input: R) -> io::Result<Self> {
+        let mut ver = [0u8; 1];
+        input.read_exact(&mut ver)?;
+        if ver[0] != FORMAT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported BDLT snapshot version: {}", ver[0]),
+            ));
+        }
+        let mut decoder = zstd::Decoder::new(input)?;
+        let mut count_buf = [0u8; 8];
+        decoder.read_exact(&mut count_buf)?;
+        let count = u64::from_le_bytes(count_buf) as usize;
+        let mut entries = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let label = read_str(&mut decoder)?;
+            let mut hash = [0u8; 32];
+            decoder.read_exact(&mut hash)?;
+            let mut kind_buf = [0u8; 1];
+            decoder.read_exact(&mut kind_buf)?;
+            let kind = u8_to_kind(kind_buf[0]);
+            let rule_class = read_str(&mut decoder)?;
+            let mut tag_cnt_buf = [0u8; 4];
+            decoder.read_exact(&mut tag_cnt_buf)?;
+            let tag_cnt = u32::from_le_bytes(tag_cnt_buf) as usize;
+            let mut tags = Vec::with_capacity(tag_cnt);
+            for _ in 0..tag_cnt {
+                tags.push(read_str(&mut decoder)?);
+            }
+            entries.push(SnapshotEntry {
+                label,
+                hash,
+                kind,
+                rule_class,
+                tags,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn write_json<W: Write>(&self, out: W) -> io::Result<()> {
+        let mut map = BTreeMap::new();
+        for e in &self.entries {
+            map.insert(e.label.as_str(), hex_encode(&e.hash));
+        }
+        serde_json::to_writer_pretty(out, &map)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+
+    fn read_json<R: Read>(input: R) -> io::Result<Self> {
+        let map: BTreeMap<String, String> = serde_json::from_reader(input)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut entries = Vec::with_capacity(map.len());
+        for (label, hex_hash) in map {
+            let hash = hex_decode(&hex_hash).unwrap_or_else(|| *blake3::hash(hex_hash.as_bytes()).as_bytes());
+            entries.push(SnapshotEntry {
+                label,
+                hash,
+                kind: TargetKind::Rule,
+                rule_class: String::new(),
+                tags: Vec::new(),
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    w.write_all(bytes)
+}
+
+fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn kind_to_u8(k: TargetKind) -> u8 {
+    match k {
+        TargetKind::Rule => 1,
+        TargetKind::SourceFile => 2,
+        TargetKind::GeneratedFile => 3,
+        TargetKind::PackageGroup => 4,
+        TargetKind::EnvironmentGroup => 5,
+        TargetKind::ExternalStub => 6,
+    }
+}
+
+fn u8_to_kind(v: u8) -> TargetKind {
+    match v {
+        1 => TargetKind::Rule,
+        2 => TargetKind::SourceFile,
+        3 => TargetKind::GeneratedFile,
+        4 => TargetKind::PackageGroup,
+        5 => TargetKind::EnvironmentGroup,
+        _ => TargetKind::ExternalStub,
+    }
+}
+
+/// Filter criteria for `diff_snapshots`.
+#[derive(Debug, Clone, Default)]
+pub struct DiffFilter {
+    /// If non-empty, only include targets whose `kind` is in this list.
+    pub target_kinds: Vec<TargetKind>,
+    /// If non-empty, only include targets whose `rule_class` matches one of these prefixes/globs (supports trailing `*` or leading `*`).
+    pub rule_classes: Vec<String>,
+    /// If non-empty, target must have at least one of these tags.
+    pub include_tags: Vec<String>,
+    /// Target must not have any of these tags.
+    pub exclude_tags: Vec<String>,
+}
+
+impl DiffFilter {
+    pub fn matches(&self, entry: &SnapshotEntry) -> bool {
+        if !self.target_kinds.is_empty() && !self.target_kinds.contains(&entry.kind) {
+            return false;
+        }
+        if !self.rule_classes.is_empty()
+            && !self
+                .rule_classes
+                .iter()
+                .any(|pat| matches_simple_glob(pat, &entry.rule_class))
+        {
+            return false;
+        }
+        if !self.include_tags.is_empty()
+            && !self.include_tags.iter().any(|t| entry.tags.contains(t))
+        {
+            return false;
+        }
+        if self.exclude_tags.iter().any(|t| entry.tags.contains(t)) {
+            return false;
+        }
+        true
+    }
+}
+
+fn matches_simple_glob(pattern: &str, value: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        value.ends_with(suffix)
+    } else if let Some(prefix) = pattern.strip_suffix('*') {
+        value.starts_with(prefix)
+    } else {
+        pattern == value
+    }
+}
+
+/// Result of diffing two `Snapshot`s.
+#[derive(Debug, Clone, Default)]
+pub struct DiffResult {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl DiffResult {
+    /// Returns all impacted targets (added + modified), sorted.
+    pub fn impacted(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .added
+            .iter()
+            .chain(self.modified.iter())
+            .map(String::as_str)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+/// Performs an O(N + M) sorted merge diff between `starting` and `final_snap`.
+pub fn diff_snapshots(
+    starting: &Snapshot,
+    final_snap: &Snapshot,
+    filter: &DiffFilter,
+) -> DiffResult {
+    let mut res = DiffResult::default();
+    let a = &starting.entries;
+    let b = &final_snap.entries;
+    let (mut i, mut j) = (0, 0);
+
+    while i < a.len() && j < b.len() {
+        match a[i].label.cmp(&b[j].label) {
+            Ordering::Less => {
+                if filter.matches(&a[i]) {
+                    res.removed.push(a[i].label.clone());
+                }
+                i += 1;
+            }
+            Ordering::Greater => {
+                if filter.matches(&b[j]) {
+                    res.added.push(b[j].label.clone());
+                }
+                j += 1;
+            }
+            Ordering::Equal => {
+                if a[i].hash != b[j].hash && filter.matches(&b[j]) {
+                    res.modified.push(b[j].label.clone());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < a.len() {
+        if filter.matches(&a[i]) {
+            res.removed.push(a[i].label.clone());
+        }
+        i += 1;
+    }
+    while j < b.len() {
+        if filter.matches(&b[j]) {
+            res.added.push(b[j].label.clone());
+        }
+        j += 1;
+    }
+
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn binary_and_json_roundtrip_and_diff() {
+        let s1 = Snapshot {
+            entries: vec![
+                SnapshotEntry {
+                    label: "//a:lib".into(),
+                    hash: [1u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_library".into(),
+                    tags: vec!["fast".into()],
+                },
+                SnapshotEntry {
+                    label: "//b:test".into(),
+                    hash: [2u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_test".into(),
+                    tags: vec!["unit".into()],
+                },
+            ],
+        };
+        let s2 = Snapshot {
+            entries: vec![
+                SnapshotEntry {
+                    label: "//a:lib".into(),
+                    hash: [1u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_library".into(),
+                    tags: vec!["fast".into()],
+                },
+                SnapshotEntry {
+                    label: "//b:test".into(),
+                    hash: [9u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_test".into(),
+                    tags: vec!["unit".into()],
+                },
+                SnapshotEntry {
+                    label: "//c:new_test".into(),
+                    hash: [3u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_test".into(),
+                    tags: vec!["manual".into()],
+                },
+            ],
+        };
+
+        let bin_file = NamedTempFile::new().unwrap();
+        s1.write_to_path(bin_file.path(), SnapshotFormat::Binary).unwrap();
+        let loaded_bin = Snapshot::read_from_path(bin_file.path()).unwrap();
+        assert_eq!(loaded_bin.entries, s1.entries);
+
+        let json_file = NamedTempFile::new().unwrap();
+        s2.write_to_path(json_file.path(), SnapshotFormat::Json).unwrap();
+        let loaded_json = Snapshot::read_from_path(json_file.path()).unwrap();
+        assert_eq!(loaded_json.entries.len(), 3);
+
+        let filter = DiffFilter {
+            exclude_tags: vec!["manual".into()],
+            ..Default::default()
+        };
+        let diff = diff_snapshots(&s1, &s2, &filter);
+        assert_eq!(diff.modified, vec!["//b:test"]);
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+    }
+}

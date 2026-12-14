@@ -1,0 +1,73 @@
+name: Release Binaries (Linux, macOS, Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bazel_platform: //:linux_x86_64
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bazel_platform: //:linux_arm64
+            ext: ""
+          - os: macos-14
+            target: macos-arm64
+            bazel_platform: //:macos_arm64
+            ext: ""
+          - os: macos-13
+            target: macos-x86_64
+            bazel_platform: //:macos_x86_64
+            ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            bazel_platform: //:windows_x86_64
+            ext: ".exe"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build hermetic release binary with Bazel
+        shell: bash
+        run: |
+          bazel build --config=release --platforms=${{ matrix.bazel_platform }} //:bazel-delta
+          cp "bazel-bin/bazel-delta${{ matrix.ext }}" "bazel-delta-${{ matrix.target }}${{ matrix.ext }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bazel-delta-${{ matrix.target }}
+          path: bazel-delta-${{ matrix.target }}${{ matrix.ext }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum bazel-delta-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
