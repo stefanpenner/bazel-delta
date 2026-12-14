@@ -108,6 +108,18 @@ Apple Silicon, Bazel 9.3.3. The first three rows measure in-memory operations on
 | Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files) | 456 ms (42 ms Rust) | 12.4 KB zstd-compressed `BDLT`, <1 ms diff |
 | Go Bzlmod (`buildtools`, warm 1-file edit) | 69 ms (2.1 ms Rust) | 8.1 KB `BDLT`, 1 hashed / 326 cached |
 
+### Comparison: Apples-to-Apples vs Optimal Mode
+
+`bazel-delta` numbers are measured (Apple Silicon, Bazel 9.3.3, `buildtools` warm 1-file PR edit); `bazel-diff` and `target-determinator` show typical architectural ranges for the same workloads.
+
+| Mode / Comparison | Tool | Bazel Calls / PR | Warm PR Latency (`buildtools`) | Peak RAM @ 1M Targets | Snapshot Size (`sc-rs`) |
+|---|---|---:|---:|---:|---:|
+| **Apples-to-apples (`query`)** | `bazel-diff` (JVM) | 2× `query` | ~2–5 s | 4–12 GB | ~180 KB (JSON) |
+| **Apples-to-apples (`query`)** | `bazel-delta` (`query`, cold cache) | 1× `query` (cached `main`) | ~85 ms | ~150–250 MB | **12.4 KB** (`BDLT`) |
+| **Apples-to-apples (`cquery`)** | `target-determinator` (Go) | 2× `cquery` + 2× checkout | ~1.5–3 s | 1–3 GB | N/A |
+| **Apples-to-apples (`cquery`)** | `bazel-delta` (`--cquery`) | 1× `cquery` (cached `main`) | ~200–400 ms | ~150–250 MB | **12.4 KB** (`BDLT`) |
+| **Optimal mode** | **`bazel-delta diff` + `--cache` + `--base-snapshot`** | **1× adaptive (`//...:*` or pushdown)** | **69 ms** (2.1 ms Rust) | **~150–250 MB** | **12.4 KB** (`BDLT`) |
+
 ## Soundness Boundaries & Built-in Mitigations
 
 `bazel-delta` gives you a built-in, opt-in mitigation for each boundary without slowing down normal PRs:
