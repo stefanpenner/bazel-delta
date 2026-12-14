@@ -3,16 +3,40 @@ module(
     version = "0.1.0",
 )
 
-bazel_dep(name = "platforms", version = "1.0.0")
-bazel_dep(name = "rules_rust", version = "0.68.1")
+bazel_dep(name = "apple_support", version = "2.9.1")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.29")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
+
+toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+toolchains.exec_platform(
+    arch = "amd64",
+    os = "linux",
+)
+toolchains.exec_platform(
+    arch = "arm64",
+    os = "macos",
+)
+toolchains.exec_platform(
+    arch = "amd64",
+    os = "windows",
+)
+use_repo(toolchains, "zig_sdk")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
-    versions = ["1.88.0"],
+    extra_target_triples = [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+    ],
+    versions = ["1.99.1"],
 )
 use_repo(rust, "rust_toolchains")
-
 register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
@@ -20,5 +44,12 @@ crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
     manifests = ["//:Cargo.toml"],
+    supported_platform_triples = [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+    ],
 )
 use_repo(crate, "crates")

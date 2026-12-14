@@ -11,6 +11,7 @@ rust_library(
     ),
     crate_name = "bazel_delta",
     edition = "2024",
+    version = "0.1.0",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
 )
@@ -19,6 +20,7 @@ rust_binary(
     name = "bazel-delta",
     srcs = ["src/main.rs"],
     edition = "2024",
+    version = "0.1.0",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [":bazel_delta"] + all_crate_deps(normal = True),
 )
