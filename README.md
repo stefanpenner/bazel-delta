@@ -1,80 +1,105 @@
 # bazel-delta
 
-A fast, formally verified Bazel 8 & 9 target determinator and `bazel-diff` alternative written in Rust for supermassive repositories.
+`bazel-delta` lists Bazel 8 and 9 rules affected by Git changes. It follows reverse dependencies in the current workspace and can also compare target hashes against a saved snapshot.
 
 ## Quick Start
 
+Run from the Bazel workspace root with Git, Bazel and `bazel-delta` on `PATH`.
+
 ```bash
-# Local dev: diff working tree against HEAD (excludes `manual` targets by default)
-bazel-delta diff --base HEAD | xargs bazel test --build_tests_only=false
+# Local edits, staged and unstaged. Git omits untracked files.
+bazel-delta diff --base HEAD
 
-# GitHub Actions PR: auto-infers base/head from GHA env vars, platform-aware cquery
-bazel-delta diff --gha --cquery --platforms=//:linux_x86_64
-
-# Snapshot mode (publish on main with auto-upload, restore concurrently on PRs)
-KEY=$(bazel-delta cache-key --gha --platform //:linux_x86_64)
-bazel-delta generate-hashes "${KEY}.bdlt" --cquery --platforms=//:linux_x86_64 --cache stat.bdlc
-bazel-delta diff --gha --cquery --platforms=//:linux_x86_64 --base-snapshot "https://cache.example.com/${KEY}.bdlt"
+# GitHub Actions pull request. Fetch the base branch before running.
+bazel-delta diff --gha --rule-class '*_test'
 ```
 
-Use `--cquery --platforms=...` for multi-platform CI or `select()`-heavy repos; use default `query` for single-platform repos (3–5× faster in Bazel). See [examples/ci-github-actions.yml](examples/ci-github-actions.yml).
+`--gha` defaults to `origin/$GITHUB_BASE_REF..HEAD`. Explicit `--base` and `--head` override those refs. Bazel always queries the checkout, so keep it at the intended head.
+
+`diff` prints one rule label per line, sorted and deduplicated. Use `--include-manual` to include rules tagged `manual`, or `--json` for changed files, changed external repositories and impacted targets.
+
+### Snapshot mode
+
+Save a baseline before editing, then reuse it while `HEAD` stays at the same commit.
+
+```bash
+key=$(bazel-delta cache-key --ref "$(git rev-parse HEAD)")
+bazel-delta generate-hashes "/tmp/$key.bdlt" --no-default-seeds
+
+# After editing tracked files
+bazel-delta diff --base HEAD --base-snapshot "/tmp/$key.bdlt"
+```
+
+`--no-default-seeds` matches how `diff` hashes the current graph. Keep the query and configuration consistent. `--base-snapshot` accepts a path or HTTP(S) URL. If loading fails, `diff` continues with Git alone.
+
+In CI, use the **base commit SHA** for both cache writes and reads. `cache-key --gha` uses `GITHUB_SHA`, which can identify the PR merge commit. `cache-key` only prints a key.
 
 ## Why This Exists
 
-- **1× Bazel invocation on PRs (no second `git checkout`):** Decoupled `BDLT` snapshots and git-aware `diff` cut CI wall time in half compared to two-revision checkout tools.
-- **Granular Bzlmod (`MODULE.bazel.lock`) eviction:** Diffs `MODULE.bazel.lock` per external repo (~2 ms) instead of nuking the entire monorepo or walking `output_base/external/`.
-- **Both modes in one static binary:** Fast unconfigured `query` (like `bazel-diff`) and multi-config platform-aware `--cquery` (like `target-determinator`).
-- **Built for supermassive repos:** Native Rust, streaming parallel `streamed_proto` decode, BLAKE3 + `(mtime, size, ino, exec)` stat cache, interned `u32` graph + CSR `rdeps` (~150–250 MB RSS at 1M targets).
-- **Formally verified:** Machine-checked TLA+ (`spec/MerkleDag.tla`) and Lean 4 (`spec/MerkleDag.lean`) proofs + 100-seed differential oracle tests.
+- **One checkout.** One Bazel invocation supplies the graph for Git changes and the optional snapshot comparison.
+- **Selective dependency updates.** A lockfile edit can affect one external repository. Per-repository digests let `diff` follow its consumers.
+- **Changes beyond file paths.** Snapshot hashes capture rule attributes and transitive inputs that a changed-file list can miss.
 
-## The Invalidation Tree (Why & Impact)
+## The Invalidation Tree
+
+`diff` chooses the query first, then selects rules from the returned graph.
 
 ```text
-PR (shallow git clone: BASEREF..HEAD)
-├── 1. Global seed changed (.bazelversion / .bazelrc / imported rc / MODULE.bazel)?
-│     └── YES → Invalidate all targets in universe (fail-closed baseline)
-│
-├── 2. MODULE.bazel.lock changed? (git show BASEREF vs HEAD — ~2 ms)
-│     ├── NO (~95% of PRs) → Main-repo only (//...:* or --cquery //...)
-│     │     Impact: 0 output_base/external I/O, 0 external protobufs streamed.
-│     └── YES → BzlmodDigests::diff_changed_repos() (~2 ms)
-│           ├── 1..=200 changed repos → Pushdown: rdeps(//..., filter(<repos>, deps(//...)))
-│           │     Impact: Skyframe traces direct + transitive (@A → @B); untouched repos skipped.
-│           └── >200 changed repos → Plain deps(//...)
-│                 Impact: avoids Java regex NFA / argv cliff on mega lockfile upgrades.
-│
-└── 3. Main-repo file & target hashing
-      ├── Regular file → (mtime, size, ino, exec) BDLC v2 stat cache → BLAKE3 on miss
-      ├── Directory / Symlink → Recursive sorted BLAKE3 / link target + referent bytes
-      ├── Rule intrinsic → Sorted, length-prefixed attributes + select() (skips generator_location)
-      └── Multi-config cquery → Order-independent XOR hash + union of resolved select() deps
+1. Compare MODULE.bazel.lock registry hashes and generated repo specs.
+   With the default query (//...:*), count added, changed or removed repos.
+   ├─ 0       No digest changes detected → keep the original query.
+   ├─ 1–200   Trace matching repos in Bazel → add their reverse dependencies
+   │          to //...:* (//... with --cquery).
+   └─ >200    Avoid a large regex and command line → query deps(//...).
+   A custom query passes through unchanged.
+
+2. Did .bazelversion, .bazelrc or MODULE.bazel change at the root?
+   ├─ Yes  Build settings or module resolution can change → select every rule.
+   └─ No   Combine these starting points and follow reverse dependencies.
+           ├─ Source path in the graph → rules that consume the file.
+           ├─ BUILD or BUILD.bazel → every rule in that package, since
+           │  rule attributes can change without a source dependency edge.
+           └─ Matching external nodes → direct and transitive consumers.
+
+3. Did a base snapshot load?
+   ├─ Yes  Compare target hashes → add new and modified rules.
+   └─ No   Keep the Git result.
 ```
 
-## Measured Performance (Apple Silicon, Bazel 9.3.3)
+Rule-class and tag filters apply to both results. Removed labels are absent from `diff` output.
 
-| Workload | Time | Throughput / Size |
+## Measured Performance
+
+Apple Silicon, Bazel 9.3.3. The first three rows measure in-memory operations on synthetic graphs. The last two include Bazel.
+
+| Workload | Time | Throughput or snapshot size |
 |---|---:|---|
-| **50k-target wide monorepo** (10 layers × 5k) | **7.76 ms** | **~6.44M targets/sec** (~155 ms / 1M targets) |
-| **50k-target deep chain** (worst-case serial) | **16.32 ms** | **~3.06M targets/sec** |
-| **50k-target snapshot diff** (`O(N + M)` merge) | **307 µs** | **~163M targets/sec** |
-| **Real Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files)** | **456 ms** (42 ms Rust) | **12.4 KB** `BDLT` zstd, **<1 ms** diff |
-| **Real Go Bzlmod (`buildtools`, warm 1-file edit)** | **69 ms** (2.1 ms Rust) | **8.1 KB** `BDLT`, 1 hashed / 326 cached |
+| Hash 50k targets, 10 layers × 5k | 7.76 ms | ~6.44M targets/sec (~155 ms / 1M targets, extrapolated) |
+| Hash 50k targets, deep chain | 16.32 ms | ~3.06M targets/sec |
+| Diff 50k targets, one changed hash | 307 µs | ~163M targets/sec |
+| Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files) | 456 ms (42 ms Rust) | 12.4 KB zstd-compressed `BDLT`, <1 ms diff |
+| Go Bzlmod (`buildtools`, warm 1-file edit) | 69 ms (2.1 ms Rust) | 8.1 KB `BDLT`, 1 hashed / 326 cached |
+
+## Honest Soundness Boundaries
+
+- **Current graph.** Deleted inputs and changes to loaded `.bzl` files can lack a source node. Imported rc files do not trigger global invalidation in `diff`. Run the full suite when the graph cannot account for a change.
+- **External inputs.** Reproducible extensions can omit generated repository specs from the lockfile. Files under a `local_path_override` can change without a lockfile update. Run affected suites explicitly when those inputs change.
+- **Configuration.** Default `query` considers all `select()` branches and can overselect. Use `--cquery` to resolve configured dependencies. Set `--platforms` to your platform label (e.g. `--platforms=//:linux_x86_64`). Repeat for each platform you test.
 
 ## Verification & Reproducible Benchmarks
 
 ```bash
-# Full gate: -D warnings, 29 unit/E2E/differential/Codex-adversarial tests, TLA+ (tlc), Lean 4 (lean)
+# Release build with warnings denied, Rust tests, TLC and Lean 4
 ./autoresearch.checks.sh
 
-# Criterion 50k-target benchmarks (wide monorepo, deep chain, snapshot diff)
+# Reproduce the three synthetic workloads with Criterion
 cargo bench --bench graph_bench -- --sample-size 20
 
-# Hermetic Bazel 9 build (Linux / macOS / Windows release workflow in .github/workflows/release.yml)
+# Optimized Bazel build
 bazel build --config=release //:bazel-delta
 ```
 
 ## Prior Art & Credits
 
-`bazel-delta` stands on the shoulders of two pioneering projects in the Bazel ecosystem:
-- **[bazel-diff](https://github.com/Tinder/bazel-diff)** (Tinder) — pioneered decoupled target-hash snapshots and Merkle-DAG diffing for selective Bazel CI.
-- **[target-determinator](https://github.com/bazel-contrib/target-determinator)** (Toolchain / Bazel Contrib) — pioneered `cquery`-based configured target determination and set the bar for subtle Bazel edge cases (`generator_location`, directory inputs, executable permissions, and `select()` resolution).
+- [bazel-diff](https://github.com/Tinder/bazel-diff) inspired the separate target-hash generation and snapshot comparison steps.
+- [target-determinator](https://github.com/bazel-contrib/target-determinator) informed configured target selection with `cquery`.
