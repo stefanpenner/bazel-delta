@@ -534,11 +534,24 @@ fn main() -> Result<()> {
             let changed_repos =
                 git::diff_bzlmod_lockfile(&workspace_path, &base, head.as_deref())?;
 
-            let full_rebuild = !full_if.is_empty()
-                && changed_files
-                    .iter()
-                    .any(|f| full_if.iter().any(|pat| matches_glob(pat, f)));
+            let full_rebuild_triggers: Vec<serde_json::Value> = changed_files
+                .iter()
+                .filter_map(|f| {
+                    full_if
+                        .iter()
+                        .find(|pat| matches_glob(pat, f))
+                        .map(|pat| serde_json::json!({ "file": f, "pattern": pat }))
+                })
+                .collect();
+            let full_rebuild = !full_rebuild_triggers.is_empty();
+            let global_seed_triggers: Vec<String> = changed_files
+                .iter()
+                .filter(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"))
+                .cloned()
+                .collect();
 
+            let mut target_tags: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
             let (impacted_targets, base_snapshot_hit): (Vec<String>, bool) = if full_rebuild {
                 // If `--write-head-snapshot` was requested, still run the single Bazel query
                 // so merge-queue snapshot chaining stays unbroken across full-rebuild commits.
@@ -577,9 +590,7 @@ fn main() -> Result<()> {
                     .is_some();
                 (vec!["//...".to_string()], base_snapshot_hit)
             } else {
-                let global_seed_changed = changed_files
-                    .iter()
-                    .any(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"));
+                let global_seed_changed = !global_seed_triggers.is_empty();
 
                 // When external repos changed in `MODULE.bazel.lock` and the user kept the default
                 // main-repo query (`//...:*`), push the exact changed repos into Bazel's `rdeps`
@@ -685,7 +696,18 @@ fn main() -> Result<()> {
                         {
                             return None;
                         }
-                        Some(graph.label_of(id).to_owned())
+                        let label = graph.label_of(id).to_owned();
+                        if json {
+                            let tags: Vec<String> = node
+                                .tags
+                                .iter()
+                                .map(|&t| graph.interner.resolve(t).to_owned())
+                                .collect();
+                            if !tags.is_empty() {
+                                target_tags.insert(label.clone(), tags);
+                            }
+                        }
+                        Some(label)
                     })
                     .collect();
 
@@ -747,6 +769,8 @@ fn main() -> Result<()> {
                 changed_repos = changed_repos.len(),
                 impacted = impacted_targets.len(),
                 full_rebuild,
+                full_rebuild_triggers = full_rebuild_triggers.len(),
+                global_seed_triggers = global_seed_triggers.len(),
                 base_snapshot_hit,
                 elapsed_ms = t0.elapsed().as_millis(),
                 "computed git-aware diff"
@@ -759,7 +783,10 @@ fn main() -> Result<()> {
                         "changed_files": changed_files,
                         "changed_external_repos": changed_repos,
                         "impacted_targets": impacted_targets,
+                        "target_tags": target_tags,
                         "full_rebuild": full_rebuild,
+                        "full_rebuild_triggers": full_rebuild_triggers,
+                        "global_seed_triggers": global_seed_triggers,
                         "base_snapshot_hit": base_snapshot_hit,
                     }))?
                 );
