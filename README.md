@@ -80,11 +80,15 @@ Apple Silicon, Bazel 9.3.3. The first three rows measure in-memory operations on
 | Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files) | 456 ms (42 ms Rust) | 12.4 KB zstd-compressed `BDLT`, <1 ms diff |
 | Go Bzlmod (`buildtools`, warm 1-file edit) | 69 ms (2.1 ms Rust) | 8.1 KB `BDLT`, 1 hashed / 326 cached |
 
-## Honest Soundness Boundaries
+## Soundness Boundaries & Built-in Mitigations
 
-- **Current graph.** Deleted inputs and changes to loaded `.bzl` files can lack a source node. Imported rc files do not trigger global invalidation in `diff`. Run the full suite when the graph cannot account for a change.
-- **External inputs.** Reproducible extensions can omit generated repository specs from the lockfile. Files under a `local_path_override` can change without a lockfile update. Run affected suites explicitly when those inputs change.
-- **Configuration.** Default `query` considers all `select()` branches and can overselect. Use `--cquery` to resolve configured dependencies. Set `--platforms` to your platform label (e.g. `--platforms=//:linux_x86_64`). Repeat for each platform you test.
+`bazel-delta` gives you a built-in, opt-in mitigation for each boundary without slowing down normal PRs:
+
+| Boundary | Built-in `bazel-delta` Mitigation |
+|---|---|
+| **`.bzl` edits, deleted inputs, imported `.bazelrc` files** | Pass `--base-snapshot <path-or-url>` to `diff` (or use `generate-hashes` + `get-impacted-targets`). Snapshot mode automatically follows `.bazelrc` `import`/`try-import` (`discover_default_seeds`), hashes `.bzl` `subinclude` edges, and diffs full Merkle-DAGs. Add extra global config files via `--seed-filepaths=...`. |
+| **Reproducible extensions or `local_path_override`** | Pass `-q 'deps(//...)'` + `--cache stat.bdlc` so Bazel emits external `SourceFile` paths on disk and `bazel-delta` BLAKE3-hashes them in parallel (serving unchanged files from the `BDLC` stat cache). |
+| **Multi-platform / `select()` / transitions** | Pass `--cquery --platforms=<label>` per CI platform leg (e.g. `--platforms=//:linux_x86_64`). Resolves active `select()` branches, mixes `Configuration.checksum`, and XOR-merges multi-config (`exec` + `target`) appearances. |
 
 ## Verification & Reproducible Benchmarks
 
