@@ -539,7 +539,7 @@ fn main() -> Result<()> {
                     .iter()
                     .any(|f| full_if.iter().any(|pat| matches_glob(pat, f)));
 
-            let impacted_targets: Vec<String> = if full_rebuild {
+            let (impacted_targets, base_snapshot_hit): (Vec<String>, bool) = if full_rebuild {
                 // If `--write-head-snapshot` was requested, still run the single Bazel query
                 // so merge-queue snapshot chaining stays unbroken across full-rebuild commits.
                 if let Some(ref snap_path) = write_head_snapshot {
@@ -572,7 +572,10 @@ fn main() -> Result<()> {
                             format!("failed to write head snapshot to {}", snap_path.display())
                         })?;
                 }
-                vec!["//...".to_string()]
+                let base_snapshot_hit = base_snap_handle
+                    .and_then(|h| h.join().ok().flatten())
+                    .is_some();
+                (vec!["//...".to_string()], base_snapshot_hit)
             } else {
                 let global_seed_changed = changed_files
                     .iter()
@@ -687,6 +690,7 @@ fn main() -> Result<()> {
                     .collect();
 
                 let base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
+                let base_snapshot_hit = base_snap.is_some();
                 if base_snap.is_some() || write_head_snapshot.is_some() {
                     let hashes = compute_graph_hashes(
                         &graph,
@@ -726,7 +730,7 @@ fn main() -> Result<()> {
 
                 targets.sort_unstable();
                 targets.dedup();
-                targets
+                (targets, base_snapshot_hit)
             };
 
             if let Some(ref pattern_file) = target_pattern_file {
@@ -743,6 +747,7 @@ fn main() -> Result<()> {
                 changed_repos = changed_repos.len(),
                 impacted = impacted_targets.len(),
                 full_rebuild,
+                base_snapshot_hit,
                 elapsed_ms = t0.elapsed().as_millis(),
                 "computed git-aware diff"
             );
@@ -755,6 +760,7 @@ fn main() -> Result<()> {
                         "changed_external_repos": changed_repos,
                         "impacted_targets": impacted_targets,
                         "full_rebuild": full_rebuild,
+                        "base_snapshot_hit": base_snapshot_hit,
                     }))?
                 );
             } else {
