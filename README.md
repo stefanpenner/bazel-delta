@@ -110,7 +110,7 @@ Apple Silicon, Bazel 9.3.3. The first three rows measure in-memory operations on
 
 ### Comparison: Apples-to-Apples vs Optimal Mode
 
-`bazel-delta` numbers are measured (Apple Silicon, Bazel 9.3.3, `buildtools` warm 1-file PR edit); `bazel-diff` and `target-determinator` show typical architectural ranges for the same workloads.
+`bazel-delta` numbers are measured (Apple Silicon, Bazel 9.3.3, `buildtools` warm 1-file PR edit) and reproducible via [benches/graph_bench.rs](benches/graph_bench.rs), [autoresearch.sh](autoresearch.sh), and [autoresearch.checks.sh](autoresearch.checks.sh); `bazel-diff` and `target-determinator` show typical architectural ranges for the same workloads.
 
 | Mode / Comparison | Tool | Bazel Calls / PR | Warm PR Latency (`buildtools`) | Peak RAM @ 1M Targets | Snapshot Size (`sc-rs`) |
 |---|---|---:|---:|---:|---:|
