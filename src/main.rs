@@ -197,17 +197,24 @@ enum Commands {
     /// narrows changed files + changed `MODULE.bazel.lock` external repos, and returns impacted targets.
     Diff {
         /// Git base ref to diff against (e.g. `origin/main` or `HEAD~1`).
-        /// Auto-inferred from `GITHUB_BASE_REF` when `--gha` is set.
+        /// Auto-inferred from `GITHUB_BASE_REF` when `--gha` is set, or `MQ_BASE_SHA` when `--git-mq` is set.
         #[arg(long)]
         base: Option<String>,
 
-        /// Optional git head ref (defaults to working tree, or `HEAD` when `--gha` is set).
+        /// Optional git head ref (defaults to working tree, `HEAD` when `--gha` is set,
+        /// or `MQ_HEAD_SHA` / `HEAD` when `--git-mq` is set).
         #[arg(long)]
         head: Option<String>,
 
         /// GitHub Actions mode: auto-infer `--base`/`--head` from GitHub Actions env vars.
         #[arg(long)]
         gha: bool,
+
+        /// `git-mq` mode: auto-infer `--base`, `--head`, `--base-snapshot`, and
+        /// `--write-head-snapshot` from `MQ_BASE_SHA`, `MQ_HEAD_SHA`, and
+        /// `MQ_BASE_LOCAL_BLOB_DIR`/`MQ_HEAD_LOCAL_BLOB_DIR` (or `MQ_LOCAL_BLOB_DIR` / `MQ_SNAPSHOT_DIR`).
+        #[arg(long = "git-mq")]
+        git_mq: bool,
 
         /// Path to the Bazel workspace root.
         #[arg(short = 'w', long = "workspacePath", default_value = ".")]
@@ -485,6 +492,7 @@ fn main() -> Result<()> {
             base,
             head,
             gha,
+            git_mq,
             workspace_path,
             bazel_path,
             query,
@@ -502,14 +510,19 @@ fn main() -> Result<()> {
             if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
                 exclude_tags.push("manual".to_string());
             }
-            let base = match base {
-                Some(b) => b,
-                None if gha => std::env::var("GITHUB_BASE_REF")
-                    .map(|r| format!("origin/{r}"))
-                    .context("--gha requires --base or GITHUB_BASE_REF")?,
-                None => anyhow::bail!("--base is required (or pass --gha in GitHub Actions)"),
-            };
-            let head = head.or_else(|| if gha { Some("HEAD".to_string()) } else { None });
+            let resolved = resolve_diff_env_defaults(
+                base,
+                head,
+                base_snapshot,
+                write_head_snapshot,
+                gha,
+                git_mq,
+                |k| std::env::var(k).ok(),
+            )?;
+            let base = resolved.base;
+            let head = resolved.head;
+            let base_snapshot = resolved.base_snapshot;
+            let write_head_snapshot = resolved.write_head_snapshot;
 
             let t0 = Instant::now();
             // Load optional base snapshot concurrently while git + Bazel run.
@@ -888,5 +901,261 @@ fn build_file_package(rel_path: &str) -> Option<&str> {
         Some(pkg)
     } else {
         None
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiffEnvResolved {
+    base: String,
+    head: Option<String>,
+    base_snapshot: Option<String>,
+    write_head_snapshot: Option<PathBuf>,
+}
+
+/// Resolves `--base`, `--head`, `--base-snapshot`, and `--write-head-snapshot`
+/// using `--git-mq` (`MQ_*` env vars) and `--gha` (`GITHUB_*` env vars) defaults.
+/// Explicit CLI flags always take precedence over environment defaults.
+fn resolve_diff_env_defaults<F>(
+    base: Option<String>,
+    head: Option<String>,
+    base_snapshot: Option<String>,
+    write_head_snapshot: Option<PathBuf>,
+    gha: bool,
+    git_mq: bool,
+    env_get: F,
+) -> Result<DiffEnvResolved>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |k: &str| -> Option<String> {
+        env_get(k).and_then(|v| {
+            let t = v.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+    };
+
+    let base = match base {
+        Some(b) => b,
+        None if git_mq => non_empty("MQ_BASE_SHA")
+            .or_else(|| {
+                if gha {
+                    non_empty("GITHUB_BASE_REF").map(|r| format!("origin/{r}"))
+                } else {
+                    None
+                }
+            })
+            .context("--git-mq requires --base or MQ_BASE_SHA")?,
+        None if gha => non_empty("GITHUB_BASE_REF")
+            .map(|r| format!("origin/{r}"))
+            .context("--gha requires --base or GITHUB_BASE_REF")?,
+        None => anyhow::bail!(
+            "--base is required (or pass --gha in GitHub Actions or --git-mq in git-mq)"
+        ),
+    };
+
+    let explicit_head = head.clone();
+    let mq_head_sha = if git_mq {
+        non_empty("MQ_HEAD_SHA")
+    } else {
+        None
+    };
+
+    let head = match head {
+        Some(h) => Some(h),
+        None if git_mq => Some(mq_head_sha.clone().unwrap_or_else(|| "HEAD".to_string())),
+        None if gha => Some("HEAD".to_string()),
+        None => None,
+    };
+
+    let base_snapshot = match base_snapshot {
+        Some(s) => Some(s),
+        None if git_mq => {
+            if let Some(dir) = non_empty("MQ_BASE_LOCAL_BLOB_DIR") {
+                Some(
+                    PathBuf::from(dir)
+                        .join("bazel-delta.bdlt")
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else if let Some(dir) = non_empty("MQ_LOCAL_BLOB_DIR") {
+                Some(
+                    PathBuf::from(dir)
+                        .join(&base)
+                        .join("bazel-delta.bdlt")
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else if let Some(dir) = non_empty("MQ_SNAPSHOT_DIR") {
+                Some(
+                    PathBuf::from(dir)
+                        .join(format!("{base}.bdlt"))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let write_head_snapshot = match write_head_snapshot {
+        Some(p) => Some(p),
+        None if git_mq => {
+            let head_key = mq_head_sha.or(explicit_head);
+            if let Some(dir) = non_empty("MQ_HEAD_LOCAL_BLOB_DIR") {
+                Some(PathBuf::from(dir).join("bazel-delta.bdlt"))
+            } else if let (Some(dir), Some(sha)) =
+                (non_empty("MQ_LOCAL_BLOB_DIR"), head_key.as_ref())
+            {
+                Some(PathBuf::from(dir).join(sha).join("bazel-delta.bdlt"))
+            } else if let (Some(dir), Some(sha)) =
+                (non_empty("MQ_SNAPSHOT_DIR"), head_key.as_ref())
+            {
+                Some(PathBuf::from(dir).join(format!("{sha}.bdlt")))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    Ok(DiffEnvResolved {
+        base,
+        head,
+        base_snapshot,
+        write_head_snapshot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_from<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn git_mq_local_blob_dirs_take_priority() {
+        let env = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_HEAD_SHA", "bbb222"),
+            ("MQ_BASE_LOCAL_BLOB_DIR", "/tmp/mq/local-blob/aaa111"),
+            ("MQ_HEAD_LOCAL_BLOB_DIR", "/tmp/mq/local-blob/bbb222"),
+            ("MQ_LOCAL_BLOB_DIR", "/tmp/mq/local-blob"),
+            ("MQ_SNAPSHOT_DIR", "/tmp/mq/snaps"),
+        ]);
+        let r = resolve_diff_env_defaults(None, None, None, None, false, true, env).unwrap();
+        assert_eq!(r.base, "aaa111");
+        assert_eq!(r.head.as_deref(), Some("bbb222"));
+        assert_eq!(
+            r.base_snapshot.as_deref(),
+            Some("/tmp/mq/local-blob/aaa111/bazel-delta.bdlt")
+        );
+        assert_eq!(
+            r.write_head_snapshot,
+            Some(PathBuf::from("/tmp/mq/local-blob/bbb222/bazel-delta.bdlt"))
+        );
+    }
+
+    #[test]
+    fn git_mq_local_blob_dir_fallback() {
+        let env = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_HEAD_SHA", "bbb222"),
+            ("MQ_LOCAL_BLOB_DIR", "/tmp/mq/local-blob"),
+            ("MQ_SNAPSHOT_DIR", "/tmp/mq/snaps"),
+        ]);
+        let r = resolve_diff_env_defaults(None, None, None, None, false, true, env).unwrap();
+        assert_eq!(r.base, "aaa111");
+        assert_eq!(r.head.as_deref(), Some("bbb222"));
+        assert_eq!(
+            r.base_snapshot.as_deref(),
+            Some("/tmp/mq/local-blob/aaa111/bazel-delta.bdlt")
+        );
+        assert_eq!(
+            r.write_head_snapshot,
+            Some(PathBuf::from("/tmp/mq/local-blob/bbb222/bazel-delta.bdlt"))
+        );
+    }
+
+    #[test]
+    fn git_mq_snapshot_dir_fallback() {
+        let env = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_HEAD_SHA", "bbb222"),
+            ("MQ_SNAPSHOT_DIR", "/tmp/mq/snaps"),
+        ]);
+        let r = resolve_diff_env_defaults(None, None, None, None, false, true, env).unwrap();
+        assert_eq!(r.base, "aaa111");
+        assert_eq!(r.head.as_deref(), Some("bbb222"));
+        assert_eq!(
+            r.base_snapshot.as_deref(),
+            Some("/tmp/mq/snaps/aaa111.bdlt")
+        );
+        assert_eq!(
+            r.write_head_snapshot,
+            Some(PathBuf::from("/tmp/mq/snaps/bbb222.bdlt"))
+        );
+    }
+
+    #[test]
+    fn explicit_flags_override_git_mq_defaults() {
+        let env = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_HEAD_SHA", "bbb222"),
+            ("MQ_BASE_LOCAL_BLOB_DIR", "/tmp/mq/local-blob/aaa111"),
+            ("MQ_HEAD_LOCAL_BLOB_DIR", "/tmp/mq/local-blob/bbb222"),
+        ]);
+        let r = resolve_diff_env_defaults(
+            Some("custom-base".into()),
+            Some("custom-head".into()),
+            Some("/custom/base.bdlt".into()),
+            Some(PathBuf::from("/custom/head.bdlt")),
+            false,
+            true,
+            env,
+        )
+        .unwrap();
+        assert_eq!(r.base, "custom-base");
+        assert_eq!(r.head.as_deref(), Some("custom-head"));
+        assert_eq!(r.base_snapshot.as_deref(), Some("/custom/base.bdlt"));
+        assert_eq!(
+            r.write_head_snapshot,
+            Some(PathBuf::from("/custom/head.bdlt"))
+        );
+    }
+
+    #[test]
+    fn git_mq_missing_base_errors() {
+        let env = env_from(&[("MQ_HEAD_SHA", "bbb222")]);
+        let err = resolve_diff_env_defaults(None, None, None, None, false, true, env).unwrap_err();
+        assert!(err.to_string().contains("MQ_BASE_SHA"));
+    }
+
+    #[test]
+    fn git_mq_head_defaults_to_head_without_writing_literal_head_blob() {
+        let env = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_LOCAL_BLOB_DIR", "/tmp/mq/local-blob"),
+        ]);
+        let r = resolve_diff_env_defaults(None, None, None, None, false, true, env).unwrap();
+        assert_eq!(r.base, "aaa111");
+        assert_eq!(r.head.as_deref(), Some("HEAD"));
+        assert_eq!(
+            r.base_snapshot.as_deref(),
+            Some("/tmp/mq/local-blob/aaa111/bazel-delta.bdlt")
+        );
+        assert_eq!(r.write_head_snapshot, None);
     }
 }

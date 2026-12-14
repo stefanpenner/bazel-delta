@@ -36,7 +36,15 @@ In CI, use the **base commit SHA** for both cache writes and reads. `cache-key -
 
 ### Merge Queue & Snapshot Chaining
 
-For merge queues (such as `git-mq`) that land commits sequentially, `diff` supports zero-extra-query snapshot chaining, target pattern files, and glob-based full-rebuild triggers:
+For `git-mq`, pass `--git-mq` to auto-wire `--base`, `--head`, `--base-snapshot`, and `--write-head-snapshot` from `MQ_BASE_SHA`, `MQ_HEAD_SHA`, and `MQ_BASE_LOCAL_BLOB_DIR`/`MQ_HEAD_LOCAL_BLOB_DIR` (falling back to `MQ_LOCAL_BLOB_DIR/<sha>/bazel-delta.bdlt` or `MQ_SNAPSHOT_DIR/<sha>.bdlt`):
+
+```bash
+bazel-delta diff --git-mq --target-pattern-file .mq/targets.txt --full-if MODULE.bazel --full-if .bazelrc && bazel test --target_pattern_file=.mq/targets.txt
+```
+
+Explicit `--base`, `--head`, `--base-snapshot`, and `--write-head-snapshot` flags override the `--git-mq` defaults, and missing base snapshots fall back cleanly to Git-based diffing.
+
+For other merge queues that land commits sequentially, you can also pass the snapshot flags explicitly:
 
 ```bash
 bazel-delta diff \

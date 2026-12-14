@@ -695,3 +695,144 @@ genrule(
     assert_eq!(fs::read_to_string(&pat3).unwrap(), "//...\n");
     assert_eq!(Snapshot::read_from_path(&snap3).unwrap().entries.len(), 3);
 }
+
+#[test]
+fn e2e_diff_git_mq_env_chaining() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        eprintln!("skipping e2e_diff_git_mq_env_chaining: bazel not found on PATH");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let local_blob_dir = tmp.path().join("local-blob");
+    fs::create_dir_all(&ws).unwrap();
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&ws)
+            .output()
+            .expect("git failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    write_file(
+        &ws,
+        "MODULE.bazel",
+        "module(name = \"git_mq_e2e\", version = \"0.1.0\")\n",
+    );
+    write_file(&ws, "lib/data.txt", "v1\n");
+    write_file(
+        &ws,
+        "lib/BUILD.bazel",
+        r#"
+genrule(
+    name = "lib_gen",
+    srcs = ["data.txt"],
+    outs = ["lib.out"],
+    cmd = "cp $< $@",
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        &ws,
+        "app/BUILD.bazel",
+        r#"
+genrule(
+    name = "app_gen",
+    srcs = ["//lib:lib_gen"],
+    outs = ["app.out"],
+    cmd = "cp $< $@",
+)
+"#,
+    );
+    write_file(&ws, "unrelated/other.txt", "v1\n");
+    write_file(
+        &ws,
+        "unrelated/BUILD.bazel",
+        r#"
+genrule(
+    name = "unrelated_gen",
+    srcs = ["other.txt"],
+    outs = ["unrelated.out"],
+    cmd = "cp $< $@",
+)
+"#,
+    );
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+    let sha0 = run_git(&["rev-parse", "HEAD"]);
+
+    // Commit 1: use MQ_LOCAL_BLOB_DIR (missing base snapshot falls back cleanly; head snapshot is written).
+    write_file(&ws, "lib/data.txt", "v2\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "edit lib"]);
+    let sha1 = run_git(&["rev-parse", "HEAD"]);
+
+    let out1 = Command::new(bin)
+        .args(["diff", "--git-mq", "--workspacePath", ws.to_str().unwrap(), "--json"])
+        .env("MQ_BASE_SHA", &sha0)
+        .env("MQ_HEAD_SHA", &sha1)
+        .env("MQ_LOCAL_BLOB_DIR", &local_blob_dir)
+        .env_remove("MQ_BASE_LOCAL_BLOB_DIR")
+        .env_remove("MQ_HEAD_LOCAL_BLOB_DIR")
+        .env_remove("MQ_SNAPSHOT_DIR")
+        .output()
+        .expect("bazel-delta diff --git-mq (1) failed");
+    assert!(
+        out1.status.success(),
+        "diff --git-mq 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(
+        json1["impacted_targets"],
+        serde_json::json!(["//app:app_gen", "//lib:lib_gen"])
+    );
+    let snap1 = local_blob_dir.join(&sha1).join("bazel-delta.bdlt");
+    assert_eq!(Snapshot::read_from_path(&snap1).unwrap().entries.len(), 3);
+
+    // Commit 2: chain via MQ_BASE_LOCAL_BLOB_DIR / MQ_HEAD_LOCAL_BLOB_DIR.
+    write_file(&ws, "unrelated/other.txt", "v2\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "edit unrelated"]);
+    let sha2 = run_git(&["rev-parse", "HEAD"]);
+
+    let base_blob_dir = local_blob_dir.join(&sha1);
+    let head_blob_dir = local_blob_dir.join(&sha2);
+    let out2 = Command::new(bin)
+        .args(["diff", "--git-mq", "--workspacePath", ws.to_str().unwrap(), "--json"])
+        .env("MQ_BASE_SHA", &sha1)
+        .env("MQ_HEAD_SHA", &sha2)
+        .env("MQ_BASE_LOCAL_BLOB_DIR", &base_blob_dir)
+        .env("MQ_HEAD_LOCAL_BLOB_DIR", &head_blob_dir)
+        .env_remove("MQ_LOCAL_BLOB_DIR")
+        .env_remove("MQ_SNAPSHOT_DIR")
+        .output()
+        .expect("bazel-delta diff --git-mq (2) failed");
+    assert!(
+        out2.status.success(),
+        "diff --git-mq 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let json2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(
+        json2["impacted_targets"],
+        serde_json::json!(["//unrelated:unrelated_gen"])
+    );
+    let snap2 = head_blob_dir.join("bazel-delta.bdlt");
+    assert_eq!(Snapshot::read_from_path(&snap2).unwrap().entries.len(), 3);
+}
