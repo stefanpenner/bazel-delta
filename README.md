@@ -120,6 +120,8 @@ Apple Silicon, Bazel 9.3.3. The first three rows measure in-memory operations on
 | **Apples-to-apples (`cquery`)** | `bazel-delta` (`--cquery`) | 1× `cquery` | **~9.8 s** (1.0 ms Rust) | ~200–400 ms | ~150–250 MB | **12.4 KB** (`BDLT`) |
 | **Optimal mode** | **`bazel-delta diff` + `--cache` + `--base-snapshot`** | **1× adaptive** | **1,088–1,770 ms** | **69 ms** (2.1 ms Rust) | **~150–250 MB** | **12.4 KB** (`BDLT`) |
 
+> **Formats:** **`BDLT`** (**B**azel **D**e**LT**a, [src/snapshot.rs](src/snapshot.rs)) is the zstd-compressed, label-sorted binary target-hash snapshot format (`O(N + M)` merge diff). **`BDLC`** ([src/cache.rs](src/cache.rs)) is the persistent `(mtime, size, ino, exec)` BLAKE3 file stat cache format.
+
 ## Soundness Boundaries & Built-in Mitigations
 
 `bazel-delta` gives you a built-in, opt-in mitigation for each boundary without slowing down normal PRs:
