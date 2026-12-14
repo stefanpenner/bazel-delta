@@ -63,7 +63,7 @@ Measured on Apple Silicon (Bazel 9.3.3); reproducible via [benches/graph_bench.r
 | `cquery` | `bazel-delta --cquery` | 1× | **~9.8 s** (1 ms Rust) | ~200–400 ms | ~150–250 MB | **12.4 KB** (`BDLT`) |
 | Optimal | **`bazel-delta diff` + cache** | **1× adaptive** | **1,088–1,770 ms** | **69 ms** (2.1 ms Rust) | **~150–250 MB** | **12.4 KB** (`BDLT`) |
 
-In-memory synthetic 50k-target Criterion benchmarks: **3.35 ms** wide monorepo (~14.9M targets/s, ~67 ms / 1M targets), **13.82 ms** deep serial chain (~3.62M targets/s), **310 µs** snapshot diff (~161M targets/s). Real Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files): **456 ms** total (42 ms Rust).
+In-memory synthetic 50k-target Criterion benchmarks: **2.97 ms** wide monorepo (~16.8M targets/s, ~59 ms / 1M targets), **13.66 ms** deep serial chain (~3.66M targets/s), **307 µs** snapshot diff (~163M targets/s). Real Rust Bzlmod (`sc-rs`, 2,601 targets, 1,980 files): **456 ms** total (42 ms Rust).
 
 > **Formats:** **`BDLT`** ([src/snapshot.rs](src/snapshot.rs)) is a zstd-compressed, label-sorted binary snapshot (`O(N+M)` merge diff). **`BDLC`** ([src/cache.rs](src/cache.rs)) is a persistent `(mtime, size, ino, exec)` BLAKE3 file stat cache.
 

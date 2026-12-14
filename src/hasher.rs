@@ -242,6 +242,7 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
     // avoids Rayon barriers on deep chains; parallel with per-worker scratch Vec above 64.
     let mut node_hashes = vec![[0u8; 32]; n];
     let mut scratch: Vec<[u8; 32]> = Vec::with_capacity(32);
+    let mut updates: Vec<(NodeId, [u8; 32])> = Vec::new();
 
     if let Some(dag_levels) = graph.topological_dag_levels() {
         for level in &dag_levels {
@@ -258,7 +259,7 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                     );
                 }
             } else {
-                let updates: Vec<(NodeId, [u8; 32])> = level
+                level
                     .par_iter()
                     .map_init(
                         || Vec::<[u8; 32]>::with_capacity(32),
@@ -275,8 +276,8 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                             (id, h)
                         },
                     )
-                    .collect();
-                for (id, h) in updates {
+                    .collect_into_vec(&mut updates);
+                for &(id, h) in &updates {
                     node_hashes[id.0 as usize] = h;
                 }
             }
@@ -385,7 +386,19 @@ fn hash_single_node(
         hasher.update(&[0u8]);
     }
 
-    if !node.deps.is_empty() {
+    let dep_len = node.deps.len();
+    if dep_len == 1 {
+        hasher.update(&node_hashes[node.deps[0].0 as usize]);
+    } else if dep_len > 1 && dep_len <= 8 {
+        let mut small = [[0u8; 32]; 8];
+        for (i, &d) in node.deps.iter().enumerate() {
+            small[i] = node_hashes[d.0 as usize];
+        }
+        small[..dep_len].sort_unstable();
+        for dh in &small[..dep_len] {
+            hasher.update(dh);
+        }
+    } else if dep_len > 8 {
         scratch.clear();
         for &d in &node.deps {
             scratch.push(node_hashes[d.0 as usize]);

@@ -16,4 +16,5 @@
 | 0 | Baseline (parallel per-level Rayon + per-node `Vec` allocs) | 21.31 ms | 312.2 µs | baseline |
 | 1 | Adaptive serial/parallel threshold (<64 SCCs) + reusable scratch `Vec` | 16.19 ms (-31.6%) | 309.7 µs | KEEP |
 | 2 | `(mtime, size, ino)` stat cache + parallel chunked `streamed_proto` decode + CSR `rdeps` | 16.32 ms (7.76 ms wide) | 306.6 µs | KEEP |
-| 3 | Single-arena `StringInterner` + Kahn fast-path `topological_dag_levels` (zero SCC Vec allocs) | **13.82 ms (-15.3%) / 3.35 ms wide (-59.3%)** | 310.2 µs | KEEP |
+| 3 | Single-arena `StringInterner` + Kahn fast-path `topological_dag_levels` (zero SCC Vec allocs) | 13.82 ms (-15.3%) / 3.35 ms wide (-59.3%) | 310.2 µs | KEEP |
+| 4 | Stack small-fanout sort (`deps <= 8`) + `collect_into_vec(&mut updates)` buffer reuse | **13.66 ms / 2.97 ms wide (-6.8%)** | **307.1 µs** | KEEP |
