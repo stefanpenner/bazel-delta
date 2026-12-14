@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="bazel-delta" width="640" />
+</p>
+
 # bazel-delta
 
 `bazel-delta` lists Bazel 8 and 9 rules affected by Git changes. It follows reverse dependencies in the current workspace and can also compare target hashes against a saved snapshot.
