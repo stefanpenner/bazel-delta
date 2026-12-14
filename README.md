@@ -1,6 +1,8 @@
-<p align="center">
-  <img src="assets/logo.jpg" alt="bazel-delta" width="640" />
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.jpg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.jpg" />
+  <img src="assets/logo-dark.jpg" alt="bazel-delta" width="100%" />
+</picture>
 
 # bazel-delta
 
