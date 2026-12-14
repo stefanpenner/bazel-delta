@@ -236,19 +236,17 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
         }
     }
 
-    // Step 2: Topological SCC level-by-level Merkle-DAG hashing.
-    // do not pretty — hot kernel: serial in-place below 64 SCCs avoids Rayon barrier overhead
-    // on deep chains (measured: 21.3ms -> <8ms on 50k-node chain), parallel with per-worker
-    // scratch Vec above 64 SCCs avoids per-node heap allocations.
-    let levels = graph.topological_scc_levels();
+    // Step 2: Topological level-by-level Merkle-DAG hashing.
+    // do not pretty — hot kernel: Kahn's DAG fast-path eliminates N per-node SCC Vec allocs;
+    // falls back to Tarjan SCC only if a cycle is detected. Serial in-place below 64 nodes
+    // avoids Rayon barriers on deep chains; parallel with per-worker scratch Vec above 64.
     let mut node_hashes = vec![[0u8; 32]; n];
     let mut scratch: Vec<[u8; 32]> = Vec::with_capacity(32);
 
-    for level in &levels {
-        if level.len() < 64 {
-            for scc in level {
-                if scc.len() == 1 {
-                    let id = scc[0];
+    if let Some(dag_levels) = graph.topological_dag_levels() {
+        for level in &dag_levels {
+            if level.len() < 64 {
+                for &id in level {
                     node_hashes[id.0 as usize] = hash_single_node(
                         graph,
                         id,
@@ -258,20 +256,13 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                         &node_hashes,
                         &mut scratch,
                     );
-                } else {
-                    for (id, h) in hash_scc_cycle(graph, scc, &seed_digest, &file_hashes, &node_hashes) {
-                        node_hashes[id.0 as usize] = h;
-                    }
                 }
-            }
-        } else {
-            let updates: Vec<(NodeId, [u8; 32])> = level
-                .par_iter()
-                .map_init(
-                    || Vec::<[u8; 32]>::with_capacity(32),
-                    |worker_scratch, scc| {
-                        if scc.len() == 1 {
-                            let id = scc[0];
+            } else {
+                let updates: Vec<(NodeId, [u8; 32])> = level
+                    .par_iter()
+                    .map_init(
+                        || Vec::<[u8; 32]>::with_capacity(32),
+                        |worker_scratch, &id| {
                             let h = hash_single_node(
                                 graph,
                                 id,
@@ -281,17 +272,68 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                                 &node_hashes,
                                 worker_scratch,
                             );
-                            vec![(id, h)]
-                        } else {
+                            (id, h)
+                        },
+                    )
+                    .collect();
+                for (id, h) in updates {
+                    node_hashes[id.0 as usize] = h;
+                }
+            }
+        }
+    } else {
+        let levels = graph.topological_scc_levels();
+        for level in &levels {
+            if level.len() < 64 {
+                for scc in level {
+                    if scc.len() == 1 {
+                        let id = scc[0];
+                        node_hashes[id.0 as usize] = hash_single_node(
+                            graph,
+                            id,
+                            &seed_digest,
+                            &bzlmod,
+                            &file_hashes,
+                            &node_hashes,
+                            &mut scratch,
+                        );
+                    } else {
+                        for (id, h) in
                             hash_scc_cycle(graph, scc, &seed_digest, &file_hashes, &node_hashes)
+                        {
+                            node_hashes[id.0 as usize] = h;
                         }
-                    },
-                )
-                .flatten()
-                .collect();
+                    }
+                }
+            } else {
+                let updates: Vec<(NodeId, [u8; 32])> = level
+                    .par_iter()
+                    .map_init(
+                        || Vec::<[u8; 32]>::with_capacity(32),
+                        |worker_scratch, scc| {
+                            if scc.len() == 1 {
+                                let id = scc[0];
+                                let h = hash_single_node(
+                                    graph,
+                                    id,
+                                    &seed_digest,
+                                    &bzlmod,
+                                    &file_hashes,
+                                    &node_hashes,
+                                    worker_scratch,
+                                );
+                                vec![(id, h)]
+                            } else {
+                                hash_scc_cycle(graph, scc, &seed_digest, &file_hashes, &node_hashes)
+                            }
+                        },
+                    )
+                    .flatten()
+                    .collect();
 
-            for (id, h) in updates {
-                node_hashes[id.0 as usize] = h;
+                for (id, h) in updates {
+                    node_hashes[id.0 as usize] = h;
+                }
             }
         }
     }

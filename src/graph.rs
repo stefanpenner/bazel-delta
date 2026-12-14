@@ -565,6 +565,45 @@ impl BuildGraph {
         result
     }
 
+    /// Fast-path Kahn's topological layering for acyclic graphs (99.99% of Bazel graphs).
+    /// Returns `None` if a cycle is detected so callers fall back to `topological_scc_levels()`.
+    /// Eliminates N per-node `Vec<NodeId>` SCC wrapper allocations on acyclic graphs.
+    pub fn topological_dag_levels(&self) -> Option<Vec<Vec<NodeId>>> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Some(Vec::new());
+        }
+
+        let mut remaining_deps: Vec<u32> = self.nodes.iter().map(|node| node.deps.len() as u32).collect();
+        let mut current = Vec::new();
+        for (i, &deg) in remaining_deps.iter().enumerate() {
+            if deg == 0 {
+                current.push(NodeId(i as u32));
+            }
+        }
+
+        let mut levels = Vec::new();
+        let mut visited = 0usize;
+
+        while !current.is_empty() {
+            visited += current.len();
+            let mut next = Vec::new();
+            for &u in &current {
+                for &parent in self.rdeps_of(u) {
+                    let p = parent.0 as usize;
+                    remaining_deps[p] -= 1;
+                    if remaining_deps[p] == 0 {
+                        next.push(parent);
+                    }
+                }
+            }
+            levels.push(current);
+            current = next;
+        }
+
+        if visited == n { Some(levels) } else { None }
+    }
+
     /// Computes strongly connected components (Tarjan's iterative algorithm, stack-overflow safe
     /// even on 1M+ node graphs) and groups SCCs into topological levels so each level can be
     /// hashed in parallel.
