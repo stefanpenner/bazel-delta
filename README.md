@@ -149,3 +149,4 @@ bazel build --config=release //:bazel-delta
 
 - [bazel-diff](https://github.com/Tinder/bazel-diff) inspired the separate target-hash generation and snapshot comparison steps.
 - [target-determinator](https://github.com/bazel-contrib/target-determinator) informed configured target selection with `cquery`.
+- Git's `DIRC` index format and LevelDB/RocksDB SSTables inspired the sorted, stat-keyed `BDLT` / `BDLC` binary formats.
