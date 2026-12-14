@@ -34,6 +34,26 @@ bazel-delta diff --base HEAD --base-snapshot "/tmp/$key.bdlt"
 
 In CI, use the **base commit SHA** for both cache writes and reads. `cache-key --gha` uses `GITHUB_SHA`, which can identify the PR merge commit. `cache-key` only prints a key.
 
+### Merge Queue & Snapshot Chaining
+
+For merge queues (such as `git-mq`) that land commits sequentially, `diff` supports zero-extra-query snapshot chaining, target pattern files, and glob-based full-rebuild triggers:
+
+```bash
+bazel-delta diff \
+  --base "$BASE_SHA" --head HEAD \
+  --base-snapshot ".mq/snapshots/$BASE_SHA.bdlt" \
+  --write-head-snapshot ".mq/snapshots/$HEAD_SHA.bdlt" \
+  --target-pattern-file ".mq/targets.txt" \
+  --full-if MODULE.bazel --full-if .bazelrc --full-if 'rbe/**' \
+  --json
+
+bazel test --target_pattern_file=.mq/targets.txt
+```
+
+- `--write-head-snapshot <path>` atomically writes the new `.bdlt` snapshot (sibling temp file + rename) from the same single Bazel query that `diff` already runs.
+- `--target-pattern-file <path>` writes the sorted, deduplicated affected target labels (one per line) for `bazel test --target_pattern_file=<path>`, avoiding shell `ARG_MAX` limits.
+- `--full-if <glob>` (repeatable, supports `*`, `?`, `**`) emits `//...` and sets `"full_rebuild": true` in `--json` output whenever any changed file matches.
+
 ## Why This Exists
 
 - **One checkout.** One Bazel invocation supplies the graph for Git changes and the optional snapshot comparison.

@@ -8,6 +8,7 @@ use tracing::info;
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, discover_default_seeds, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
 use bazel_delta::git;
+use bazel_delta::glob::matches_glob;
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
@@ -240,11 +241,25 @@ enum Commands {
         #[arg(long = "base-snapshot")]
         base_snapshot: Option<String>,
 
+        /// Atomically write the HEAD `.bdlt` snapshot from this same Bazel query to `<path>`.
+        #[arg(long = "write-head-snapshot")]
+        write_head_snapshot: Option<PathBuf>,
+
+        /// Write sorted, deduplicated affected target labels (one per line) to `<path>`
+        /// for `bazel test --target_pattern_file=<path>`.
+        #[arg(long = "target-pattern-file")]
+        target_pattern_file: Option<PathBuf>,
+
+        /// Repeatable glob: if any changed file in the Git diff matches, emit `//...`
+        /// and set `full_rebuild: true` in `--json` output.
+        #[arg(long = "full-if")]
+        full_if: Vec<String>,
+
         /// Include targets tagged `manual` (excluded by default to match Bazel `//...` semantics).
         #[arg(long)]
         include_manual: bool,
 
-        /// Output structured JSON (`changed_files`, `changed_external_repos`, `impacted_targets`).
+        /// Output structured JSON (`changed_files`, `changed_external_repos`, `impacted_targets`, `full_rebuild`).
         #[arg(long)]
         json: bool,
     },
@@ -478,6 +493,9 @@ fn main() -> Result<()> {
             rule_classes,
             mut exclude_tags,
             base_snapshot,
+            write_head_snapshot,
+            target_pattern_file,
+            full_if,
             include_manual,
             json,
         } => {
@@ -503,117 +521,28 @@ fn main() -> Result<()> {
             let changed_repos =
                 git::diff_bzlmod_lockfile(&workspace_path, &base, head.as_deref())?;
 
-            let global_seed_changed = changed_files
-                .iter()
-                .any(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"));
+            let full_rebuild = !full_if.is_empty()
+                && changed_files
+                    .iter()
+                    .any(|f| full_if.iter().any(|pat| matches_glob(pat, f)));
 
-            // When external repos changed in `MODULE.bazel.lock` and the user kept the default
-            // main-repo query (`//...:*`), push the exact changed repos into Bazel's `rdeps`
-            // filter so Bazel traces direct + transitive external edges in Skyframe without
-            // serializing untouched external repositories.
-            let effective_query = if !changed_repos.is_empty() && query == "//...:*" {
-                let base_universe = if cquery { "//..." } else { "//...:*" };
-                build_external_pushdown_query(&changed_repos, base_universe)
-            } else {
-                query
-            };
-
-            let opts = BazelQueryOptions {
-                bazel_bin: bazel_path,
-                workspace_path,
-                query_expression: effective_query,
-                mode: if cquery {
-                    QueryMode::Cquery
-                } else {
-                    QueryMode::Query
-                },
-                platforms,
-                ..Default::default()
-            };
-            let graph = query_build_graph(&opts)?;
-
-            let impacted_ids: Vec<NodeId> = if global_seed_changed {
-                (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
-            } else {
-                let mut seeds = Vec::new();
-                for f in &changed_files {
-                    if let Some(&id) = graph.path_to_source_node.get(f) {
-                        seeds.push(id);
-                    }
-                    // Adversarial fix: editing `pkg/BUILD.bazel` or `pkg/BUILD` (e.g. changing
-                    // `copts`) doesn't create a rule->BUILD dep edge; seed all rules in `pkg`.
-                    if let Some(pkg) = build_file_package(f) {
-                        for (i, node) in graph.nodes.iter().enumerate() {
-                            if node.kind == TargetKind::Rule {
-                                if let Some(p) = parse_label(graph.interner.resolve(node.label)) {
-                                    if p.is_main_repo() && p.package == pkg {
-                                        seeds.push(NodeId(i as u32));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !changed_repos.is_empty() {
-                    for (i, node) in graph.nodes.iter().enumerate() {
-                        let lbl = graph.interner.resolve(node.label);
-                        if let Some(parsed) = parse_label(lbl) {
-                            if !parsed.is_main_repo() {
-                                let repo = parsed.repo;
-                                let last_seg = repo.rsplit_once('+').map(|(_, s)| s).unwrap_or(repo);
-                                let base_seg = repo.split(['+', '~']).next().unwrap_or(repo);
-                                if changed_repos.iter().any(|r| {
-                                    r == repo || r == last_seg || r == base_seg
-                                }) {
-                                    seeds.push(NodeId(i as u32));
-                                }
-                            }
-                        }
-                    }
-                }
-                graph.reverse_deps(&seeds)
-            };
-
-            let mut impacted_targets: Vec<String> = impacted_ids
-                .into_iter()
-                .filter_map(|id| {
-                    let node = &graph.nodes[id.0 as usize];
-                    if node.kind != TargetKind::Rule {
-                        return None;
-                    }
-                    if !rule_classes.is_empty() {
-                        let rc = node
-                            .rule_class
-                            .map(|s| graph.interner.resolve(s))
-                            .unwrap_or("");
-                        let matched = rule_classes.iter().any(|pat| {
-                            if let Some(suf) = pat.strip_prefix('*') {
-                                rc.ends_with(suf)
-                            } else if let Some(pre) = pat.strip_suffix('*') {
-                                rc.starts_with(pre)
-                            } else {
-                                pat == rc
-                            }
-                        });
-                        if !matched {
-                            return None;
-                        }
-                    }
-                    if !exclude_tags.is_empty()
-                        && node.tags.iter().any(|&t| {
-                            let tag = graph.interner.resolve(t);
-                            exclude_tags.iter().any(|ex| ex == tag)
-                        })
-                    {
-                        return None;
-                    }
-                    Some(graph.label_of(id).to_owned())
-                })
-                .collect();
-
-            // If a base snapshot was loaded concurrently, union its exact Merkle-DAG diff.
-            if let Some(handle) = base_snap_handle {
-                if let Ok(Some(base_snap)) = handle.join() {
+            let impacted_targets: Vec<String> = if full_rebuild {
+                // If `--write-head-snapshot` was requested, still run the single Bazel query
+                // so merge-queue snapshot chaining stays unbroken across full-rebuild commits.
+                if let Some(ref snap_path) = write_head_snapshot {
+                    let opts = BazelQueryOptions {
+                        bazel_bin: bazel_path,
+                        workspace_path: workspace_path.clone(),
+                        query_expression: query,
+                        mode: if cquery {
+                            QueryMode::Cquery
+                        } else {
+                            QueryMode::Query
+                        },
+                        platforms,
+                        ..Default::default()
+                    };
+                    let graph = query_build_graph(&opts)?;
                     let hashes = compute_graph_hashes(
                         &graph,
                         &HashConfig {
@@ -624,25 +553,183 @@ fn main() -> Result<()> {
                         },
                     )?;
                     let head_snap = Snapshot::from_graph(&graph, &hashes, true);
-                    let filter = DiffFilter {
-                        target_kinds: vec![TargetKind::Rule],
-                        rule_classes: rule_classes.clone(),
-                        include_tags: Vec::new(),
-                        exclude_tags: exclude_tags.clone(),
-                    };
-                    let snap_diff = diff_snapshots(&base_snap, &head_snap, &filter);
-                    for lbl in snap_diff.impacted() {
-                        impacted_targets.push(lbl.to_owned());
+                    head_snap
+                        .write_to_path_atomic(snap_path, SnapshotFormat::Binary)
+                        .with_context(|| {
+                            format!("failed to write head snapshot to {}", snap_path.display())
+                        })?;
+                }
+                vec!["//...".to_string()]
+            } else {
+                let global_seed_changed = changed_files
+                    .iter()
+                    .any(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"));
+
+                // When external repos changed in `MODULE.bazel.lock` and the user kept the default
+                // main-repo query (`//...:*`), push the exact changed repos into Bazel's `rdeps`
+                // filter so Bazel traces direct + transitive external edges in Skyframe without
+                // serializing untouched external repositories.
+                let effective_query = if !changed_repos.is_empty() && query == "//...:*" {
+                    let base_universe = if cquery { "//..." } else { "//...:*" };
+                    build_external_pushdown_query(&changed_repos, base_universe)
+                } else {
+                    query
+                };
+
+                let opts = BazelQueryOptions {
+                    bazel_bin: bazel_path,
+                    workspace_path,
+                    query_expression: effective_query,
+                    mode: if cquery {
+                        QueryMode::Cquery
+                    } else {
+                        QueryMode::Query
+                    },
+                    platforms,
+                    ..Default::default()
+                };
+                let graph = query_build_graph(&opts)?;
+
+                let impacted_ids: Vec<NodeId> = if global_seed_changed {
+                    (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
+                } else {
+                    let mut seeds = Vec::new();
+                    for f in &changed_files {
+                        if let Some(&id) = graph.path_to_source_node.get(f) {
+                            seeds.push(id);
+                        }
+                        // Adversarial fix: editing `pkg/BUILD.bazel` or `pkg/BUILD` (e.g. changing
+                        // `copts`) doesn't create a rule->BUILD dep edge; seed all rules in `pkg`.
+                        if let Some(pkg) = build_file_package(f) {
+                            for (i, node) in graph.nodes.iter().enumerate() {
+                                if node.kind == TargetKind::Rule {
+                                    if let Some(p) =
+                                        parse_label(graph.interner.resolve(node.label))
+                                    {
+                                        if p.is_main_repo() && p.package == pkg {
+                                            seeds.push(NodeId(i as u32));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !changed_repos.is_empty() {
+                        for (i, node) in graph.nodes.iter().enumerate() {
+                            let lbl = graph.interner.resolve(node.label);
+                            if let Some(parsed) = parse_label(lbl) {
+                                if !parsed.is_main_repo() {
+                                    let repo = parsed.repo;
+                                    let last_seg =
+                                        repo.rsplit_once('+').map(|(_, s)| s).unwrap_or(repo);
+                                    let base_seg = repo.split(['+', '~']).next().unwrap_or(repo);
+                                    if changed_repos
+                                        .iter()
+                                        .any(|r| r == repo || r == last_seg || r == base_seg)
+                                    {
+                                        seeds.push(NodeId(i as u32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    graph.reverse_deps(&seeds)
+                };
+
+                let mut targets: Vec<String> = impacted_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let node = &graph.nodes[id.0 as usize];
+                        if node.kind != TargetKind::Rule {
+                            return None;
+                        }
+                        if !rule_classes.is_empty() {
+                            let rc = node
+                                .rule_class
+                                .map(|s| graph.interner.resolve(s))
+                                .unwrap_or("");
+                            let matched = rule_classes.iter().any(|pat| {
+                                if let Some(suf) = pat.strip_prefix('*') {
+                                    rc.ends_with(suf)
+                                } else if let Some(pre) = pat.strip_suffix('*') {
+                                    rc.starts_with(pre)
+                                } else {
+                                    pat == rc
+                                }
+                            });
+                            if !matched {
+                                return None;
+                            }
+                        }
+                        if !exclude_tags.is_empty()
+                            && node.tags.iter().any(|&t| {
+                                let tag = graph.interner.resolve(t);
+                                exclude_tags.iter().any(|ex| ex == tag)
+                            })
+                        {
+                            return None;
+                        }
+                        Some(graph.label_of(id).to_owned())
+                    })
+                    .collect();
+
+                let base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
+                if base_snap.is_some() || write_head_snapshot.is_some() {
+                    let hashes = compute_graph_hashes(
+                        &graph,
+                        &HashConfig {
+                            seed_filepaths: Vec::new(),
+                            workspace_root: Some(opts.workspace_path.clone()),
+                            bzlmod_digests: None,
+                            cache_path: None,
+                        },
+                    )?;
+                    let head_snap = Snapshot::from_graph(&graph, &hashes, true);
+
+                    if let Some(ref base_snap) = base_snap {
+                        let filter = DiffFilter {
+                            target_kinds: vec![TargetKind::Rule],
+                            rule_classes: rule_classes.clone(),
+                            include_tags: Vec::new(),
+                            exclude_tags: exclude_tags.clone(),
+                        };
+                        let snap_diff = diff_snapshots(base_snap, &head_snap, &filter);
+                        for lbl in snap_diff.impacted() {
+                            targets.push(lbl.to_owned());
+                        }
+                    }
+
+                    if let Some(ref snap_path) = write_head_snapshot {
+                        head_snap
+                            .write_to_path_atomic(snap_path, SnapshotFormat::Binary)
+                            .with_context(|| {
+                                format!(
+                                    "failed to write head snapshot to {}",
+                                    snap_path.display()
+                                )
+                            })?;
                     }
                 }
+
+                targets.sort_unstable();
+                targets.dedup();
+                targets
+            };
+
+            if let Some(ref pattern_file) = target_pattern_file {
+                write_target_pattern_file(pattern_file, &impacted_targets).with_context(|| {
+                    format!(
+                        "failed to write target pattern file to {}",
+                        pattern_file.display()
+                    )
+                })?;
             }
-            impacted_targets.sort_unstable();
-            impacted_targets.dedup();
 
             info!(
                 changed_files = changed_files.len(),
                 changed_repos = changed_repos.len(),
                 impacted = impacted_targets.len(),
+                full_rebuild,
                 elapsed_ms = t0.elapsed().as_millis(),
                 "computed git-aware diff"
             );
@@ -654,6 +741,7 @@ fn main() -> Result<()> {
                         "changed_files": changed_files,
                         "changed_external_repos": changed_repos,
                         "impacted_targets": impacted_targets,
+                        "full_rebuild": full_rebuild,
                     }))?
                 );
             } else {
@@ -755,6 +843,39 @@ fn load_snapshot_from_path_or_url(src: &str) -> Option<Snapshot> {
     } else {
         Snapshot::read_from_path(std::path::Path::new(src)).ok()
     }
+}
+
+/// Atomically writes one target label per line to `path` (empty file if `targets` is empty).
+fn write_target_pattern_file(path: &std::path::Path, targets: &[String]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("targets");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut content = String::new();
+    for t in targets {
+        content.push_str(t);
+        content.push('\n');
+    }
+    if let Err(err) = std::fs::write(&tmp_path, content) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// If `rel_path` is a `BUILD` or `BUILD.bazel` file, returns its Bazel package path.

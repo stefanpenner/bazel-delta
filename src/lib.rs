@@ -5,6 +5,7 @@ pub mod bazel;
 pub mod bzlmod;
 pub mod cache;
 pub mod git;
+pub mod glob;
 pub mod graph;
 pub mod hasher;
 pub mod intern;

@@ -81,6 +81,47 @@ impl Snapshot {
         }
     }
 
+    /// Atomically writes the snapshot to `path` via a sibling temp file + `rename`.
+    /// Creates parent directories if they do not exist.
+    pub fn write_to_path_atomic(&self, path: &Path, format: SnapshotFormat) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snapshot");
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let write_res = (|| -> io::Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            match format {
+                SnapshotFormat::Binary => self.write_binary(&mut writer)?,
+                SnapshotFormat::Json => self.write_json(&mut writer)?,
+            }
+            writer.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Reads a snapshot from `path`, auto-detecting `BDLT` binary vs JSON format.
     pub fn read_from_path(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
@@ -409,5 +450,44 @@ mod tests {
         assert_eq!(diff.modified, vec!["//b:test"]);
         assert!(diff.added.is_empty());
         assert!(diff.removed.is_empty());
+    }
+
+    #[test]
+    fn write_to_path_atomic_creates_parents_and_replaces_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("nested/sub/head.bdlt");
+        let s1 = Snapshot {
+            entries: vec![SnapshotEntry {
+                label: "//a:lib".into(),
+                hash: [1u8; 32],
+                kind: TargetKind::Rule,
+                rule_class: "rust_library".into(),
+                tags: vec![],
+            }],
+        };
+        let s2 = Snapshot {
+            entries: vec![SnapshotEntry {
+                label: "//a:lib".into(),
+                hash: [2u8; 32],
+                kind: TargetKind::Rule,
+                rule_class: "rust_library".into(),
+                tags: vec![],
+            }],
+        };
+
+        s1.write_to_path_atomic(&target, SnapshotFormat::Binary)
+            .unwrap();
+        assert_eq!(Snapshot::read_from_path(&target).unwrap().entries, s1.entries);
+
+        // Overwrite atomically and verify no leftover temp files remain.
+        s2.write_to_path_atomic(&target, SnapshotFormat::Binary)
+            .unwrap();
+        assert_eq!(Snapshot::read_from_path(&target).unwrap().entries, s2.entries);
+
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["head.bdlt"]);
     }
 }

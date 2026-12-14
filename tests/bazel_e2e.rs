@@ -474,3 +474,224 @@ fn git_aware_diff_detects_file_and_lockfile_changes() {
     let repos = git::diff_bzlmod_lockfile(ws, "HEAD~1", Some("HEAD")).unwrap();
     assert_eq!(repos, vec!["com_github_stretchr_testify"]);
 }
+
+/// End-to-end CLI test for merge-queue flags on `bazel-delta diff`:
+/// - `--write-head-snapshot <path>` (zero-extra-query snapshot chaining across commits)
+/// - `--target-pattern-file <path>` (sorted, deduplicated labels one per line)
+/// - `--full-if <glob>` (repeatable glob triggering `//...` + `full_rebuild: true`)
+#[test]
+fn cli_diff_merge_queue_flags_e2e() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        eprintln!("skipping cli_diff_merge_queue_flags_e2e: bazel not found");
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .expect("git failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    write_file(
+        &ws,
+        "MODULE.bazel",
+        "module(name = \"mq_e2e\", version = \"0.1.0\")\n",
+    );
+    write_file(&ws, "lib/data.txt", "v1\n");
+    write_file(
+        &ws,
+        "lib/BUILD.bazel",
+        r#"
+genrule(
+    name = "lib_gen",
+    srcs = ["data.txt"],
+    outs = ["lib.out"],
+    cmd = "cp $< $@",
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        &ws,
+        "app/BUILD.bazel",
+        r#"
+genrule(
+    name = "app_gen",
+    srcs = ["//lib:lib_gen"],
+    outs = ["app.out"],
+    cmd = "cp $< $@",
+)
+"#,
+    );
+    write_file(&ws, "unrelated/other.txt", "unchanged\n");
+    write_file(
+        &ws,
+        "unrelated/BUILD.bazel",
+        r#"
+genrule(
+    name = "unrelated_gen",
+    srcs = ["other.txt"],
+    outs = ["unrelated.out"],
+    cmd = "cp $< $@",
+)
+"#,
+    );
+    write_file(&ws, "rbe/config.txt", "rbe v1\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Commit 1: edit lib/data.txt -> should impact //app:app_gen and //lib:lib_gen only,
+    // write head snapshot atomically, and write target-pattern-file.
+    write_file(&ws, "lib/data.txt", "v2\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "edit lib"]);
+
+    let snap1 = out_dir.join("snaps/c1.bdlt");
+    let pat1 = out_dir.join("pats/c1.targets");
+    let out1 = Command::new(bin)
+        .args([
+            "diff",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--write-head-snapshot",
+            snap1.to_str().unwrap(),
+            "--target-pattern-file",
+            pat1.to_str().unwrap(),
+            "--full-if",
+            "MODULE.bazel",
+            "--full-if",
+            "rbe/**",
+            "--json",
+        ])
+        .output()
+        .expect("bazel-delta diff failed");
+    assert!(
+        out1.status.success(),
+        "diff 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(json1["full_rebuild"], serde_json::json!(false));
+    assert_eq!(
+        json1["impacted_targets"],
+        serde_json::json!(["//app:app_gen", "//lib:lib_gen"])
+    );
+    assert_eq!(
+        fs::read_to_string(&pat1).unwrap(),
+        "//app:app_gen\n//lib:lib_gen\n"
+    );
+    let loaded_snap1 = Snapshot::read_from_path(&snap1).unwrap();
+    assert_eq!(loaded_snap1.entries.len(), 3);
+
+    // Commit 2: chain from snap1 -> snap2 while editing unrelated/other.txt.
+    write_file(&ws, "unrelated/other.txt", "v2\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "edit unrelated"]);
+
+    let snap2 = out_dir.join("snaps/c2.bdlt");
+    let pat2 = out_dir.join("pats/c2.targets");
+    let out2 = Command::new(bin)
+        .args([
+            "diff",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--base-snapshot",
+            snap1.to_str().unwrap(),
+            "--write-head-snapshot",
+            snap2.to_str().unwrap(),
+            "--target-pattern-file",
+            pat2.to_str().unwrap(),
+            "--full-if",
+            "MODULE.bazel",
+            "--full-if",
+            "rbe/**",
+            "--json",
+        ])
+        .output()
+        .expect("bazel-delta diff 2 failed");
+    assert!(
+        out2.status.success(),
+        "diff 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let json2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(json2["full_rebuild"], serde_json::json!(false));
+    assert_eq!(
+        json2["impacted_targets"],
+        serde_json::json!(["//unrelated:unrelated_gen"])
+    );
+    assert_eq!(
+        fs::read_to_string(&pat2).unwrap(),
+        "//unrelated:unrelated_gen\n"
+    );
+    assert_eq!(Snapshot::read_from_path(&snap2).unwrap().entries.len(), 3);
+
+    // Commit 3: edit rbe/config.txt -> matches `--full-if rbe/**`, emits `//...`,
+    // sets `full_rebuild: true`, writes `//...` to target-pattern-file, and still writes snap3.
+    write_file(&ws, "rbe/config.txt", "rbe v2\n");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "edit rbe"]);
+
+    let snap3 = out_dir.join("snaps/c3.bdlt");
+    let pat3 = out_dir.join("pats/c3.targets");
+    let out3 = Command::new(bin)
+        .args([
+            "diff",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--base-snapshot",
+            snap2.to_str().unwrap(),
+            "--write-head-snapshot",
+            snap3.to_str().unwrap(),
+            "--target-pattern-file",
+            pat3.to_str().unwrap(),
+            "--full-if",
+            "MODULE.bazel",
+            "--full-if",
+            "rbe/**",
+            "--json",
+        ])
+        .output()
+        .expect("bazel-delta diff 3 failed");
+    assert!(
+        out3.status.success(),
+        "diff 3 failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let json3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(json3["full_rebuild"], serde_json::json!(true));
+    assert_eq!(json3["impacted_targets"], serde_json::json!(["//..."]));
+    assert_eq!(fs::read_to_string(&pat3).unwrap(), "//...\n");
+    assert_eq!(Snapshot::read_from_path(&snap3).unwrap().entries.len(), 3);
+}
