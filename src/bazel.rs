@@ -3,9 +3,10 @@
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::graph::BuildGraph;
 use crate::proto::{StreamedCqueryReader, StreamedProtoReader};
@@ -52,7 +53,57 @@ impl Default for BazelQueryOptions {
 
 /// Runs `bazel query --output=streamed_proto --order_output=no` and streams
 /// the resulting protobuf targets directly into a compact `BuildGraph`.
+/// Retries up to 2 times on transient Bazel server/JVM startup errors (e.g.
+/// `embedded_tools` extraction race, server crash, or exit codes 36/37).
 pub fn query_build_graph(opts: &BazelQueryOptions) -> Result<BuildGraph> {
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut attempt = 1u32;
+    loop {
+        match query_build_graph_once(opts) {
+            Ok(graph) => return Ok(graph),
+            Err(err) => {
+                if attempt < MAX_ATTEMPTS && is_transient_bazel_error(&err.to_string()) {
+                    let delay = Duration::from_secs(u64::from(attempt));
+                    warn!(
+                        attempt,
+                        max_attempts = MAX_ATTEMPTS,
+                        delay_secs = delay.as_secs(),
+                        error = %err,
+                        "transient bazel query error; retrying"
+                    );
+                    std::thread::sleep(delay);
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn is_transient_bazel_error(msg: &str) -> bool {
+    // Exit codes 36 (local environmental error) and 37 (unhandled Bazel exception).
+    if msg.contains("status exit status: 36")
+        || msg.contains("status exit status: 37")
+        || msg.contains("exit code: 36")
+        || msg.contains("exit code: 37")
+    {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "embedded_tools",
+        "tzdb.dat",
+        "Server terminated abruptly",
+        "FATAL: bazel crashed",
+        "Error communicating with Bazel server",
+        "Another command",
+        "corrupt installation",
+        "Connection refused",
+    ];
+    PATTERNS.iter().any(|p| msg.contains(p))
+}
+
+fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
     let mut cmd = Command::new(&opts.bazel_bin);
     cmd.current_dir(&opts.workspace_path);
 
@@ -63,11 +114,14 @@ pub fn query_build_graph(opts: &BazelQueryOptions) -> Result<BuildGraph> {
     match opts.mode {
         QueryMode::Query => {
             cmd.arg("query")
+                .arg("--noshow_progress")
                 .arg("--output=streamed_proto")
                 .arg("--order_output=no");
         }
         QueryMode::Cquery => {
-            cmd.arg("cquery").arg("--output=streamed_proto");
+            cmd.arg("cquery")
+                .arg("--noshow_progress")
+                .arg("--output=streamed_proto");
             if let Some(plat) = &opts.platforms {
                 cmd.arg(format!("--platforms={plat}"));
             }
@@ -173,5 +227,23 @@ fn collect_imported_bazelrc(workspace_path: &Path, rel_rc: &Path, out: &mut Vec<
                 collect_imported_bazelrc(workspace_path, &next_rel, out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transient_vs_permanent_bazel_errors() {
+        assert!(is_transient_bazel_error(
+            "bazel query failed with status exit status: 1:\nCaused by: java.io.FileNotFoundException: /cache/embedded_tools/jdk/lib/tzdb.dat"
+        ));
+        assert!(is_transient_bazel_error(
+            "bazel query failed with status exit status: 37:\nServer terminated abruptly"
+        ));
+        assert!(!is_transient_bazel_error(
+            "bazel query failed with status exit status: 7:\nERROR: no such package 'foo': BUILD file not found"
+        ));
     }
 }

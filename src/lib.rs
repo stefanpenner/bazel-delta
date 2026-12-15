@@ -10,5 +10,6 @@ pub mod graph;
 pub mod hasher;
 pub mod intern;
 pub mod label;
+pub mod mq_impact;
 pub mod proto;
 pub mod snapshot;

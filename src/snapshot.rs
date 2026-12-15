@@ -7,11 +7,14 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use rustc_hash::FxHashSet;
+
 use crate::graph::{BuildGraph, TargetKind};
 use crate::hasher::{GraphHashes, hex_decode, hex_encode};
 
 const MAGIC: &[u8; 4] = b"BDLT";
-const FORMAT_VERSION: u8 = 1;
+/// v2 incorporates `.bzl` `subinclude` hashes into package rule Merkle hashes.
+const FORMAT_VERSION: u8 = 2;
 
 /// Output/input serialization format for target hash snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +275,8 @@ pub struct DiffFilter {
     pub include_tags: Vec<String>,
     /// Target must not have any of these tags.
     pub exclude_tags: Vec<String>,
+    /// Explicit labels (e.g. expanded from `--include-suite`) exempted from `"manual"` tag exclusion.
+    pub allow_manual_labels: FxHashSet<String>,
 }
 
 impl DiffFilter {
@@ -292,7 +297,12 @@ impl DiffFilter {
         {
             return false;
         }
-        if self.exclude_tags.iter().any(|t| entry.tags.contains(t)) {
+        if self.exclude_tags.iter().any(|t| {
+            if t == "manual" && self.allow_manual_labels.contains(&entry.label) {
+                return false;
+            }
+            entry.tags.contains(t)
+        }) {
             return false;
         }
         true
@@ -450,6 +460,18 @@ mod tests {
         assert_eq!(diff.modified, vec!["//b:test"]);
         assert!(diff.added.is_empty());
         assert!(diff.removed.is_empty());
+
+        // Suite-exempted manual label should pass through while other manual labels remain excluded.
+        let mut allow_manual = FxHashSet::default();
+        allow_manual.insert("//c:new_test".to_string());
+        let suite_filter = DiffFilter {
+            exclude_tags: vec!["manual".into()],
+            allow_manual_labels: allow_manual,
+            ..Default::default()
+        };
+        let diff_suite = diff_snapshots(&s1, &s2, &suite_filter);
+        assert_eq!(diff_suite.added, vec!["//c:new_test"]);
+        assert_eq!(diff_suite.modified, vec!["//b:test"]);
     }
 
     #[test]

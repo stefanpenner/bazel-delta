@@ -836,3 +836,397 @@ genrule(
     let snap2 = head_blob_dir.join("bazel-delta.bdlt");
     assert_eq!(Snapshot::read_from_path(&snap2).unwrap().entries.len(), 3);
 }
+
+/// Real Bazel E2E test covering:
+/// 1. `--include-suite`: expands nested `test_suite` containing `manual` targets so ONLY
+///    affected suite members are returned (unrelated `manual` tests stay excluded).
+/// 2. Snapshot-narrowed `BUILD.bazel` edits: adding 1 target to a multi-target `BUILD.bazel`
+///    when `base_snapshot` is present invalidates ONLY that added target (not untouched siblings).
+/// 3. `.bzl` `subinclude` invalidation: changing a Starlark macro/rule implementation invalidates
+///    ONLY packages that `load()` that `.bzl` file (and their transitive suite members).
+/// 4. `mq-impact` single-query batch plugin: new file in crate does NOT falsely hit `Cargo.toml`
+///    `mq-barrier`, real `Cargo.toml` edit DOES hit `mq-barrier`, subpackage `BUILD.bazel` stays
+///    scoped, and suite expansion works identically in one query.
+#[test]
+fn real_bazel_include_suite_bzl_subinclude_snapshot_build_and_mq_impact() {
+    if Command::new("bazel").arg("--version").output().is_err()
+        || Command::new("git").arg("--version").output().is_err()
+    {
+        eprintln!("skipping real_bazel_include_suite_bzl_subinclude_snapshot_build_and_mq_impact");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let blob_dir = tmp.path().join("blobs");
+    fs::create_dir_all(&ws).unwrap();
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .expect("git failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+
+    write_file(
+        &ws,
+        "MODULE.bazel",
+        "module(name = \"suite_e2e\", version = \"0.1.0\")\n",
+    );
+    write_file(
+        &ws,
+        "BUILD.bazel",
+        r#"
+filegroup(
+    name = "mq_barrier_inputs",
+    srcs = ["//pkg_a:Cargo.toml"],
+    tags = ["mq-barrier"],
+)
+"#,
+    );
+    write_file(
+        &ws,
+        "macros/BUILD.bazel",
+        "exports_files([\"wrap.bzl\"])\n",
+    );
+    write_file(
+        &ws,
+        "macros/wrap.bzl",
+        r##"
+def _wrap_test_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(output = out, content = "#!/usr/bin/env sh\nexit 0\n", is_executable = True)
+    return [DefaultInfo(executable = out, runfiles = ctx.runfiles(files = [out] + ctx.files.deps))]
+
+wrap_test = rule(
+    implementation = _wrap_test_impl,
+    test = True,
+    attrs = {"deps": attr.label_list(allow_files = True)},
+)
+"##,
+    );
+    write_file(&ws, "pkg_a/Cargo.toml", "[package]\nname = \"a\"\n");
+    write_file(&ws, "pkg_a/a.txt", "a1\n");
+    write_file(&ws, "pkg_a/sibling.txt", "s1\n");
+    write_file(
+        &ws,
+        "pkg_a/BUILD.bazel",
+        r#"
+load("//macros:wrap.bzl", "wrap_test")
+exports_files(["Cargo.toml"])
+
+wrap_test(
+    name = "a_test",
+    deps = ["a.txt"],
+    visibility = ["//visibility:public"],
+)
+
+wrap_test(
+    name = "sibling_test",
+    deps = ["sibling.txt"],
+    visibility = ["//visibility:public"],
+)
+
+wrap_test(
+    name = "unrelated_manual_test",
+    deps = ["a.txt"],
+    tags = ["manual"],
+)
+"#,
+    );
+    write_file(&ws, "pkg_b/b.txt", "b1\n");
+    write_file(
+        &ws,
+        "pkg_b/BUILD.bazel",
+        r#"
+genrule(
+    name = "b_gen",
+    srcs = ["b.txt"],
+    outs = ["b.out"],
+    cmd = "cp $< $@",
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        &ws,
+        "matrix/BUILD.bazel",
+        r#"
+load("//macros:wrap.bzl", "wrap_test")
+
+wrap_test(
+    name = "win_a_test",
+    deps = ["//pkg_a:a_test"],
+    tags = ["manual", "windows"],
+)
+
+wrap_test(
+    name = "win_sibling_test",
+    deps = ["//pkg_a:sibling_test"],
+    tags = ["manual", "windows"],
+)
+
+test_suite(
+    name = "windows",
+    tags = ["manual"],
+    tests = [":win_a_test", ":win_sibling_test"],
+)
+
+test_suite(
+    name = "verify_matrix",
+    tags = ["manual"],
+    tests = [":windows"],
+)
+"#,
+    );
+
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+    let sha0 = run_git(&["rev-parse", "HEAD"]);
+
+    // Seed baseline snapshot at sha0.
+    let snap0 = blob_dir.join(&sha0).join("bazel-delta.bdlt");
+    fs::create_dir_all(snap0.parent().unwrap()).unwrap();
+    let gen0 = Command::new(bin)
+        .args([
+            "generate-hashes",
+            snap0.to_str().unwrap(),
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--no-default-seeds",
+        ])
+        .output()
+        .expect("generate-hashes failed");
+    assert!(
+        gen0.status.success(),
+        "generate-hashes failed: {}",
+        String::from_utf8_lossy(&gen0.stderr)
+    );
+
+    // 1. Test `mq-impact` at sha0: new file in pkg_a stays Scoped & picks ONLY win_a_test/win_sibling_test
+    //    (NOT Cargo.toml mq-barrier!), while editing pkg_a/Cargo.toml triggers mq_barrier_tag.
+    let mq_req = serde_json::json!({
+        "schema_version": 1,
+        "base_sha": sha0,
+        "changes": [
+            {"id": "new_file", "paths": ["pkg_a/new_module.rs"]},
+            {"id": "edit_a", "paths": ["pkg_a/a.txt"]},
+            {"id": "edit_cargo", "paths": ["pkg_a/Cargo.toml"]},
+            {"id": "edit_build", "paths": ["pkg_a/BUILD.bazel"]},
+            {"id": "edit_bzl", "paths": ["macros/wrap.bzl"]},
+        ]
+    });
+    let mut mq_child = Command::new(bin)
+        .args([
+            "mq-impact",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--universe",
+            "//...",
+            "--universe",
+            "//matrix:verify_matrix",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mq-impact");
+    use std::io::Write;
+    mq_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(mq_req.to_string().as_bytes())
+        .unwrap();
+    let mq_out = mq_child.wait_with_output().unwrap();
+    assert!(
+        mq_out.status.success(),
+        "mq-impact failed: {}",
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_json: serde_json::Value = serde_json::from_slice(&mq_out.stdout).unwrap();
+    assert_eq!(mq_json["results"]["new_file"]["mode"], "scoped");
+    assert_eq!(mq_json["results"]["new_file"]["barrier_class"], "none");
+    assert_eq!(mq_json["results"]["edit_cargo"]["mode"], "barrier");
+    assert_eq!(mq_json["results"]["edit_cargo"]["barrier_class"], "mq_barrier_tag");
+    assert_eq!(mq_json["results"]["edit_build"]["mode"], "scoped");
+    assert!(
+        mq_json["results"]["edit_build"]["verify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "//pkg_a:all")
+    );
+    let edit_a_verify: Vec<&str> = mq_json["results"]["edit_a"]["verify"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(edit_a_verify.contains(&"//pkg_a:a_test"));
+    assert!(edit_a_verify.contains(&"//matrix:win_a_test"));
+    assert!(!edit_a_verify.contains(&"//matrix:win_sibling_test"));
+    assert!(!edit_a_verify.contains(&"//pkg_a:unrelated_manual_test"));
+
+    // `.bzl` edit impacts pkg_a + matrix (which load wrap.bzl), NOT pkg_b!
+    let edit_bzl_verify: Vec<&str> = mq_json["results"]["edit_bzl"]["verify"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(edit_bzl_verify.contains(&"//pkg_a:a_test"));
+    assert!(edit_bzl_verify.contains(&"//matrix:win_a_test"));
+    assert!(!edit_bzl_verify.contains(&"//pkg_b:b_gen"));
+
+    // 2. Commit 1: edit `pkg_a/a.txt` and run `diff --include-suite //matrix:verify_matrix --rule-class *_test`.
+    write_file(&ws, "pkg_a/a.txt", "a2\n");
+    run_git(&["add", "pkg_a/a.txt"]);
+    run_git(&["commit", "-m", "edit a"]);
+    let sha1 = run_git(&["rev-parse", "HEAD"]);
+
+    let d1 = Command::new(bin)
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--rule-class",
+            "*_test",
+            "--include-suite",
+            "//matrix:verify_matrix",
+            "--json",
+        ])
+        .env("MQ_BASE_SHA", &sha0)
+        .env("MQ_HEAD_SHA", &sha1)
+        .env("MQ_LOCAL_BLOB_DIR", &blob_dir)
+        .output()
+        .expect("diff 1 failed");
+    assert!(
+        d1.status.success(),
+        "diff 1 failed: {}",
+        String::from_utf8_lossy(&d1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&d1.stdout).unwrap();
+    assert_eq!(j1["base_snapshot_hit"], true);
+    assert_eq!(
+        j1["impacted_targets"],
+        serde_json::json!(["//matrix:win_a_test", "//pkg_a:a_test"])
+    );
+
+    // 3. Commit 2: add a new target in `pkg_a/BUILD.bazel` while base_snapshot is a HIT.
+    //    MUST impact ONLY `//pkg_a:added_test` — NOT untouched `//pkg_a:a_test` or `//pkg_a:sibling_test`!
+    write_file(&ws, "pkg_a/added.txt", "added\n");
+    let mut build_a = fs::read_to_string(ws.join("pkg_a/BUILD.bazel")).unwrap();
+    build_a.push_str(
+        r#"
+wrap_test(
+    name = "added_test",
+    deps = ["added.txt"],
+)
+"#,
+    );
+    write_file(&ws, "pkg_a/BUILD.bazel", &build_a);
+    run_git(&["add", "pkg_a/added.txt", "pkg_a/BUILD.bazel"]);
+    run_git(&["commit", "-m", "add target in pkg_a/BUILD.bazel"]);
+    let sha2 = run_git(&["rev-parse", "HEAD"]);
+
+    let d2 = Command::new(bin)
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--rule-class",
+            "*_test",
+            "--include-suite",
+            "//matrix:verify_matrix",
+            "--json",
+        ])
+        .env("MQ_BASE_SHA", &sha1)
+        .env("MQ_HEAD_SHA", &sha2)
+        .env("MQ_LOCAL_BLOB_DIR", &blob_dir)
+        .output()
+        .expect("diff 2 failed");
+    assert!(
+        d2.status.success(),
+        "diff 2 failed: {}",
+        String::from_utf8_lossy(&d2.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&d2.stdout).unwrap();
+    assert_eq!(j2["base_snapshot_hit"], true);
+    assert_eq!(
+        j2["impacted_targets"],
+        serde_json::json!(["//pkg_a:added_test"])
+    );
+
+    // 4. Commit 3: edit only `_wrap_test_impl` body in `macros/wrap.bzl` (no attribute changes).
+    //    MUST invalidate rules in `pkg_a` and `matrix`, NOT `pkg_b:b_gen`!
+    write_file(
+        &ws,
+        "macros/wrap.bzl",
+        r##"
+def _wrap_test_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(output = out, content = "#!/usr/bin/env sh\necho v2\nexit 0\n", is_executable = True)
+    return [DefaultInfo(executable = out, runfiles = ctx.runfiles(files = [out] + ctx.files.deps))]
+
+wrap_test = rule(
+    implementation = _wrap_test_impl,
+    test = True,
+    attrs = {"deps": attr.label_list(allow_files = True)},
+)
+"##,
+    );
+    run_git(&["add", "macros/wrap.bzl"]);
+    run_git(&["commit", "-m", "edit wrap.bzl impl"]);
+    let sha3 = run_git(&["rev-parse", "HEAD"]);
+
+    let d3 = Command::new(bin)
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--include-suite",
+            "//matrix:verify_matrix",
+            "--json",
+        ])
+        .env("MQ_BASE_SHA", &sha2)
+        .env("MQ_HEAD_SHA", &sha3)
+        .env("MQ_LOCAL_BLOB_DIR", &blob_dir)
+        .output()
+        .expect("diff 3 failed");
+    assert!(
+        d3.status.success(),
+        "diff 3 failed: {}",
+        String::from_utf8_lossy(&d3.stderr)
+    );
+    let j3: serde_json::Value = serde_json::from_slice(&d3.stdout).unwrap();
+    let targets3: Vec<&str> = j3["impacted_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(targets3.contains(&"//pkg_a:a_test"));
+    assert!(targets3.contains(&"//matrix:win_a_test"));
+    assert!(!targets3.contains(&"//pkg_b:b_gen"));
+    assert!(!targets3.contains(&"//pkg_a:unrelated_manual_test"));
+
+    let _ = Command::new("bazel").current_dir(&ws).arg("shutdown").output();
+}

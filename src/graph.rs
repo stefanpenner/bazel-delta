@@ -127,6 +127,7 @@ impl BuildGraph {
             }
         }
 
+        graph.link_build_subincludes(workspace_root);
         graph.build_reverse_edges();
         Ok(graph)
     }
@@ -201,8 +202,91 @@ impl BuildGraph {
             }
         }
 
+        graph.link_build_subincludes(workspace_root);
         graph.build_reverse_edges();
         Ok(graph)
+    }
+
+    /// Links every main-repo `Rule` in package `pkg` to the `.bzl` `subinclude` nodes
+    /// loaded by `pkg/BUILD` or `pkg/BUILD.bazel` (without linking to the `BUILD` file itself).
+    ///
+    /// This gives exact `.bzl` invalidation in both `reverse_deps` and Merkle-DAG hashing
+    /// (including Starlark rule `_impl` changes that do not alter attributes), while keeping
+    /// untouched rules' hashes stable when unrelated rules in `pkg/BUILD.bazel` are edited.
+    pub fn link_build_subincludes(&mut self, workspace_root: Option<&std::path::Path>) {
+        let mut pkg_subincludes: FxHashMap<String, Vec<NodeId>> = FxHashMap::default();
+        let mut maybe_stubs: Vec<NodeId> = Vec::new();
+
+        for node in &self.nodes {
+            if node.kind != TargetKind::SourceFile || node.deps.is_empty() {
+                continue;
+            }
+            let lbl = self.interner.resolve(node.label);
+            let Some(parsed) = parse_label(lbl) else {
+                continue;
+            };
+            if !parsed.is_main_repo() || !matches!(parsed.name, "BUILD" | "BUILD.bazel") {
+                continue;
+            }
+            maybe_stubs.extend(node.deps.iter().copied());
+            pkg_subincludes
+                .entry(parsed.package.to_owned())
+                .or_default()
+                .extend(node.deps.iter().copied());
+        }
+
+        if pkg_subincludes.is_empty() {
+            return;
+        }
+
+        // Resolve any main-repo `.bzl` subinclude nodes that remained `ExternalStub`
+        // (e.g. when querying a narrower scope than `//...:*`) so both `path_to_source_node`
+        // and file-content hashing see them on disk.
+        if let Some(root) = workspace_root {
+            for dep_id in maybe_stubs {
+                let idx = dep_id.0 as usize;
+                if self.nodes[idx].kind == TargetKind::ExternalStub {
+                    let lbl = self.interner.resolve(self.nodes[idx].label);
+                    if let Some(parsed) = parse_label(lbl) {
+                        if let Some(rel) = parsed.to_workspace_rel_path() {
+                            let full = root.join(&rel);
+                            if full.is_file() {
+                                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                self.nodes[idx].kind = TargetKind::SourceFile;
+                                self.nodes[idx].source_path = Some(full);
+                                self.path_to_source_node.insert(rel_str, dep_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for subs in pkg_subincludes.values_mut() {
+            subs.sort_unstable();
+            subs.dedup();
+        }
+
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].kind != TargetKind::Rule {
+                continue;
+            }
+            let lbl = self.interner.resolve(self.nodes[i].label);
+            let Some(parsed) = parse_label(lbl) else {
+                continue;
+            };
+            if !parsed.is_main_repo() {
+                continue;
+            }
+            let Some(subs) = pkg_subincludes.get(parsed.package) else {
+                continue;
+            };
+            let self_id = NodeId(i as u32);
+            let deps = &mut self.nodes[i].deps;
+            deps.extend(subs.iter().copied().filter(|&d| d != self_id));
+            deps.sort_unstable();
+            deps.dedup();
+        }
     }
 
     fn ingest_configured_target(
@@ -534,6 +618,78 @@ impl BuildGraph {
         let norm = normalize_label(label);
         let sym = self.interner.get(norm.as_ref())?;
         self.label_to_node.get(&sym).copied()
+    }
+
+    #[inline]
+    pub fn rule_class_of(&self, id: NodeId) -> Option<&str> {
+        self.nodes[id.0 as usize]
+            .rule_class
+            .map(|sym| self.interner.resolve(sym))
+    }
+
+    #[inline]
+    pub fn has_tag(&self, id: NodeId, tag: &str) -> bool {
+        self.nodes[id.0 as usize]
+            .tags
+            .iter()
+            .any(|&sym| self.interner.resolve(sym) == tag)
+    }
+
+    /// Returns all main-repo `Rule` nodes belonging to `pkg` (without leading `//`).
+    pub fn rules_in_package(&self, pkg: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.kind != TargetKind::Rule {
+                continue;
+            }
+            if let Some(parsed) = parse_label(self.interner.resolve(node.label)) {
+                if parsed.is_main_repo() && parsed.package == pkg {
+                    out.push(NodeId(i as u32));
+                }
+            }
+        }
+        out
+    }
+
+    /// Transitively expands `test_suite` labels through nested `test_suite` rules and returns
+    /// all member rule `NodeId`s (excluding `test_suite` wrapper targets themselves).
+    ///
+    /// Used so explicit suites like `//rbe:verify_matrix` can include their affected `manual`
+    /// member tests without pulling in unrelated `manual` targets or running the full suite.
+    pub fn expand_suites(&self, suite_labels: &[String]) -> FxHashSet<NodeId> {
+        let mut visited: FxHashSet<NodeId> = FxHashSet::default();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+        let mut members: FxHashSet<NodeId> = FxHashSet::default();
+
+        for raw in suite_labels {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(id) = self.node_by_label(trimmed) {
+                if visited.insert(id) {
+                    queue.push_back(id);
+                }
+            }
+        }
+
+        while let Some(curr) = queue.pop_front() {
+            let node = &self.nodes[curr.0 as usize];
+            if node.kind != TargetKind::Rule {
+                continue;
+            }
+            if self.rule_class_of(curr) == Some("test_suite") {
+                for &dep in &node.deps {
+                    if visited.insert(dep) {
+                        queue.push_back(dep);
+                    }
+                }
+            } else {
+                members.insert(curr);
+            }
+        }
+
+        members
     }
 
     /// Computes all targets transitively depending on `seeds` (including `seeds` themselves)
@@ -909,5 +1065,115 @@ mod tests {
 
         let levels = g.topological_scc_levels();
         assert_eq!(levels.len(), 3);
+    }
+
+    #[test]
+    fn link_build_subincludes_propagates_bzl_without_linking_build_file() {
+        let mut g = BuildGraph::with_capacity(8);
+        g.ingest_target(
+            Target {
+                r#type: Some(target_type::SOURCE_FILE),
+                source_file: Some(SourceFile {
+                    name: Some("//rbe:defs.bzl".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        g.ingest_target(
+            Target {
+                r#type: Some(target_type::SOURCE_FILE),
+                source_file: Some(SourceFile {
+                    name: Some("//pkg:BUILD.bazel".into()),
+                    subinclude: vec!["//rbe:defs.bzl".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        g.ingest_target(
+            Target {
+                r#type: Some(target_type::RULE),
+                rule: Some(Rule {
+                    name: Some("//pkg:lib".into()),
+                    rule_class: Some("rust_library".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        g.ingest_target(
+            Target {
+                r#type: Some(target_type::RULE),
+                rule: Some(Rule {
+                    name: Some("//other:lib".into()),
+                    rule_class: Some("rust_library".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        g.link_build_subincludes(None);
+        g.build_reverse_edges();
+
+        let bzl = g.node_by_label("//rbe:defs.bzl").unwrap();
+        let pkg_lib = g.node_by_label("//pkg:lib").unwrap();
+        let other_lib = g.node_by_label("//other:lib").unwrap();
+        let build_file = g.node_by_label("//pkg:BUILD.bazel").unwrap();
+
+        let bzl_rdeps = g.reverse_deps(&[bzl]);
+        assert!(bzl_rdeps.contains(&pkg_lib));
+        assert!(!bzl_rdeps.contains(&other_lib));
+
+        // Editing BUILD.bazel itself must NOT create an edge to untouched rules in //pkg.
+        let build_rdeps = g.reverse_deps(&[build_file]);
+        assert!(!build_rdeps.contains(&pkg_lib));
+    }
+
+    #[test]
+    fn expand_suites_collects_nested_manual_members_without_suites() {
+        let mut g = BuildGraph::with_capacity(8);
+        for (name, rc, deps, tags) in [
+            ("//rbe:verify_matrix", "test_suite", vec!["//rbe/verify:all_matrix"], vec!["manual"]),
+            (
+                "//rbe/verify:all_matrix",
+                "test_suite",
+                vec!["//rbe/verify:win_a", "//rbe/verify:lockstep_a"],
+                vec!["manual"],
+            ),
+            ("//rbe/verify:win_a", "windows_rbe_test", vec![], vec!["manual", "windows"]),
+            ("//rbe/verify:lockstep_a", "linux_lockstep_test", vec![], vec!["manual", "lockstep"]),
+            ("//site:manual_only", "sh_test", vec![], vec!["manual"]),
+        ] {
+            g.ingest_target(
+                Target {
+                    r#type: Some(target_type::RULE),
+                    rule: Some(Rule {
+                        name: Some(name.into()),
+                        rule_class: Some(rc.into()),
+                        rule_input: deps.into_iter().map(str::to_string).collect(),
+                        attribute: vec![Attribute {
+                            name: Some("tags".into()),
+                            string_list_value: tags.into_iter().map(str::to_string).collect(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        g.build_reverse_edges();
+
+        let members = g.expand_suites(&["//rbe:verify_matrix".to_string()]);
+        let labels: Vec<&str> = members.iter().map(|&id| g.label_of(id)).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"//rbe/verify:win_a"));
+        assert!(labels.contains(&"//rbe/verify:lockstep_a"));
     }
 }

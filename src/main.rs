@@ -12,6 +12,7 @@ use bazel_delta::glob::matches_glob;
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
+use bazel_delta::mq_impact::{ImpactRequest, MqImpactConfig, build_file_package, run_mq_impact};
 use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, diff_snapshots};
 
 #[derive(Parser)]
@@ -191,6 +192,10 @@ enum Commands {
         /// Exclude targets with any of these tags.
         #[arg(long = "exclude-tag", value_delimiter = ',')]
         exclude_tags: Vec<String>,
+
+        /// Repeatable `test_suite` label(s) whose transitive member targets bypass default `manual` exclusion.
+        #[arg(long = "include-suite")]
+        include_suites: Vec<String>,
     },
 
     /// Git-aware PR target determinator: diffs HEAD (or working tree) against `--base <ref>`,
@@ -266,9 +271,45 @@ enum Commands {
         #[arg(long)]
         include_manual: bool,
 
+        /// Repeatable `test_suite` label(s) (e.g. `//rbe:verify_matrix`) whose transitive member
+        /// targets bypass default `manual` exclusion so only affected suite members are returned.
+        #[arg(long = "include-suite")]
+        include_suites: Vec<String>,
+
         /// Output structured JSON (`changed_files`, `changed_external_repos`, `impacted_targets`, `full_rebuild`).
         #[arg(long)]
         json: bool,
+    },
+
+    /// Single-query `git-mq` batch impact plugin (`ImpactRequest` JSON v1 on stdin -> `ImpactResponse` JSON v1 on stdout).
+    MqImpact {
+        /// Path to the Bazel workspace root.
+        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+        workspace_path: PathBuf,
+
+        /// Path to the bazel binary.
+        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+        bazel_path: String,
+
+        /// Bazel query expression used to ingest the build graph.
+        #[arg(short = 'q', long, default_value = "//...:*")]
+        query: String,
+
+        /// Repeatable universe patterns (e.g. `//...`, `//rbe:verify_matrix`).
+        #[arg(long = "universe")]
+        universe: Vec<String>,
+
+        /// Repeatable target labels always included in every scoped `verify` set.
+        #[arg(long = "always-verify")]
+        always_verify: Vec<String>,
+
+        /// Repeatable target labels excluded from `affected` overlap checks.
+        #[arg(long = "exclude-affected")]
+        exclude_affected: Vec<String>,
+
+        /// Repeatable workspace-relative path globs that force a `structural` barrier.
+        #[arg(long = "barrier-path")]
+        barrier_paths: Vec<String>,
     },
 
     /// Print a deterministic, self-versioning CI cache key for snapshots or stat caches.
@@ -406,6 +447,7 @@ fn main() -> Result<()> {
                 rule_classes,
                 include_tags,
                 exclude_tags,
+                allow_manual_labels: Default::default(),
             };
             let diff = diff_snapshots(&s1, &s2, &filter);
             info!(
@@ -441,6 +483,7 @@ fn main() -> Result<()> {
             git_base,
             git_head,
             exclude_tags,
+            include_suites,
         } => {
             if let Some(base) = git_base {
                 changed_files.extend(git::changed_files(
@@ -456,6 +499,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let graph = query_build_graph(&opts)?;
+            let suite_member_ids = graph.expand_suites(&include_suites);
             let mut seed_nodes = Vec::new();
             for f in &changed_files {
                 let norm = f.replace('\\', "/");
@@ -472,10 +516,13 @@ fn main() -> Result<()> {
                         return None;
                     }
                     if !exclude_tags.is_empty()
-                        && node
-                            .tags
-                            .iter()
-                            .any(|&t| exclude_tags.iter().any(|ex| ex == graph.interner.resolve(t)))
+                        && node.tags.iter().any(|&t| {
+                            let tag = graph.interner.resolve(t);
+                            if tag == "manual" && suite_member_ids.contains(&id) {
+                                return false;
+                            }
+                            exclude_tags.iter().any(|ex| ex == tag)
+                        })
                     {
                         return None;
                     }
@@ -505,6 +552,7 @@ fn main() -> Result<()> {
             target_pattern_file,
             full_if,
             include_manual,
+            include_suites,
             json,
         } => {
             if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
@@ -616,6 +664,17 @@ fn main() -> Result<()> {
                     ..Default::default()
                 };
                 let graph = query_build_graph(&opts)?;
+                let base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
+                let base_snapshot_hit = base_snap.is_some();
+
+                // Expand explicit `--include-suite` labels (e.g. `//rbe:verify_matrix`) so
+                // their affected `manual` member targets pass through while unrelated `manual`
+                // targets remain excluded.
+                let suite_member_ids = graph.expand_suites(&include_suites);
+                let suite_member_labels: rustc_hash::FxHashSet<String> = suite_member_ids
+                    .iter()
+                    .map(|&id| graph.label_of(id).to_owned())
+                    .collect();
 
                 let impacted_ids: Vec<NodeId> = if global_seed_changed {
                     (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
@@ -625,19 +684,15 @@ fn main() -> Result<()> {
                         if let Some(&id) = graph.path_to_source_node.get(f) {
                             seeds.push(id);
                         }
-                        // Adversarial fix: editing `pkg/BUILD.bazel` or `pkg/BUILD` (e.g. changing
-                        // `copts`) doesn't create a rule->BUILD dep edge; seed all rules in `pkg`.
-                        if let Some(pkg) = build_file_package(f) {
-                            for (i, node) in graph.nodes.iter().enumerate() {
-                                if node.kind == TargetKind::Rule {
-                                    if let Some(p) =
-                                        parse_label(graph.interner.resolve(node.label))
-                                    {
-                                        if p.is_main_repo() && p.package == pkg {
-                                            seeds.push(NodeId(i as u32));
-                                        }
-                                    }
-                                }
+                        // When no base snapshot is available, editing `pkg/BUILD.bazel` or
+                        // `pkg/BUILD` (e.g. changing `copts`) doesn't create a rule->BUILD dep
+                        // edge, so conservatively seed all rules in `pkg`.
+                        // When `base_snap` IS present, `diff_snapshots` compares exact per-rule
+                        // intrinsic & transitive Merkle hashes, avoiding false invalidation of
+                        // untouched sibling targets in `pkg/BUILD.bazel`.
+                        if !base_snapshot_hit {
+                            if let Some(pkg) = build_file_package(f) {
+                                seeds.extend(graph.rules_in_package(pkg));
                             }
                         }
                     }
@@ -670,11 +725,11 @@ fn main() -> Result<()> {
                         if node.kind != TargetKind::Rule {
                             return None;
                         }
+                        let rc = node
+                            .rule_class
+                            .map(|s| graph.interner.resolve(s))
+                            .unwrap_or("");
                         if !rule_classes.is_empty() {
-                            let rc = node
-                                .rule_class
-                                .map(|s| graph.interner.resolve(s))
-                                .unwrap_or("");
                             let matched = rule_classes.iter().any(|pat| {
                                 if let Some(suf) = pat.strip_prefix('*') {
                                     rc.ends_with(suf)
@@ -687,10 +742,15 @@ fn main() -> Result<()> {
                             if !matched {
                                 return None;
                             }
+                        } else if !include_suites.is_empty() && rc == "test_suite" {
+                            return None;
                         }
                         if !exclude_tags.is_empty()
                             && node.tags.iter().any(|&t| {
                                 let tag = graph.interner.resolve(t);
+                                if tag == "manual" && suite_member_ids.contains(&id) {
+                                    return false;
+                                }
                                 exclude_tags.iter().any(|ex| ex == tag)
                             })
                         {
@@ -711,8 +771,6 @@ fn main() -> Result<()> {
                     })
                     .collect();
 
-                let base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
-                let base_snapshot_hit = base_snap.is_some();
                 if base_snap.is_some() || write_head_snapshot.is_some() {
                     let hashes = compute_graph_hashes(
                         &graph,
@@ -731,9 +789,31 @@ fn main() -> Result<()> {
                             rule_classes: rule_classes.clone(),
                             include_tags: Vec::new(),
                             exclude_tags: exclude_tags.clone(),
+                            allow_manual_labels: suite_member_labels,
                         };
                         let snap_diff = diff_snapshots(base_snap, &head_snap, &filter);
                         for lbl in snap_diff.impacted() {
+                            if !include_suites.is_empty()
+                                && rule_classes.is_empty()
+                                && graph
+                                    .node_by_label(lbl)
+                                    .and_then(|id| graph.rule_class_of(id))
+                                    == Some("test_suite")
+                            {
+                                continue;
+                            }
+                            if json && !target_tags.contains_key(lbl) {
+                                if let Some(id) = graph.node_by_label(lbl) {
+                                    let tags: Vec<String> = graph.nodes[id.0 as usize]
+                                        .tags
+                                        .iter()
+                                        .map(|&t| graph.interner.resolve(t).to_owned())
+                                        .collect();
+                                    if !tags.is_empty() {
+                                        target_tags.insert(lbl.to_owned(), tags);
+                                    }
+                                }
+                            }
                             targets.push(lbl.to_owned());
                         }
                     }
@@ -797,6 +877,38 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::MqImpact {
+            workspace_path,
+            bazel_path,
+            query,
+            universe,
+            always_verify,
+            exclude_affected,
+            barrier_paths,
+        } => {
+            let t0 = Instant::now();
+            let req: ImpactRequest = serde_json::from_reader(std::io::stdin())
+                .context("failed to parse git-mq ImpactRequest JSON from stdin")?;
+            let cfg = MqImpactConfig {
+                universe: if universe.is_empty() {
+                    vec!["//...".to_string()]
+                } else {
+                    universe
+                },
+                always_verify,
+                exclude_affected,
+                barrier_paths,
+                query_expression: query,
+            };
+            let resp = run_mq_impact(&bazel_path, &workspace_path, &cfg, &req)?;
+            info!(
+                items = resp.results.len(),
+                elapsed_ms = t0.elapsed().as_millis(),
+                "computed git-mq batch impact"
+            );
+            println!("{}", serde_json::to_string(&resp)?);
+        }
+
         Commands::CacheKey {
             kind,
             platform,
@@ -823,7 +935,7 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let (prefix, schema) = match kind {
-                CacheKeyKind::Snapshot => ("snap", "bdlt1"),
+                CacheKeyKind::Snapshot => ("snap", "bdlt2"),
                 CacheKeyKind::Stat => ("stat", "bdlc2"),
             };
             println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
@@ -922,19 +1034,6 @@ fn write_target_pattern_file(path: &std::path::Path, targets: &[String]) -> std:
         return Err(err);
     }
     Ok(())
-}
-
-/// If `rel_path` is a `BUILD` or `BUILD.bazel` file, returns its Bazel package path.
-fn build_file_package(rel_path: &str) -> Option<&str> {
-    if rel_path == "BUILD" || rel_path == "BUILD.bazel" {
-        Some("")
-    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD.bazel") {
-        Some(pkg)
-    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD") {
-        Some(pkg)
-    } else {
-        None
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
