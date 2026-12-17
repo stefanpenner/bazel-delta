@@ -1,6 +1,8 @@
 //! Real end-to-end integration tests against the installed Bazel 8/9 binary,
 //! plus large-scale synthetic graph & cycle-safety tests.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -61,6 +63,7 @@ fn real_bazel_bzlmod_e2e_diff() {
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
+    let _bazel_guard = common::BazelShutdownGuard::new(ws);
 
     write_file(ws, "MODULE.bazel", "module(name = \"delta_e2e\", version = \"0.1.0\")\n");
     write_file(ws, "lib/data.txt", "v1\n");
@@ -175,6 +178,7 @@ fn real_bazel_cquery_select_platform_resolution() {
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
+    let _bazel_guard = common::BazelShutdownGuard::new(ws);
 
     write_file(ws, "MODULE.bazel", "module(name = \"cquery_e2e\", version = \"0.1.0\")\n");
     write_file(ws, "pkg/linux.txt", "linux_v1\n");
@@ -430,6 +434,7 @@ fn git_aware_diff_detects_file_and_lockfile_changes() {
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
             .current_dir(ws)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("git failed");
@@ -491,11 +496,13 @@ fn cli_diff_merge_queue_flags_e2e() {
     let ws = tmp.path().join("ws");
     let out_dir = tmp.path().join("out");
     fs::create_dir_all(&ws).unwrap();
+    let _bazel_guard = common::BazelShutdownGuard::new(&ws);
     fs::create_dir_all(&out_dir).unwrap();
 
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
             .current_dir(&ws)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("git failed");
@@ -707,10 +714,12 @@ fn e2e_diff_git_mq_env_chaining() {
     let ws = tmp.path().join("ws");
     let local_blob_dir = tmp.path().join("local-blob");
     fs::create_dir_all(&ws).unwrap();
+    let _bazel_guard = common::BazelShutdownGuard::new(&ws);
     let bin = env!("CARGO_BIN_EXE_bazel-delta");
 
     let run_git = |args: &[&str]| -> String {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(&ws)
             .output()
@@ -860,6 +869,7 @@ fn real_bazel_include_suite_bzl_subinclude_snapshot_build_and_mq_impact() {
     let ws = tmp.path().join("ws");
     let blob_dir = tmp.path().join("blobs");
     fs::create_dir_all(&ws).unwrap();
+    let _bazel_guard = common::BazelShutdownGuard::new(&ws);
     let bin = env!("CARGO_BIN_EXE_bazel-delta");
 
     let run_git = |args: &[&str]| -> String {

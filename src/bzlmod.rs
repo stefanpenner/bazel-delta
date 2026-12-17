@@ -16,6 +16,10 @@ use serde_json::Value;
 pub struct BzlmodDigests {
     /// Maps canonical repo name or module name -> BLAKE3 digest of its lockfile spec.
     pub repo_digests: FxHashMap<String, [u8; 32]>,
+    /// Digest of all top-level lockfile fields outside `registryFileHashes` and
+    /// `moduleExtensions` (e.g. `lockFileVersion`, `selectedYankedVersions`, `facts`,
+    /// `recordedFileInputs`, `envVariables`). Any change forces a fail-closed fallback.
+    pub global_digest: [u8; 32],
 }
 
 impl BzlmodDigests {
@@ -33,19 +37,38 @@ impl BzlmodDigests {
         }
     }
 
-    /// Parses raw `MODULE.bazel.lock` JSON bytes into per-repo digests.
-    pub fn from_lockfile_bytes(bytes: &[u8]) -> Self {
-        let root = match serde_json::from_slice::<Value>(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to parse MODULE.bazel.lock JSON");
-                return Self::default();
-            }
+    /// Parses raw `MODULE.bazel.lock` JSON bytes into per-repo digests (fail-closed variant).
+    pub fn try_from_lockfile_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let root = serde_json::from_slice::<Value>(bytes)
+            .map_err(|e| anyhow::anyhow!("failed to parse MODULE.bazel.lock JSON: {e}"))?;
+        let Some(root_obj) = root.as_object() else {
+            anyhow::bail!("MODULE.bazel.lock root is not a JSON object");
         };
-        let mut repo_digests = FxHashMap::default();
+
+        // Hash all top-level keys outside `registryFileHashes` and `moduleExtensions`
+        // so changes to `lockFileVersion`, `selectedYankedVersions`, `facts`, etc. never fail open.
+        let mut global_hasher = blake3::Hasher::new();
+        global_hasher.update(b"BZLMOD_GLOBAL\0");
+        let mut other_keys: Vec<&String> = root_obj
+            .keys()
+            .filter(|k| k.as_str() != "registryFileHashes" && k.as_str() != "moduleExtensions")
+            .collect();
+        other_keys.sort_unstable();
+        for k in other_keys {
+            global_hasher.update(k.as_bytes());
+            global_hasher.update(b"=");
+            let canonical = serde_json::to_vec(&root_obj[k]).unwrap_or_default();
+            global_hasher.update(&canonical);
+            global_hasher.update(b"\0");
+        }
+        let global_digest = *global_hasher.finalize().as_bytes();
+
+        // Collect all chunks per repo name so multiple OS/arch factors or extensions sharing
+        // the same apparent `repo_name` NEVER overwrite each other.
+        let mut per_repo_chunks: FxHashMap<String, Vec<Vec<u8>>> = FxHashMap::default();
 
         // 1. Registry file hashes: URLs contain `/modules/<name>/<version>/...`.
-        if let Some(reg) = root.get("registryFileHashes").and_then(Value::as_object) {
+        if let Some(reg) = root_obj.get("registryFileHashes").and_then(Value::as_object) {
             let mut per_module: FxHashMap<String, Vec<(&str, &str)>> = FxHashMap::default();
             for (url, hash_val) in reg {
                 if let Some(module_name) = extract_module_name_from_url(url) {
@@ -54,30 +77,59 @@ impl BzlmodDigests {
                         .entry(module_name.to_owned())
                         .or_default()
                         .push((url.as_str(), h));
+                } else {
+                    // Unrecognized URL format -> fold into global digest so it fails closed!
+                    global_hasher.update(b"UNMAPPED_REG_URL\0");
+                    global_hasher.update(url.as_bytes());
+                    global_hasher.update(b"=");
+                    global_hasher.update(hash_val.as_str().unwrap_or("").as_bytes());
+                    global_hasher.update(b"\0");
                 }
             }
             for (module_name, mut entries) in per_module {
                 entries.sort_unstable();
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(b"BCR_MODULE\0");
-                hasher.update(module_name.as_bytes());
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"BCR_MODULE\0");
+                buf.extend_from_slice(module_name.as_bytes());
                 for (u, h) in entries {
-                    hasher.update(b"\0");
-                    hasher.update(u.as_bytes());
-                    hasher.update(b"=");
-                    hasher.update(h.as_bytes());
+                    buf.push(0);
+                    buf.extend_from_slice(u.as_bytes());
+                    buf.push(b'=');
+                    buf.extend_from_slice(h.as_bytes());
                 }
-                repo_digests.insert(module_name, *hasher.finalize().as_bytes());
+                per_repo_chunks.entry(module_name).or_default().push(buf);
             }
         }
 
         // 2. Module extensions: `moduleExtensions[ext_id][factors].generatedRepoSpecs[repo_name]`.
-        if let Some(exts) = root.get("moduleExtensions").and_then(Value::as_object) {
+        if let Some(exts) = root_obj.get("moduleExtensions").and_then(Value::as_object) {
             for (ext_id, factors_map) in exts {
                 let Some(factors_obj) = factors_map.as_object() else {
                     continue;
                 };
                 for (factors_key, eval_val) in factors_obj {
+                    // Also fold non-`generatedRepoSpecs` extension fields (e.g. `recordedFileInputs`,
+                    // `envVariables`, `moduleExtensionMetadata`) into global digest so they never fail open.
+                    if let Some(eval_obj) = eval_val.as_object() {
+                        let mut extra_eval_keys: Vec<&String> = eval_obj
+                            .keys()
+                            .filter(|k| k.as_str() != "generatedRepoSpecs")
+                            .collect();
+                        extra_eval_keys.sort_unstable();
+                        for ek in extra_eval_keys {
+                            global_hasher.update(b"EXT_META\0");
+                            global_hasher.update(ext_id.as_bytes());
+                            global_hasher.update(b"\0");
+                            global_hasher.update(factors_key.as_bytes());
+                            global_hasher.update(b"\0");
+                            global_hasher.update(ek.as_bytes());
+                            global_hasher.update(b"=");
+                            global_hasher.update(
+                                &serde_json::to_vec(&eval_obj[ek]).unwrap_or_default(),
+                            );
+                            global_hasher.update(b"\0");
+                        }
+                    }
                     let Some(specs) = eval_val
                         .get("generatedRepoSpecs")
                         .and_then(Value::as_object)
@@ -86,21 +138,65 @@ impl BzlmodDigests {
                     };
                     for (repo_name, spec_val) in specs {
                         let canonical_json = serde_json::to_vec(spec_val).unwrap_or_default();
-                        let mut hasher = blake3::Hasher::new();
-                        hasher.update(b"EXT_REPO\0");
-                        hasher.update(ext_id.as_bytes());
-                        hasher.update(b"\0");
-                        hasher.update(factors_key.as_bytes());
-                        hasher.update(b"\0");
-                        hasher.update(&canonical_json);
-                        let digest = *hasher.finalize().as_bytes();
-                        repo_digests.insert(repo_name.clone(), digest);
+                        let mut buf = Vec::with_capacity(
+                            16 + ext_id.len() + factors_key.len() + canonical_json.len(),
+                        );
+                        buf.extend_from_slice(b"EXT_REPO\0");
+                        buf.extend_from_slice(ext_id.as_bytes());
+                        buf.push(0);
+                        buf.extend_from_slice(factors_key.as_bytes());
+                        buf.push(0);
+                        buf.extend_from_slice(&canonical_json);
+                        per_repo_chunks
+                            .entry(repo_name.clone())
+                            .or_default()
+                            .push(buf);
                     }
                 }
             }
         }
 
-        Self { repo_digests }
+        let final_global_digest = if global_digest == *global_hasher.finalize().as_bytes() {
+            global_digest
+        } else {
+            *global_hasher.finalize().as_bytes()
+        };
+
+        let mut repo_digests = FxHashMap::default();
+        for (repo_name, mut chunks) in per_repo_chunks {
+            chunks.sort_unstable();
+            let mut hasher = blake3::Hasher::new();
+            for chunk in chunks {
+                hasher.update(&(chunk.len() as u64).to_le_bytes());
+                hasher.update(&chunk);
+            }
+            repo_digests.insert(repo_name, *hasher.finalize().as_bytes());
+        }
+
+        Ok(Self {
+            repo_digests,
+            global_digest: final_global_digest,
+        })
+    }
+
+    /// Parses raw `MODULE.bazel.lock` JSON bytes into per-repo digests.
+    pub fn from_lockfile_bytes(bytes: &[u8]) -> Self {
+        match Self::try_from_lockfile_bytes(bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to parse MODULE.bazel.lock JSON");
+                Self::default()
+            }
+        }
+    }
+
+    /// Strict diff: returns `None` if global/unparsed lockfile metadata changed (requiring
+    /// a fail-closed fallback), or `Some(sorted_changed_repos)` if only per-repo specs changed.
+    pub fn diff_changed_repos_strict(&self, other: &BzlmodDigests) -> Option<Vec<String>> {
+        if self.global_digest != other.global_digest {
+            return None;
+        }
+        Some(self.diff_changed_repos(other))
     }
 
     /// Looks up the digest for a canonical or apparent repository name
@@ -228,5 +324,40 @@ mod tests {
             d2.digest_for_repo("+crate+crates__tokio-1.40.0")
         );
         assert_eq!(d1.digest_for_repo("rules_cc+"), d2.digest_for_repo("rules_cc+"));
+    }
+
+    #[test]
+    fn preserves_multiple_extension_factors_and_detects_global_lockfile_changes() {
+        let lock_a = r#"{
+            "lockFileVersion": 16,
+            "moduleExtensions": {
+                "@@ext//:ext.bzl%tool": {
+                    "os:linux": {
+                        "generatedRepoSpecs": {
+                            "my_sdk": { "attributes": { "sha256": "linux_v1" } }
+                        }
+                    },
+                    "os:macos": {
+                        "generatedRepoSpecs": {
+                            "my_sdk": { "attributes": { "sha256": "macos_v1" } }
+                        }
+                    }
+                }
+            }
+        }"#;
+        // Change ONLY the FIRST factor (`os:linux`) while `os:macos` stays identical!
+        let lock_b = lock_a.replace("linux_v1", "linux_v2");
+        let da = BzlmodDigests::try_from_lockfile_bytes(lock_a.as_bytes()).unwrap();
+        let db = BzlmodDigests::try_from_lockfile_bytes(lock_b.as_bytes()).unwrap();
+        assert_eq!(
+            da.diff_changed_repos_strict(&db),
+            Some(vec!["my_sdk".to_string()]),
+            "changing earlier OS factor must not be overwritten by later factor"
+        );
+
+        // Change top-level `lockFileVersion` -> strict diff MUST return `None` (fail closed!).
+        let lock_c = lock_a.replace("16", "17");
+        let dc = BzlmodDigests::try_from_lockfile_bytes(lock_c.as_bytes()).unwrap();
+        assert_eq!(da.diff_changed_repos_strict(&dc), None);
     }
 }

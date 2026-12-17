@@ -153,29 +153,63 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
         .stdout
         .take()
         .context("failed to capture bazel stdout")?;
+    // Drain stderr concurrently on a bounded background thread so verbose Bazel output
+    // can never deadlock the pipe while we stream stdout.
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            const MAX_STDERR: usize = 256 * 1024;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let rem = MAX_STDERR.saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            buf
+        })
+    });
 
     let buf_reader = BufReader::with_capacity(1024 * 1024, stdout);
-    let graph = match opts.mode {
+    let decode_res = match opts.mode {
         QueryMode::Query => {
             let mut proto_reader = StreamedProtoReader::new(buf_reader);
             BuildGraph::from_streamed_proto(&mut proto_reader, Some(&opts.workspace_path))
-                .context("failed to decode streamed_proto from bazel query")?
+                .context("failed to decode streamed_proto from bazel query")
         }
         QueryMode::Cquery => {
             let mut cquery_reader = StreamedCqueryReader::new(buf_reader);
             BuildGraph::from_streamed_cquery(&mut cquery_reader, Some(&opts.workspace_path))
-                .context("failed to decode streamed_proto from bazel cquery")?
+                .context("failed to decode streamed_proto from bazel cquery")
+        }
+    };
+    let graph = match decode_res {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(e);
         }
     };
 
-    let output = child.wait_with_output()?;
+    let status = child.wait()?;
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     // Bazel returns exit code 3 for partial success when --keep_going is set.
-    let ok_exit = output.status.success() || (opts.keep_going && output.status.code() == Some(3));
+    let ok_exit = status.success() || (opts.keep_going && status.code() == Some(3));
     if !ok_exit {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!(
             "bazel query failed with status {}:\n{}",
-            output.status,
+            status,
             stderr.trim()
         );
     }

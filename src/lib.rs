@@ -1,6 +1,7 @@
 //! `bazel-delta`: Absurdly fast Bazel 8 & 9 target determinator and `bazel-diff` alternative
 //! designed for supermassive repositories.
 
+pub mod aquery;
 pub mod bazel;
 pub mod bzlmod;
 pub mod cache;
@@ -12,4 +13,5 @@ pub mod intern;
 pub mod label;
 pub mod mq_impact;
 pub mod proto;
+pub mod skr1;
 pub mod snapshot;

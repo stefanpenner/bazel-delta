@@ -65,10 +65,19 @@ impl ItemImpact {
     }
 }
 
+/// Optional explicit per-file Git status (`A`/`M`/`D`/`R`/`T`) for a candidate change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImpactFileChange {
+    pub status: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactChange {
     pub id: String,
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub file_changes: Vec<ImpactFileChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,8 +111,10 @@ pub struct MqImpactConfig {
 const ROOT_STRUCTURAL_BARRIER_GLOBS: &[&str] = &[
     "MODULE.bazel",
     "MODULE.bazel.*",
+    "REPO.bazel",
     "WORKSPACE",
     "WORKSPACE.bazel",
+    "WORKSPACE.bzlmod",
     ".bazelrc",
     ".bazelrc.*",
     ".bazelversion",
@@ -543,11 +554,11 @@ fn nearest_nonroot_pkg(
     None
 }
 
-fn is_test_rule_class(rc: &str) -> bool {
+pub(crate) fn is_test_rule_class(rc: &str) -> bool {
     rc.ends_with("_test") || rc.ends_with(" test")
 }
 
-fn is_buildable_rule_class(rc: &str) -> bool {
+pub(crate) fn is_buildable_rule_class(rc: &str) -> bool {
     !matches!(
         rc,
         "" | "source file"
@@ -719,26 +730,32 @@ mod tests {
                 "crates/vfs/src/lib.rs".into(),
                 "crates/vfs/src/new_tests.rs".into(),
             ],
+            file_changes: Vec::new(),
         };
         let c_cargo = ImpactChange {
             id: "cargo_toml".into(),
             paths: vec!["crates/vfs/Cargo.toml".into()],
+            file_changes: Vec::new(),
         };
         let c_build = ImpactChange {
             id: "sub_build".into(),
             paths: vec!["examples/BUILD.bazel".into()],
+            file_changes: Vec::new(),
         };
         let c_new_pkg = ImpactChange {
             id: "new_pkg".into(),
             paths: vec!["crates/darwin/BUILD.bazel".into()],
+            file_changes: Vec::new(),
         };
         let c_bzl = ImpactChange {
             id: "bzl_edit".into(),
             paths: vec!["rbe/macros.bzl".into()],
+            file_changes: Vec::new(),
         };
         let c_site = ImpactChange {
             id: "site_edit".into(),
             paths: vec!["site/index.html".into()],
+            file_changes: Vec::new(),
         };
 
         let res = analyze_changes_against_graph(

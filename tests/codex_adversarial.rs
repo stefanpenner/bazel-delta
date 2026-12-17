@@ -1,6 +1,8 @@
 //! Permanent, well-documented regression tests covering every concrete finding
 //! from the Codex (`gpt-6.3-astra`) adversarial review of `bazel-delta`.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -41,6 +43,7 @@ fn codex_p0_pushdown_regex_matches_real_bazel_9_external_repo() {
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
+    let _bazel_guard = common::BazelShutdownGuard::new(ws);
 
     write_file(ws, "ext_lib/REPO.bazel", "");
     write_file(ws, "ext_lib/data.txt", "ext_v1\n");

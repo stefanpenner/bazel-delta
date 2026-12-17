@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::info;
 
+use bazel_delta::aquery::query_action_index;
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, discover_default_seeds, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
 use bazel_delta::git;
@@ -12,7 +13,13 @@ use bazel_delta::glob::matches_glob;
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
-use bazel_delta::mq_impact::{ImpactRequest, MqImpactConfig, build_file_package, run_mq_impact};
+use bazel_delta::mq_impact::{
+    ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
+};
+use bazel_delta::skr1::{
+    Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, changed_bzlmod_repos_between_strict,
+    git_name_status, publish_baseline_skr1,
+};
 use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, diff_snapshots};
 
 #[derive(Parser)]
@@ -276,6 +283,15 @@ enum Commands {
         #[arg(long = "include-suite")]
         include_suites: Vec<String>,
 
+        /// Optional SKR1 reverse-index file (`.skr1` / `.skr1.zst`) or `.git/mq/cache` dir
+        /// for zero-Bazel `< 1 ms` impact calculation (falls back cleanly on miss).
+        #[arg(long = "skr1")]
+        skr1: Option<PathBuf>,
+
+        /// Optional expected SKR1 flags fingerprint (defaults to `MQ_SKR1_FLAGS_HASH` if set).
+        #[arg(long = "flags-hash")]
+        flags_hash: Option<String>,
+
         /// Output structured JSON (`changed_files`, `changed_external_repos`, `impacted_targets`, `full_rebuild`).
         #[arg(long)]
         json: bool,
@@ -310,6 +326,62 @@ enum Commands {
         /// Repeatable workspace-relative path globs that force a `structural` barrier.
         #[arg(long = "barrier-path")]
         barrier_paths: Vec<String>,
+
+        /// Optional SKR1 reverse-index file or `.git/mq/cache` directory for `< 1 ms` zero-Bazel batch impact.
+        #[arg(long = "skr1")]
+        skr1: Option<PathBuf>,
+
+        /// Optional expected SKR1 flags fingerprint (defaults to `MQ_SKR1_FLAGS_HASH` if set).
+        #[arg(long = "flags-hash")]
+        flags_hash: Option<String>,
+    },
+
+    /// Build a zero-Bazel `SKR1` inverted action/dependency index from Bazel `aquery` (+ optional `query` metadata).
+    IndexSkr1 {
+        /// Path to the Bazel workspace root.
+        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+        workspace_path: PathBuf,
+
+        /// Path to the bazel binary.
+        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+        bazel_path: String,
+
+        /// Bazel `aquery` target expression (default `//...`).
+        #[arg(short = 'q', long, default_value = "//...")]
+        query: String,
+
+        /// Direct output `.skr1` or `.skr1.zst` file path.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+
+        /// Unified `.git/mq/cache` directory to atomically publish into `baselines/<id>/rdeps.skr1`
+        /// and update `baselines/latest/<branch>-<flags>`.
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+
+        /// Branch name used for `baselines/latest/<branch>-<flags>` symlink.
+        #[arg(long, default_value = "master")]
+        branch: String,
+
+        /// Flags/platform fingerprint embedded in the `SKR1` header.
+        #[arg(long = "flags-hash", default_value = "default")]
+        flags_hash: String,
+
+        /// Also run `aquery --include_pruned_inputs` to attach the declared overlay for C++ Stale-Drift Widening.
+        #[arg(long)]
+        with_declared_overlay: bool,
+
+        /// Skip `bazel query` metadata enrichment (tags, `manual`, `mq-barrier`, `.bzl` FileDeps).
+        #[arg(long)]
+        no_query_meta: bool,
+
+        /// Repeatable extra Bazel flag passed to `bazel aquery` (e.g. `--bazel-arg=--config=rbe-verify`).
+        #[arg(long = "bazel-arg", allow_hyphen_values = true)]
+        bazel_args: Vec<String>,
+
+        /// Zstd-compress the output (`rdeps.skr1.zst`).
+        #[arg(long)]
+        compress: bool,
     },
 
     /// Print a deterministic, self-versioning CI cache key for snapshots or stat caches.
@@ -553,8 +625,11 @@ fn main() -> Result<()> {
             full_if,
             include_manual,
             include_suites,
+            skr1,
+            flags_hash,
             json,
         } => {
+            let explicit_write_head_snapshot = write_head_snapshot.is_some();
             if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
                 exclude_tags.push("manual".to_string());
             }
@@ -573,6 +648,205 @@ fn main() -> Result<()> {
             let write_head_snapshot = resolved.write_head_snapshot;
 
             let t0 = Instant::now();
+
+            // Zero-Bazel SKR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
+            let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
+                vec![p]
+            } else if git_mq {
+                discover_mq_skr1_candidates(&workspace_path)
+            } else {
+                Vec::new()
+            };
+            let effective_flags_hash = flags_hash
+                .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()))
+                .or_else(|| platforms.clone());
+            if !explicit_write_head_snapshot
+                && !auto_skr1_candidates.is_empty()
+                && let Ok(pr_changes) = git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
+            {
+                let head_ref = head.as_deref().unwrap_or("");
+                let base_sha =
+                    git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
+                let lockfile_touched = pr_changes
+                    .iter()
+                    .any(|c| c.path.trim_start_matches("./") == "MODULE.bazel.lock");
+                let strict_changed_repos = if lockfile_touched {
+                    changed_bzlmod_repos_between_strict(&workspace_path, &base, head_ref)
+                } else {
+                    Some(Vec::new())
+                };
+                let mut full_triggers = Vec::new();
+                for ch in &pr_changes {
+                    if let Some(pat) = full_if.iter().find(|pat| matches_glob(pat, &ch.path)) {
+                        full_triggers
+                            .push(serde_json::json!({ "file": ch.path, "pattern": pat }));
+                    }
+                }
+                let opts = Skr1EvalOptions {
+                    include_manual,
+                    allow_stale_drift_widening: true,
+                    require_flags_match: effective_flags_hash.is_some(),
+                    extra_full_rebuild_paths: Default::default(),
+                    include_suites: include_suites.clone(),
+                };
+                let pr_flags = effective_flags_hash.as_deref().unwrap_or("");
+
+                if let Some(changed_repos) = strict_changed_repos {
+                    for skr1_path in &auto_skr1_candidates {
+                        let Ok(skr1_idx) = Skr1Index::read_from_path(skr1_path) else {
+                            continue;
+                        };
+                        let drift_changes = if !skr1_idx.baseline_sha.is_empty()
+                            && skr1_idx.baseline_sha != base_sha
+                        {
+                            match git_name_status(&workspace_path, &skr1_idx.baseline_sha, &base_sha) {
+                                Ok(dc) => dc,
+                                Err(err) => {
+                                    info!(
+                                        skr1 = %skr1_path.display(),
+                                        error = %err,
+                                        "failed to compute SKR1 drift; refusing stale candidate"
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let outcome = if !full_triggers.is_empty() {
+                            Skr1EvalOutcome::Resolved {
+                                targets: Default::default(),
+                                wildcards: Default::default(),
+                                full_rebuild: true,
+                                widened_actions: 0,
+                                barrier_hit: None,
+                            }
+                        } else {
+                            skr1_idx.evaluate_diff(
+                                &base_sha,
+                                pr_flags,
+                                &drift_changes,
+                                &pr_changes,
+                                &changed_repos,
+                                &opts,
+                            )
+                        };
+                        if let Skr1EvalOutcome::Resolved {
+                            targets: raw_targets,
+                            wildcards,
+                            full_rebuild: is_full,
+                            ..
+                        } = outcome
+                        {
+                            // Never leak un-filtered `//pkg:all` wildcards when caller requested
+                            // `--rule-class` filtering (e.g. `*_test` in `verify_delta.py`); fall
+                            // back to Bazel so only matching concrete rule targets are returned!
+                            if !is_full && !rule_classes.is_empty() && !wildcards.is_empty() {
+                                info!(
+                                    skr1 = %skr1_path.display(),
+                                    wildcards = wildcards.len(),
+                                    "SKR1 emitted package wildcards with --rule-class filter; falling back to Bazel"
+                                );
+                                continue;
+                            }
+                            let suite_members = skr1_idx.suite_member_tids(&include_suites);
+                            let mut target_tags_map = serde_json::Map::new();
+                            let impacted_targets: Vec<String> = if is_full {
+                                vec!["//...".to_string()]
+                            } else {
+                                let mut out = std::collections::BTreeSet::new();
+                                for w in wildcards {
+                                    out.insert(w);
+                                }
+                                for lbl in raw_targets {
+                                    if let Some(&tid) = skr1_idx.label_to_target.get(&lbl) {
+                                        let t = &skr1_idx.targets[tid as usize];
+                                        let rc = t.rule_class.as_str();
+                                        if !rule_classes.is_empty() {
+                                            let matched = rule_classes.iter().any(|pat| {
+                                                if let Some(suf) = pat.strip_prefix('*') {
+                                                    rc.ends_with(suf)
+                                                } else if let Some(pre) = pat.strip_suffix('*') {
+                                                    rc.starts_with(pre)
+                                                } else {
+                                                    pat == rc
+                                                }
+                                            });
+                                            if !matched {
+                                                continue;
+                                            }
+                                        } else if !include_suites.is_empty() && rc == "test_suite" {
+                                            continue;
+                                        }
+                                        if !exclude_tags.is_empty()
+                                            && t.tags.iter().any(|tag| {
+                                                if tag == "manual" && suite_members.contains(&tid) {
+                                                    return false;
+                                                }
+                                                exclude_tags.iter().any(|ex| ex == tag)
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        let clean_tags: Vec<String> = t
+                                            .tags
+                                            .iter()
+                                            .filter(|tag| !tag.starts_with("skr1:suite="))
+                                            .cloned()
+                                            .collect();
+                                        if !clean_tags.is_empty() {
+                                            target_tags_map.insert(
+                                                lbl.clone(),
+                                                serde_json::json!(clean_tags),
+                                            );
+                                        }
+                                        out.insert(lbl);
+                                    } else if rule_classes.is_empty() {
+                                        out.insert(lbl);
+                                    }
+                                }
+                                out.into_iter().collect()
+                            };
+                            if let Some(ref pattern_path) = target_pattern_file {
+                                write_target_pattern_file(pattern_path, &impacted_targets)?;
+                            }
+                            info!(
+                                targets = impacted_targets.len(),
+                                elapsed_us = t0.elapsed().as_micros(),
+                                skr1 = %skr1_path.display(),
+                                "resolved diff via SKR1 fast path (0 Bazel calls)"
+                            );
+                            if json {
+                                let changed_files: Vec<String> =
+                                    pr_changes.iter().map(|c| c.path.clone()).collect();
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "changed_files": changed_files,
+                                        "changed_external_repos": changed_repos,
+                                        "impacted_targets": impacted_targets,
+                                        "target_tags": target_tags_map,
+                                        "global_seed_triggers": [],
+                                        "full_rebuild": is_full,
+                                        "full_rebuild_triggers": full_triggers,
+                                        "base_snapshot_hit": false,
+                                        "skr1_fast_path": true,
+                                    }))?
+                                );
+                            } else {
+                                for t in impacted_targets {
+                                    println!("{t}");
+                                }
+                            }
+                            return Ok(());
+                        } else if let Skr1EvalOutcome::Fallback(reason) = outcome {
+                            info!(skr1 = %skr1_path.display(), reason = %reason, "SKR1 candidate fell back");
+                        }
+                    }
+                } else {
+                    info!("MODULE.bazel.lock changed without strict per-repo diff; falling back to Bazel");
+                }
+            }
             // Load optional base snapshot concurrently while git + Bazel run.
             let base_snap_handle = base_snapshot.map(|src| {
                 std::thread::spawn(move || load_snapshot_from_path_or_url(&src))
@@ -885,6 +1159,8 @@ fn main() -> Result<()> {
             always_verify,
             exclude_affected,
             barrier_paths,
+            skr1,
+            flags_hash,
         } => {
             let t0 = Instant::now();
             let req: ImpactRequest = serde_json::from_reader(std::io::stdin())
@@ -900,13 +1176,160 @@ fn main() -> Result<()> {
                 barrier_paths,
                 query_expression: query,
             };
-            let resp = run_mq_impact(&bazel_path, &workspace_path, &cfg, &req)?;
-            info!(
-                items = resp.results.len(),
-                elapsed_ms = t0.elapsed().as_millis(),
-                "computed git-mq batch impact"
-            );
+
+            let skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
+                vec![p]
+            } else {
+                discover_mq_skr1_candidates(&workspace_path)
+            };
+            let effective_flags_hash = flags_hash
+                .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()));
+            let mut skr1_resp = None;
+            for p in &skr1_candidates {
+                let Ok(idx) = Skr1Index::read_from_path(p) else {
+                    continue;
+                };
+                match idx.evaluate_mq_batch(
+                    &workspace_path,
+                    &req.base_sha,
+                    &cfg,
+                    &req.changes,
+                    effective_flags_hash.as_deref(),
+                ) {
+                    Ok(results) => {
+                        info!(
+                            items = results.len(),
+                            elapsed_us = t0.elapsed().as_micros(),
+                            skr1 = %p.display(),
+                            "computed git-mq batch impact via SKR1 (0 Bazel calls)"
+                        );
+                        skr1_resp = Some(ImpactResponse {
+                            schema_version: 1,
+                            results,
+                        });
+                        break;
+                    }
+                    Err(err) => {
+                        info!(skr1 = %p.display(), reason = %err, "SKR1 mq-impact candidate fell back");
+                    }
+                }
+            }
+            let resp = match skr1_resp {
+                Some(r) => r,
+                None => {
+                    let r = run_mq_impact(&bazel_path, &workspace_path, &cfg, &req)?;
+                    info!(
+                        items = r.results.len(),
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "computed git-mq batch impact via Bazel query"
+                    );
+                    r
+                }
+            };
             println!("{}", serde_json::to_string(&resp)?);
+        }
+
+        Commands::IndexSkr1 {
+            workspace_path,
+            bazel_path,
+            query,
+            output,
+            cache_dir,
+            branch,
+            flags_hash,
+            with_declared_overlay,
+            no_query_meta,
+            bazel_args,
+            compress,
+        } => {
+            let t0 = Instant::now();
+            let baseline_sha =
+                git_rev_parse(&workspace_path, "HEAD").unwrap_or_else(|| "HEAD".to_string());
+            // Include transitioned main-repo deps (e.g. `exec` host tools and `wasm32` transitions)
+            // unless the caller already supplied an explicit `deps(` or `filter(` expression.
+            let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
+                query.clone()
+            } else {
+                format!(r#"filter("^(@@)?//", deps({query}))"#)
+            };
+            // When `--with-declared-overlay` is NOT separating pruned vs declared inputs, pass
+            // `--include_pruned_inputs` on the single `aquery` pass so `FEAT_DECLARED_OVERLAY`
+            // is guaranteed at zero extra Bazel cost (unblocking stale-drift widening).
+            let mut aquery_idx = query_action_index(
+                &bazel_path,
+                &workspace_path,
+                &aquery_expr,
+                !with_declared_overlay,
+                &bazel_args,
+                &baseline_sha,
+                &flags_hash,
+            )?;
+            if with_declared_overlay {
+                let declared = query_action_index(
+                    &bazel_path,
+                    &workspace_path,
+                    &aquery_expr,
+                    true,
+                    &bazel_args,
+                    &baseline_sha,
+                    &flags_hash,
+                )?;
+                aquery_idx.attach_declared_overlay(&declared);
+            }
+            let query_graph = if no_query_meta {
+                None
+            } else {
+                let q_expr = if query == "//..." || query.contains("//...") {
+                    query.replace("//...", "//...:*")
+                } else {
+                    query.clone()
+                };
+                let query_flags: Vec<String> = bazel_args
+                    .iter()
+                    .filter(|f| {
+                        f.starts_with("--lockfile_mode")
+                            || f.starts_with("--repo_env")
+                            || f.starts_with("--override_module")
+                            || f.starts_with("--enable_bzlmod")
+                            || f.starts_with("--noenable_bzlmod")
+                            || f.starts_with("--incompatible_")
+                            || f.starts_with("--noincompatible_")
+                    })
+                    .cloned()
+                    .collect();
+                let qopts = BazelQueryOptions {
+                    bazel_bin: bazel_path.clone(),
+                    workspace_path: workspace_path.clone(),
+                    query_expression: q_expr,
+                    mode: QueryMode::Query,
+                    command_flags: query_flags,
+                    ..Default::default()
+                };
+                Some(query_build_graph(&qopts)?)
+            };
+            let skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+            if let Some(ref out_path) = output {
+                skr1.write_atomic(out_path, compress)?;
+                println!("{}", out_path.display());
+            }
+            if let Some(ref dir) = cache_dir {
+                let published = publish_baseline_skr1(dir, &branch, &skr1, compress)?;
+                println!("{}", published.display());
+            }
+            if output.is_none() && cache_dir.is_none() {
+                let default_cache = discover_mq_cache_dir(&workspace_path)
+                    .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
+                let published = publish_baseline_skr1(&default_cache, &branch, &skr1, compress)?;
+                println!("{}", published.display());
+            }
+            info!(
+                targets = skr1.targets.len(),
+                actions = skr1.actions.len(),
+                artifacts = skr1.artifacts.len(),
+                ext_repos = skr1.ext_repo_names.len(),
+                elapsed_ms = t0.elapsed().as_millis(),
+                "indexed SKR1 baseline"
+            );
         }
 
         Commands::CacheKey {
@@ -959,6 +1382,108 @@ fn main() -> Result<()> {
 
 /// Uploads a generated snapshot file to an HTTP(S) URL via `curl -fsSL -T`.
 /// Honors optional `BAZEL_DELTA_UPLOAD_HEADER` (e.g. `Authorization: Bearer ...`).
+/// Resolves a Git ref to its full 40-hex commit SHA.
+fn git_rev_parse(workspace: &std::path::Path, rev: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--verify", rev])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Discovers `<git-common-dir>/mq/cache` for worktrees and primary checkouts alike.
+fn discover_mq_cache_dir(workspace: &std::path::Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let common = {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() { p } else { workspace.join(p) }
+    };
+    let cache = common.join("mq").join("cache");
+    cache.exists().then_some(cache)
+}
+
+/// Discovers all candidate `rdeps.skr1{,.zst}` baselines in priority order:
+///   1. Explicit `MQ_SKR1_PATH` env var
+///   2. `<git-common-dir>/mq/cache` (dedicated full-matrix SKR1 baselines)
+///   3. `<git-common-dir>/mq/analysis-cache/base/*` (in-JVM SKY5 SKR1 baselines, newest first)
+/// Returning all candidates lets callers skip a partial/stale index and fall through cleanly.
+/// Disabled when `BAZEL_DELTA_NO_SKR1=1`.
+fn discover_mq_skr1_candidates(workspace: &std::path::Path) -> Vec<PathBuf> {
+    if std::env::var("BAZEL_DELTA_NO_SKR1").ok().as_deref() == Some("1") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(explicit) = std::env::var("MQ_SKR1_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty()
+            && let Ok(p) = bazel_delta::skr1::resolve_skr1_path(std::path::Path::new(trimmed))
+        {
+            out.push(p);
+        }
+    }
+    let Some(common_out) = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()
+    else {
+        return out;
+    };
+    if !common_out.status.success() {
+        return out;
+    }
+    let raw = String::from_utf8_lossy(&common_out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return out;
+    }
+    let common = {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() { p } else { workspace.join(p) }
+    };
+    if let Ok(resolved) = bazel_delta::skr1::resolve_skr1_path(&common.join("mq").join("cache")) {
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    let ac_base = common.join("mq").join("analysis-cache").join("base");
+    let mut ac_found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&ac_base) {
+        for e in entries.flatten() {
+            if e.path().is_dir()
+                && let Ok(resolved) = bazel_delta::skr1::resolve_skr1_path(&e.path())
+            {
+                let mtime = std::fs::metadata(&resolved)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                ac_found.push((mtime, resolved));
+            }
+        }
+    }
+    ac_found.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in ac_found {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn upload_snapshot_to_url(path: &std::path::Path, url: &str) -> Result<()> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-fsSL", "-T"]).arg(path);
