@@ -99,7 +99,7 @@
   <rect x="390" y="338" width="260" height="66" rx="8" fill="#0d1117" stroke="#58a6ff"/>
   <text x="404" y="358" class="mono code" fill="#58a6ff">target_rdeps CSR (u32)</text>
   <text x="404" y="376" class="sans body" fill="#e6edf3">3,097 targets · 30,399 edges</text>
-  <text x="404" y="393" class="sans time" fill="#8b949e">6× smaller than SKR1 · O(1) mmap/load</text>
+  <text x="404" y="393" class="sans time" fill="#8b949e">3.6 MB raw · 171 KB zstd · O(1) load</text>
 
   <!-- Arrow Col 2 -> Col 3 -->
   <path d="M 666 220 L 728 220" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-green)"/>

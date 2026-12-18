@@ -22,33 +22,31 @@
 
 - **Zero-Bazel instant** — **15.6 ms** single-commit impact (**2.3 ms/commit** across a 25-PR merge-queue batch) vs **18.9 s** for live `bazel query` (**1,200× faster**, zero Bazel server lock contention).
 - **100% zero-Bazel merge-queue hit rate** — **25 / 25** real `sc-rs` commits resolved without spawning Bazel (**23/25** exact scoped runs, **2/25** true barriers, **0** missed tests), including brand-new `.rs` files in `glob()`-backed crates.
-- **6× smaller, explainable graph (`TGR1` v1)** — collapses 27k actions and 39k artifacts down to **3.59 MB** raw (**171 KB** `zstd`) and answers *"why is this test running?"* with `inspect --explain-file --explain-target`.
+- **Compact, explainable reverse graph (`TGR1`)** — collapses 27k actions and 39k artifacts down to **3.59 MB** raw (**171 KB** `zstd`) and answers *"why is this test running?"* with `inspect --explain-file --explain-target`.
 - **Formally verified TCB** — all soundness-critical logic lives in three `#![forbid(unsafe_code)]`, zero-I/O Rust modules ([src/tgr1.rs](src/tgr1.rs), [src/tcb.rs](src/tcb.rs), [src/merkle.rs](src/merkle.rs)) backed by **Lean 4** proofs, **TLA+** model checking, and a **100-test** mechanical verifier suite.
 
 ## Performance
 
 Measured on Apple Silicon (Bazel 9.3.3) against live **`sc-rs`** (3,097 targets, 27,739 actions, 39,495 artifacts, Bzlmod + `exec`/`wasm32` transitions, 25 real commits) and **`abseil-cpp`**:
 
-| Metric | Live Bazel `query` | Legacy `SKR1` v2 | Collapsed `TGR1` v1 | Speedup / Reduction |
-|---|---:|---:|---:|---|
-| **Single-commit `mq-impact` (median)** | ~1–3 s (lock-bound) | 47.8 ms | **15.6 ms** | **3.1× faster** than `SKR1`, **~100–200×** than Bazel |
-| **25-commit merge-queue batch** | ~2.5–6 s | Fell back to Bazel | **57.8 ms** (**2.3 ms/PR**) | **0 Bazel calls** |
-| **Full `diff` vs `bazel query` (`sc-rs`)** | 18.9 s | 55 ms | **~15–55 ms** | **340–1,200× faster** |
-| **Zero-Bazel hit rate (25 `sc-rs` commits)** | 0 / 25 (0%) | 16 / 25 (64%) | **25 / 25 (100%)** | **23/25** scoped · **2/25** true barriers |
-| **Index footprint (`sc-rs`, raw / `zstd`)** | — | 21.60 MB / 724 KB | **3.59 MB / 171 KB** | **6.0× smaller** raw (**126×** `zstd` vs raw `SKR1`) |
-| **Missed verify targets** | baseline | 0 | **0** | 100% sound superset (+3.1 targets avg) |
-| **`abseil-cpp` full diff (258 `cc_test`s)** | 25.9 s | 75 ms | **< 50 ms** | **> 345× faster** · pruned 112 unused `.cc` rebuilds |
-| **50k-target synthetic graph (Criterion)** | — | — | **2.97 ms** BFS · **307 µs** diff | ~16.8M targets/s |
+| Metric | Live Bazel `query` | `bazel-delta` (`TGR1`) | Speedup / Result |
+|---|---:|---:|---|
+| **Single-commit `mq-impact` (median)** | ~1–3 s (lock-bound) | **15.6 ms** | **~100–200× faster** · 0 Bazel calls |
+| **25-commit merge-queue batch** | ~2.5–6 s | **57.8 ms** (**2.3 ms/PR**) | **~50–100× faster** · 0 Bazel calls |
+| **Full `diff` (`sc-rs`)** | 18.9 s | **~15–55 ms** | **340–1,200× faster** |
+| **Zero-Bazel hit rate (25 `sc-rs` commits)** | 0 / 25 (0%) | **25 / 25 (100%)** | **23/25** scoped · **2/25** true barriers |
+| **Missed verify targets** | baseline | **0** | 100% sound superset (+3.1 targets avg) |
+| **Index footprint (`sc-rs`)** | — | **3.59 MB** (**171 KB** `zstd`) | Built once per baseline (~7 s) |
+| **`abseil-cpp` full diff (258 `cc_test`s)** | 25.9 s | **< 50 ms** | **> 500× faster** · pruned 112 unused `.cc` rebuilds |
+| **50k-target synthetic graph (Criterion)** | — | **2.97 ms** BFS · **307 µs** diff | ~16.8M targets/s |
 
 Comparison across Bazel target determinators (`buildtools` / `sc-rs`, Apple Silicon):
 
-| Mode | Tool | Bazel Calls | Cold | Warm | RAM @ 1M | Artifact (`sc-rs`) |
+| Tool | Approach | Bazel Calls | Cold | Warm | RAM @ 1M | Artifact (`sc-rs`) |
 |---|---|---:|---:|---:|---:|---:|
-| `query` | `bazel-diff` (JVM) | 2× | ~5–12 s | ~2–5 s | 4–12 GB | ~180 KB (JSON) |
-| `query` | `bazel-delta` | 1× | **1,770 ms** (9 ms Rust) | **85 ms** (2.3 ms Rust) | ~150–250 MB | **12.4 KB** (`BDLT`) |
-| `cquery` | `target-determinator` (Go) | 2× + 2× checkout | ~15–25 s | ~1.5–3 s | 1–3 GB | — |
-| `cquery` | `bazel-delta --cquery` | 1× | **~9.8 s** (1 ms Rust) | ~200–400 ms | ~150–250 MB | **12.4 KB** (`BDLT`) |
-| **Zero-Bazel** | **`bazel-delta --skr1` (`TGR1`)** | **0×** | **15.6 ms** (single PR) | **< 2 ms** (lookup) | **~30 MB** | **3.59 MB** (**171 KB** `zstd`) |
+| `bazel-diff` (JVM) | `query` | 2× | ~5–12 s | ~2–5 s | 4–12 GB | ~180 KB (JSON) |
+| `target-determinator` (Go) | `cquery` | 2× + 2× checkout | ~15–25 s | ~1.5–3 s | 1–3 GB | — |
+| **`bazel-delta` (`TGR1`)** | **Zero-Bazel reverse graph** | **0×** | **15.6 ms** (single PR) | **< 2 ms** (lookup) | **~30 MB** | **3.59 MB** (**171 KB** `zstd`) |
 
 ## How the Tree-to-Tree Diff Goes Fast
 
