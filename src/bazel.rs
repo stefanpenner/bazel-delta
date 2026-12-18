@@ -223,7 +223,16 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
 /// directives inside `.bazelrc`.
 /// Note: `MODULE.bazel.lock` is handled granularly per-repo by `BzlmodDigests`.
 pub fn discover_default_seeds(workspace_path: &Path) -> Vec<PathBuf> {
-    const CANDIDATES: &[&str] = &["MODULE.bazel", ".bazelversion", ".bazelrc"];
+    const CANDIDATES: &[&str] = &[
+        "MODULE.bazel",
+        "REPO.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "WORKSPACE.bzlmod",
+        ".bazelversion",
+        ".bazelrc",
+        ".bazelignore",
+    ];
     let mut seeds = Vec::new();
     for rel in CANDIDATES {
         let rel_path = PathBuf::from(rel);

@@ -615,7 +615,7 @@ genrule(
 
     // Commit 2: chain from snap1 -> snap2 while editing unrelated/other.txt.
     write_file(&ws, "unrelated/other.txt", "v2\n");
-    run_git(&["add", "."]);
+    run_git(&["add", "unrelated/other.txt"]);
     run_git(&["commit", "-m", "edit unrelated"]);
 
     let snap2 = out_dir.join("snaps/c2.bdlt");
@@ -816,7 +816,7 @@ genrule(
 
     // Commit 2: chain via MQ_BASE_LOCAL_BLOB_DIR / MQ_HEAD_LOCAL_BLOB_DIR.
     write_file(&ws, "unrelated/other.txt", "v2\n");
-    run_git(&["add", "."]);
+    run_git(&["add", "unrelated/other.txt"]);
     run_git(&["commit", "-m", "edit unrelated"]);
     let sha2 = run_git(&["rev-parse", "HEAD"]);
 
@@ -1017,7 +1017,6 @@ test_suite(
             snap0.to_str().unwrap(),
             "--workspacePath",
             ws.to_str().unwrap(),
-            "--no-default-seeds",
         ])
         .output()
         .expect("generate-hashes failed");

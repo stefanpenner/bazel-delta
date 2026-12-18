@@ -12,10 +12,12 @@ use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::bazel::{BazelQueryOptions, query_build_graph};
-use crate::glob::matches_glob;
+use crate::bazel::{BazelQueryOptions, discover_default_seeds, query_build_graph};
 use crate::graph::{BuildGraph, NodeId, TargetKind};
 use crate::label::parse_label;
+use crate::tcb::{
+    self, MqTargetMeta, classify_mq_item, precheck_mq_path, validate_mq_item_paths,
+};
 
 /// Scope classification for a single commit/item (matches `git-mq` JSON v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -105,25 +107,6 @@ pub struct MqImpactConfig {
     pub query_expression: String,
 }
 
-/// Workspace-root files whose edits invalidate build configuration or root definitions globally.
-/// Subpackage `pkg/BUILD.bazel` and `.bzl` files are handled granularly via `BuildGraph`
-/// (`rules_in_package` + `.bzl` `subinclude` edges) instead of forcing repo-wide barriers.
-const ROOT_STRUCTURAL_BARRIER_GLOBS: &[&str] = &[
-    "MODULE.bazel",
-    "MODULE.bazel.*",
-    "REPO.bazel",
-    "WORKSPACE",
-    "WORKSPACE.bazel",
-    "WORKSPACE.bzlmod",
-    ".bazelrc",
-    ".bazelrc.*",
-    ".bazelversion",
-    ".bazelignore",
-    ".mq.toml",
-    "BUILD",
-    "BUILD.bazel",
-];
-
 /// Extract repo-relative paths referenced via `//pkg:file` or `//:file` literals in `MODULE.bazel`.
 pub fn extract_module_bazel_paths(workspace: &Path) -> HashSet<String> {
     let path = workspace.join("MODULE.bazel");
@@ -163,15 +146,14 @@ pub fn extract_module_bazel_paths(workspace: &Path) -> HashSet<String> {
 /// If `rel_path` is a `BUILD` or `BUILD.bazel` file, returns its Bazel package path
 /// (`""` for the root package, `"a/b"` for `"a/b/BUILD.bazel"`).
 pub fn build_file_package(rel_path: &str) -> Option<&str> {
-    if rel_path == "BUILD" || rel_path == "BUILD.bazel" {
-        Some("")
-    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD.bazel") {
-        Some(pkg)
-    } else if let Some(pkg) = rel_path.strip_suffix("/BUILD") {
-        Some(pkg)
-    } else {
-        None
-    }
+    tcb::build_file_package(rel_path)
+}
+
+fn workspace_extra_globals(workspace: &Path) -> Vec<String> {
+    discover_default_seeds(workspace)
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 /// Runs `mq-impact` end-to-end: fast-paths pure barrier batches without spawning Bazel,
@@ -192,14 +174,23 @@ pub fn run_mq_impact(
         });
     }
 
+    // Reject duplicate item IDs so a later Scoped record can never overwrite an earlier Barrier.
+    let mut seen_ids = HashSet::with_capacity(req.changes.len());
+    for change in &req.changes {
+        if !seen_ids.insert(change.id.as_str()) {
+            bail!("duplicate item id `{}` in ImpactRequest", change.id);
+        }
+    }
+
     let module_files = extract_module_bazel_paths(workspace);
+    let extra_globals = workspace_extra_globals(workspace);
     let mut results: BTreeMap<String, ItemImpact> = BTreeMap::new();
     let mut needs_graph: Vec<&ImpactChange> = Vec::new();
 
-    // Fast path: classify obvious root-structural / MODULE.bazel-ref barriers before spawning Bazel.
+    // Fast path: classify obvious root-structural / MODULE.bazel-ref / invalid-input barriers
+    // before spawning Bazel.
     for change in &req.changes {
-        if let Some(barrier) = precheck_path_barriers(&change.paths, &cfg.barrier_paths, &module_files)
-        {
+        if let Some(barrier) = precheck_change_fast(change, &extra_globals, &cfg.barrier_paths, &module_files) {
             results.insert(change.id.clone(), barrier);
         } else {
             needs_graph.push(change);
@@ -242,11 +233,20 @@ pub fn analyze_changes_against_graph(
     changes: &[&ImpactChange],
 ) -> BTreeMap<String, ItemImpact> {
     let module_files = extract_module_bazel_paths(workspace);
+    let extra_globals = workspace_extra_globals(workspace);
     let idx = GraphImpactIndex::build(graph, cfg);
 
     let mut out = BTreeMap::new();
     for change in changes {
-        let imp = analyze_single_change(graph, workspace, cfg, &module_files, &idx, &change.paths);
+        let imp = analyze_single_change(
+            graph,
+            workspace,
+            cfg,
+            &extra_globals,
+            &module_files,
+            &idx,
+            change,
+        );
         out.insert(change.id.clone(), imp);
     }
     out
@@ -333,35 +333,30 @@ impl GraphImpactIndex {
     }
 }
 
-fn precheck_path_barriers(
-    paths: &[String],
+fn precheck_change_fast(
+    change: &ImpactChange,
+    extra_globals: &[String],
     extra_barrier_paths: &[String],
     module_files: &HashSet<String>,
 ) -> Option<ItemImpact> {
-    for raw_path in paths {
-        let rel = normalize_rel_path(raw_path);
-        if rel.is_empty() {
-            continue;
-        }
-        if ROOT_STRUCTURAL_BARRIER_GLOBS
-            .iter()
-            .any(|pat| matches_glob(pat, &rel))
-            || extra_barrier_paths
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .any(|pat| matches_glob(pat, &rel))
+    let raw_fcs: Vec<(String, String)> = change
+        .file_changes
+        .iter()
+        .map(|fc| (fc.status.clone(), fc.path.clone()))
+        .collect();
+    let (paths, changes) = match validate_mq_item_paths(&change.paths, &raw_fcs) {
+        Ok(v) => v,
+        Err(e) => return Some(ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, e.to_string())),
+    };
+    let path_iter = paths
+        .iter()
+        .map(|p| p.as_str())
+        .chain(changes.iter().map(|c| c.path.as_str()));
+    for p in path_iter {
+        if let Some((class, reason)) =
+            precheck_mq_path(p, extra_globals, extra_barrier_paths, module_files, |_| true)
         {
-            return Some(ItemImpact::barrier_with(
-                BarrierClass::Structural,
-                format!("barrier file changed: {rel}"),
-            ));
-        }
-        if module_files.contains(&rel) {
-            return Some(ItemImpact::barrier_with(
-                BarrierClass::ModuleRef,
-                format!("MODULE.bazel referenced file changed: {rel}"),
-            ));
+            return Some(ItemImpact::barrier_with(class, reason));
         }
     }
     None
@@ -371,55 +366,61 @@ fn analyze_single_change(
     graph: &BuildGraph,
     workspace: &Path,
     cfg: &MqImpactConfig,
+    extra_globals: &[String],
     module_files: &HashSet<String>,
     idx: &GraphImpactIndex,
-    paths: &[String],
+    change: &ImpactChange,
 ) -> ItemImpact {
-    if paths.is_empty() {
-        return ItemImpact {
-            mode: ImpactMode::Scoped,
-            barrier_class: BarrierClass::None,
-            reason: None,
-            affected: Vec::new(),
-            verify: idx.always_verify.iter().cloned().collect(),
-        };
+    let raw_fcs: Vec<(String, String)> = change
+        .file_changes
+        .iter()
+        .map(|fc| (fc.status.clone(), fc.path.clone()))
+        .collect();
+    let (canon_paths, canon_fcs) = match validate_mq_item_paths(&change.paths, &raw_fcs) {
+        Ok(v) => v,
+        Err(e) => return ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, e.to_string()),
+    };
+    let effective_paths: Vec<&str> = if !canon_paths.is_empty() {
+        canon_paths.iter().map(|p| p.as_str()).collect()
+    } else {
+        canon_fcs.iter().map(|c| c.path.as_str()).collect()
+    };
+
+    if effective_paths.is_empty() {
+        return classify_mq_item(
+            None,
+            false,
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &idx.always_verify,
+            &idx.ignore_affected,
+        );
     }
 
-    if let Some(barrier) = precheck_path_barriers(paths, &cfg.barrier_paths, module_files) {
-        return barrier;
+    let known_pkg = |pkg: &str| idx.pkg_rules.get(pkg).is_some_and(|r| !r.is_empty());
+    for &rel in &effective_paths {
+        if let Some(hit) =
+            precheck_mq_path(rel, extra_globals, &cfg.barrier_paths, module_files, known_pkg)
+        {
+            return ItemImpact::barrier_with(hit.0, hit.1);
+        }
     }
 
     let mut seeds: Vec<NodeId> = Vec::new();
-    let mut extra_verify: BTreeSet<String> = BTreeSet::new();
+    let mut wildcards: BTreeSet<String> = BTreeSet::new();
 
-    for raw_path in paths {
-        let rel = normalize_rel_path(raw_path);
-        if rel.is_empty() {
-            continue;
-        }
+    for &rel in &effective_paths {
+        // Always seed exact source file AND any symlink nodes referencing `rel` (R2-#9).
+        let src_nodes = graph.source_nodes_for_path(rel);
+        let has_src_match = !src_nodes.is_empty();
+        seeds.extend(src_nodes);
 
-        // Case 1: Subpackage BUILD / BUILD.bazel edit.
-        // If the package already exists in the graph, seed the BUILD file source node (catching
-        // rules that depend on it as data, e.g. linters) PLUS all Rule nodes in the package
-        // (never SourceFiles like Cargo.toml), and add `//pkg:all` to `verify` so newly added
-        // targets in the package are built and tested. If it's a brand-new package, fall back
-        // to Structural so global matrix/sync checks run safely.
-        if let Some(pkg) = build_file_package(&rel) {
-            if pkg.is_empty() {
-                return ItemImpact::barrier_with(
-                    BarrierClass::Structural,
-                    format!("barrier file changed: {rel}"),
-                );
-            }
+        // Case 1: Existing subpackage BUILD / BUILD.bazel edit.
+        if let Some(pkg) = build_file_package(rel) {
             if let Some(rules) = idx.pkg_rules.get(pkg) {
-                if !rules.is_empty() {
-                    if let Some(&src_id) = graph.path_to_source_node.get(&rel) {
-                        seeds.push(src_id);
-                    }
-                    seeds.extend(rules.iter().copied());
-                    extra_verify.insert(format!("//{pkg}:all"));
-                    continue;
-                }
+                seeds.extend(rules.iter().copied());
+                wildcards.insert(format!("//{pkg}:all"));
+                continue;
             }
             return ItemImpact::barrier_with(
                 BarrierClass::Structural,
@@ -427,17 +428,15 @@ fn analyze_single_change(
             );
         }
 
-        // Case 2: Exact source file (including `.bzl` files wired via `link_build_subincludes`).
-        if let Some(&src_id) = graph.path_to_source_node.get(&rel) {
-            seeds.push(src_id);
+        // Case 2: Exact source file or symlink referent (including `.bzl` wired via `link_build_subincludes`).
+        if has_src_match {
             continue;
         }
 
         // Case 3: `.bzl` file not present in `path_to_source_node`:
         // If it already exists on disk at `base_sha`, it may be loaded by `MODULE.bazel` or
-        // outside `//...:*`, so fail closed to Structural. If it's newly added, fall through to
-        // nearest-package rule seeding below.
-        if rel.ends_with(".bzl") && workspace.join(&rel).exists() {
+        // outside `//...:*`, so fail closed to Structural.
+        if rel.ends_with(".bzl") && workspace.join(rel).exists() {
             return ItemImpact::barrier_with(
                 BarrierClass::Structural,
                 format!("untracked Starlark extension changed: {rel}"),
@@ -445,10 +444,7 @@ fn analyze_single_change(
         }
 
         // Case 4: Newly added or unreferenced file inside an existing non-root package.
-        // Seed ONLY `Rule` targets in that package — NEVER `SourceFile` targets like
-        // `//pkg:Cargo.toml` — so adding a new `.rs`/`.c`/test file in a crate does NOT
-        // falsely traverse `Cargo.toml -> //:mq_barrier_inputs` (`mq_barrier_tag`).
-        if let Some(pkg) = nearest_nonroot_pkg(workspace, &rel, &idx.pkg_rules) {
+        if let Some(pkg) = nearest_nonroot_pkg(workspace, rel, &idx.pkg_rules) {
             if let Some(rules) = idx.pkg_rules.get(&pkg) {
                 seeds.extend(rules.iter().copied());
                 continue;
@@ -461,71 +457,49 @@ fn analyze_single_change(
         );
     }
 
-    if seeds.is_empty() {
-        return ItemImpact {
-            mode: ImpactMode::Scoped,
-            barrier_class: BarrierClass::None,
-            reason: None,
-            affected: Vec::new(),
-            verify: idx.always_verify.iter().cloned().collect(),
-        };
+    if seeds.is_empty() && wildcards.is_empty() {
+        return classify_mq_item(
+            None,
+            false,
+            std::iter::empty(),
+            &wildcards,
+            &idx.always_verify,
+            &idx.ignore_affected,
+        );
     }
 
     seeds.sort_unstable();
     seeds.dedup();
     let rdeps = graph.reverse_deps(&seeds);
 
-    let mut affected = BTreeSet::new();
-    let mut verify = idx.always_verify.clone();
-    verify.extend(extra_verify);
-
-    for id in rdeps {
-        if idx.barrier_targets.contains(&id) {
-            return ItemImpact::barrier_with(
-                BarrierClass::MqBarrierTag,
-                format!("reached mq-barrier target: {}", graph.label_of(id)),
-            );
-        }
+    let reached = rdeps.into_iter().filter_map(|id| {
         let node = &graph.nodes[id.0 as usize];
         if node.kind != TargetKind::Rule {
-            continue;
+            return None;
         }
         let label = graph.label_of(id);
-        if !label.starts_with("//") {
-            continue;
-        }
         let rc = graph.rule_class_of(id).unwrap_or("");
-        let is_suite = rc == "test_suite";
-        let is_ignored = idx.ignore_affected.contains(label);
-        if !is_suite && !is_ignored {
-            affected.insert(label.to_owned());
-        }
+        Some(MqTargetMeta {
+            label,
+            rule_class: rc,
+            is_test: tcb::is_test_rule_class(rc),
+            is_manual: graph.has_tag(id, "manual"),
+            is_suite: rc == "test_suite",
+            is_mq_barrier: idx.barrier_targets.contains(&id),
+            is_mq_always_verify: graph.has_tag(id, "mq-always-verify"),
+            is_mq_ignore_affected: graph.has_tag(id, "mq-ignore-affected"),
+            in_explicit_suite: idx.explicit_suite_tests.contains(&id),
+        })
+    });
 
-        let is_manual = graph.has_tag(id, "manual");
-        if is_test_rule_class(rc) {
-            let include_test = !is_manual || idx.explicit_suite_tests.contains(&id);
-            if include_test && !is_ignored {
-                verify.insert(label.to_owned());
-            }
-        } else if !is_suite && !is_ignored && !is_manual && is_buildable_rule_class(rc) {
-            verify.insert(label.to_owned());
-        }
-    }
-
-    ItemImpact {
-        mode: ImpactMode::Scoped,
-        barrier_class: BarrierClass::None,
-        reason: None,
-        affected: affected.into_iter().collect(),
-        verify: verify.into_iter().collect(),
-    }
-}
-
-fn normalize_rel_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string()
+    classify_mq_item(
+        None,
+        false,
+        reached,
+        &wildcards,
+        &idx.always_verify,
+        &idx.ignore_affected,
+    )
 }
 
 fn nearest_nonroot_pkg(
@@ -552,23 +526,6 @@ fn nearest_nonroot_pkg(
         };
     }
     None
-}
-
-pub(crate) fn is_test_rule_class(rc: &str) -> bool {
-    rc.ends_with("_test") || rc.ends_with(" test")
-}
-
-pub(crate) fn is_buildable_rule_class(rc: &str) -> bool {
-    !matches!(
-        rc,
-        "" | "source file"
-            | "generated file"
-            | "filegroup"
-            | "test_suite"
-            | "alias"
-            | "config_setting"
-            | "package_group"
-    ) && !rc.ends_with("_flag")
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
 //! - Brand-new packages (`A new_pkg/BUILD.bazel` -> `//new_pkg:all`) and package splits/deletes
 //! - `MODULE.bazel.lock` external repo bumps via per-repo diff + `ExtRepo` CSR
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,15 +26,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::aquery::{
-    FileChange, FileChangeKind, InvertedActionIndex, is_structural_path,
-};
+use crate::aquery::{FileChange, FileChangeKind, InvertedActionIndex};
+use crate::bazel::discover_default_seeds;
 use crate::bzlmod::BzlmodDigests;
 use crate::graph::{BuildGraph, TargetKind};
-use crate::mq_impact::{BarrierClass, ImpactChange, ImpactMode, ItemImpact, MqImpactConfig};
+use crate::mq_impact::{BarrierClass, ImpactChange, ItemImpact, MqImpactConfig};
+use crate::tcb::{
+    self, CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
+    Skr1EvalRequest, Skr1FactView, Skr1RawOutcome, TargetFilter, classify_mq_item, eval_skr1_raw,
+    precheck_mq_path, target_matches_filter, validate_mq_item_paths,
+};
 
 pub const SKR1_MAGIC: &[u8; 4] = b"SKR1";
-pub const SKR1_VERSION: u32 = 1;
+/// v2 covers header `feature_flags` inside the IEEE CRC32 checksum and rejects unknown feature bits.
+pub const SKR1_VERSION: u32 = 2;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Hard cap on decompressed SKR1 payload bytes (512 MiB) to prevent zstd decompression bombs.
 const MAX_SKR1_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
@@ -45,6 +50,14 @@ pub const FEAT_LISTING_DEPS: u32 = 1 << 1;
 pub const FEAT_DECLARED_OVERLAY: u32 = 1 << 2;
 pub const FEAT_INCLUDE_ROOTS: u32 = 1 << 3;
 pub const FEAT_TARGET_META: u32 = 1 << 4;
+/// Set when the index was built from the complete workspace universe (`//...`).
+pub const FEAT_WORKSPACE_COMPLETE: u32 = 1 << 5;
+const ALL_KNOWN_FEAT_BITS: u32 = FEAT_FILE_DEPS
+    | FEAT_LISTING_DEPS
+    | FEAT_DECLARED_OVERLAY
+    | FEAT_INCLUDE_ROOTS
+    | FEAT_TARGET_META
+    | FEAT_WORKSPACE_COMPLETE;
 
 pub const TARGET_IS_TEST: u32 = 1 << 0;
 pub const TARGET_IS_MANUAL: u32 = 1 << 1;
@@ -58,10 +71,16 @@ pub const ACT_DISCOVERS_INPUTS: u8 = 1 << 0;
 pub const ACT_NO_CACHE: u8 = 1 << 1;
 
 /// Compact flat CSR adjacency list (`offsets.len() == n + 1`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Csr {
     pub offsets: Vec<u32>,
     pub edges: Vec<u32>,
+}
+
+impl Default for Csr {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Csr {
@@ -89,51 +108,13 @@ impl Csr {
 
     #[inline]
     pub fn neighbors(&self, node: usize) -> &[u32] {
-        if node + 1 >= self.offsets.len() {
-            return &[];
-        }
-        let s = self.offsets[node] as usize;
-        let e = self.offsets[node + 1] as usize;
-        if s > e || e > self.edges.len() {
-            return &[];
-        }
-        &self.edges[s..e]
+        tcb::csr_neighbors(&self.offsets, &self.edges, node)
     }
 
-    /// Validates CSR invariants: exact row count, `offsets[0] == 0`, monotonic offsets,
-    /// `*offsets.last() == edges.len()`, and every edge `< max_edge_val`.
-    pub fn validate(&self, name: &str, expected_rows: usize, max_edge_val: usize) -> Result<()> {
-        if self.offsets.len() != expected_rows + 1 {
-            bail!(
-                "SKR1 CSR `{name}` offsets length {} != expected {}",
-                self.offsets.len(),
-                expected_rows + 1
-            );
-        }
-        if self.offsets[0] != 0 {
-            bail!("SKR1 CSR `{name}` offsets[0] = {} != 0", self.offsets[0]);
-        }
-        let mut prev = 0u32;
-        for (i, &off) in self.offsets.iter().enumerate() {
-            if off < prev {
-                bail!("SKR1 CSR `{name}` non-monotonic offset at {i}: {off} < {prev}");
-            }
-            prev = off;
-        }
-        if (prev as usize) != self.edges.len() {
-            bail!(
-                "SKR1 CSR `{name}` final offset {prev} != edges.len() {}",
-                self.edges.len()
-            );
-        }
-        for (i, &edge) in self.edges.iter().enumerate() {
-            if (edge as usize) >= max_edge_val {
-                bail!(
-                    "SKR1 CSR `{name}` edge[{i}] = {edge} out of bounds (max {max_edge_val})"
-                );
-            }
-        }
-        Ok(())
+    /// Validates CSR invariants via the isolated TCB.
+    pub fn validate(&self, name: &'static str, expected_rows: usize, max_edge_val: usize) -> Result<()> {
+        tcb::validate_csr(name, &self.offsets, &self.edges, expected_rows, max_edge_val)
+            .map_err(anyhow::Error::from)
     }
 }
 
@@ -207,6 +188,8 @@ pub struct Skr1Index {
     // C++ `-I` include roots -> discovering targets
     pub include_root_dirs: Vec<String>,
     pub include_root_targets: Csr,
+    /// Action IDs explicitly covered by `declared_depset_to_actions` (populated by `rebuild_lookups`).
+    pub declared_covered_actions: FxHashSet<u32>,
 }
 
 /// Output of `Skr1Index::evaluate_diff`.
@@ -295,7 +278,16 @@ impl Skr1Index {
         query_graph: Option<&BuildGraph>,
     ) -> Self {
         let mut feature_flags = FEAT_INCLUDE_ROOTS;
-        if aquery.includes_declared_inputs || !aquery.declared_depset_to_actions.is_empty() {
+        // A27: Only set `FEAT_DECLARED_OVERLAY` when ALL discovering actions are covered
+        // (either single-pass `--include_pruned_inputs` OR every discovering action has overlay edges).
+        let all_discovering_covered = aquery.includes_declared_inputs
+            || (!aquery.declared_depset_to_actions.is_empty()
+                && aquery
+                    .actions
+                    .iter()
+                    .filter(|a| a.discovers_inputs && !a.target_label.is_empty())
+                    .all(|a| !a.declared_extra_dep_set_ids.is_empty()));
+        if all_discovering_covered {
             feature_flags |= FEAT_DECLARED_OVERLAY;
         }
 
@@ -803,6 +795,7 @@ impl Skr1Index {
             ext_repo_targets: Csr::empty(0),
             include_root_dirs: Vec::new(),
             include_root_targets: Csr::empty(0),
+            declared_covered_actions: FxHashSet::default(),
         };
         idx.rebuild_lookups();
 
@@ -946,6 +939,51 @@ impl Skr1Index {
         idx.file_dep_targets = Csr::from_adj(&enriched_fd_tgts);
         idx.compact_external_leaves_and_derived_paths();
         idx.rebuild_lookups();
+
+        // R2-#9: Wire workspace symlink referents from `query_graph` as additional artifact aliases
+        // pointing to the symlink's depsets so modifying `data/value.txt` directly reaches
+        // consumers of `p/input.txt -> ../data/value.txt`!
+        if let Some(g) = query_graph
+            && !g.symlink_referent_to_nodes.is_empty()
+        {
+            let mut art_adj: Vec<Vec<u32>> = (0..idx.artifacts.len())
+                .map(|i| idx.art_to_depsets.neighbors(i).to_vec())
+                .collect();
+            let mut added_any = false;
+            for (ref_path, sym_nodes) in &g.symlink_referent_to_nodes {
+                let mut ref_depsets: BTreeSet<u32> = BTreeSet::new();
+                let mut is_dir = false;
+                for &nid in sym_nodes {
+                    if let Some(sp) = g.nodes[nid.0 as usize].source_path.as_deref()
+                        && std::fs::metadata(sp).is_ok_and(|m| m.is_dir())
+                    {
+                        is_dir = true;
+                    }
+                    if let Some(parsed) = crate::label::parse_label(g.label_of(nid))
+                        && let Some(rel) = parsed.to_workspace_rel_path()
+                    {
+                        let sym_rel = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(aids) = idx.path_to_artifacts.get(&sym_rel) {
+                            for &aid in aids {
+                                ref_depsets.extend(idx.art_to_depsets.neighbors(aid as usize));
+                            }
+                        }
+                    }
+                }
+                if !ref_depsets.is_empty() {
+                    idx.artifacts.push(Skr1Artifact {
+                        path: ref_path.clone(),
+                        is_tree: is_dir,
+                    });
+                    art_adj.push(ref_depsets.into_iter().collect());
+                    added_any = true;
+                }
+            }
+            if added_any {
+                idx.art_to_depsets = Csr::from_adj(&art_adj);
+                idx.rebuild_lookups();
+            }
+        }
         idx
     }
 
@@ -1009,7 +1047,7 @@ impl Skr1Index {
         self.action_outputs = Csr::from_adj(&new_action_out_adj);
     }
 
-    fn rebuild_lookups(&mut self) {
+    pub fn rebuild_lookups(&mut self) {
         self.pkg_to_id.clear();
         self.pkg_to_id.reserve(self.packages.len());
         for (i, p) in self.packages.iter().enumerate() {
@@ -1055,6 +1093,9 @@ impl Skr1Index {
         for (i, r) in self.ext_repo_names.iter().enumerate() {
             self.ext_repo_lookup.insert(r.clone(), i);
         }
+        self.declared_covered_actions.clear();
+        self.declared_covered_actions
+            .extend(self.declared_depset_to_actions.edges.iter().copied());
     }
 
     /// Serializes this `Skr1Index` to bytes (uncompressed `SKR1`).
@@ -1211,11 +1252,12 @@ impl Skr1Index {
         write_u32_slice(&mut payload, &ir_sids);
         write_csr(&mut payload, &self.include_root_targets);
 
-        let crc = crc32_ieee(&payload);
         let mut out = Vec::with_capacity(16 + payload.len());
         out.extend_from_slice(SKR1_MAGIC);
         write_u32(&mut out, SKR1_VERSION);
         write_u32(&mut out, self.feature_flags);
+        // R2-#3: CRC covers header[0..12] (magic, version, feature_flags) AND payload!
+        let crc = crc32_ieee_two_part(&out[0..12], &payload);
         write_u32(&mut out, crc);
         out.extend_from_slice(&payload);
         out
@@ -1260,9 +1302,12 @@ impl Skr1Index {
             bail!("unsupported SKR1 version {version} (expected {SKR1_VERSION})");
         }
         let feature_flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        if (feature_flags & !ALL_KNOWN_FEAT_BITS) != 0 {
+            bail!("SKR1 contains unknown feature_flags bits: {feature_flags:#010x}");
+        }
         let expected_crc = u32::from_le_bytes(data[12..16].try_into().unwrap());
         let payload = &data[16..];
-        let actual_crc = crc32_ieee(payload);
+        let actual_crc = crc32_ieee_two_part(&data[0..12], payload);
         if actual_crc != expected_crc {
             bail!("SKR1 CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}");
         }
@@ -1472,6 +1517,37 @@ impl Skr1Index {
             include_root_dirs.push(take_str(s));
         }
 
+        // A23: Reject duplicate lookup keys in decoded SKR1 tables so no row is silently overwritten.
+        let check_unique = |name: &str, items: &[String]| -> Result<()> {
+            let mut seen = FxHashSet::with_capacity_and_hasher(items.len(), Default::default());
+            for item in items {
+                if !seen.insert(item.as_str()) {
+                    bail!("SKR1 duplicate key in `{name}`: `{item}`");
+                }
+            }
+            Ok(())
+        };
+        check_unique("packages", &packages)?;
+        {
+            let mut seen = FxHashSet::with_capacity_and_hasher(targets.len(), Default::default());
+            for t in &targets {
+                if !seen.insert(t.label.as_str()) {
+                    bail!("SKR1 duplicate target label: `{}`", t.label);
+                }
+            }
+        }
+        check_unique("file_dep_paths", &file_dep_paths)?;
+        check_unique("listing_dir_paths", &listing_dir_paths)?;
+        check_unique("ext_repo_names", &ext_repo_names)?;
+        check_unique("include_root_dirs", &include_root_dirs)?;
+
+        if cur.remaining() != 0 {
+            bail!(
+                "SKR1 payload has {} trailing bytes after final section",
+                cur.remaining()
+            );
+        }
+
         let mut idx = Self {
             feature_flags,
             created_at_secs,
@@ -1504,6 +1580,7 @@ impl Skr1Index {
             ext_repo_targets,
             include_root_dirs,
             include_root_targets,
+            declared_covered_actions: FxHashSet::default(),
         };
         idx.rebuild_lookups();
         Ok(idx)
@@ -1647,6 +1724,7 @@ impl Skr1Index {
 
     /// Evaluates a PR diff (with optional stale drift from `baseline_sha..base_sha` and optional
     /// `MODULE.bazel.lock` changed external repos) in `< 1 ms` with ZERO Bazel invocations!
+    /// Delegates all soundness decisions to the isolated TCB (`crate::tcb::eval_skr1_raw`).
     pub fn evaluate_diff(
         &self,
         base_sha: &str,
@@ -1656,325 +1734,118 @@ impl Skr1Index {
         changed_ext_repos: &[String],
         opts: &Skr1EvalOptions,
     ) -> Skr1EvalOutcome {
-        if opts.require_flags_match
-            && (self.flags_hash.is_empty()
-                || pr_flags_hash.is_empty()
-                || self.flags_hash != pr_flags_hash)
-        {
-            return Skr1EvalOutcome::Fallback(format!(
-                "flags mismatch: index={} pr={pr_flags_hash}",
-                self.flags_hash
-            ));
-        }
-
-        // Fail closed if any explicitly requested `test_suite` is not indexed in this SKR1
-        // (e.g., a Linux-only SKY5 upload when `//rbe:verify_matrix` includes Windows targets).
-        for suite in &opts.include_suites {
-            if !self.has_suite(suite) {
-                return Skr1EvalOutcome::Fallback(format!(
-                    "requested test_suite {suite} not indexed in SKR1"
-                ));
-            }
-        }
-        let suite_members = self.suite_member_tids(&opts.include_suites);
-
-        // 1. Check stale drift between `baseline_sha` and `base_sha`.
-        let widened_actions = if !self.baseline_sha.is_empty()
-            && !base_sha.is_empty()
-            && self.baseline_sha != base_sha
-        {
-            if !opts.allow_stale_drift_widening {
-                return Skr1EvalOutcome::Fallback(format!(
-                    "stale index ({} != {base_sha}) and widening disabled",
-                    self.baseline_sha
-                ));
-            }
-            let mut drift_paths = Vec::with_capacity(drift_changes.len());
-            for ch in drift_changes {
-                let p = ch.path.trim_start_matches("./");
-                if is_root_global_seed(p, &opts.extra_full_rebuild_paths)
-                    || is_build_or_bzl(p)
-                    || p == "MODULE.bazel.lock"
-                {
-                    return Skr1EvalOutcome::Fallback(format!(
-                        "structural drift in {}..{base_sha}: {}",
-                        self.baseline_sha, ch.path
-                    ));
-                }
-                if ch.kind != FileChangeKind::Modified {
-                    // Any non-modify drift (`A`/`D`/`R`/`T`) can alter cross-package `glob()`,
-                    // `-I` include shadowing, or zero-action provider graphs; fail closed cleanly.
-                    return Skr1EvalOutcome::Fallback(format!(
-                        "non-modify drift ({:?}) in {}..{base_sha}: {}",
-                        ch.kind, self.baseline_sha, ch.path
-                    ));
-                }
-                drift_paths.push(p);
-            }
-            let empty = FxHashSet::default();
-            let seeds = self.seed_artifacts_for_paths(&drift_paths);
-            let (dirty, _) = self.bfs_from_artifact_ids(&seeds, &empty);
-            // Soundness precondition: widening a `discovers_inputs` action requires
-            // `FEAT_DECLARED_OVERLAY` so pruned headers can be recovered without Bazel.
-            if (self.feature_flags & FEAT_DECLARED_OVERLAY) == 0
-                && dirty
-                    .iter()
-                    .any(|&aid| self.actions[aid as usize].discovers_inputs)
-            {
-                return Skr1EvalOutcome::Fallback(
-                    "stale drift touches discovers_inputs action without FEAT_DECLARED_OVERLAY"
-                        .to_string(),
-                );
-            }
-            dirty
-        } else {
-            FxHashSet::default()
-        };
-
-        let mut hit_tids: BTreeSet<u32> = BTreeSet::new();
-        let mut wildcards: BTreeSet<String> = BTreeSet::new();
-        let mut action_seed_paths: Vec<&str> = Vec::new();
-
-        // 2. Process `MODULE.bazel.lock` changed external repos via Layer 4 ExtRepo CSR.
-        // Fail closed if ANY changed external repo has 0 matches in `ext_repo_names`
-        // (e.g., Starlark-only external repo not captured in `ext_repo_names`).
-        for repo in changed_ext_repos {
-            let mut matched_any = false;
-            if let Some(&idx) = self.ext_repo_lookup.get(repo) {
-                hit_tids.extend(self.ext_repo_targets.neighbors(idx).iter().copied());
-                matched_any = true;
-            }
-            for (i, name) in self.ext_repo_names.iter().enumerate() {
-                if ext_repo_matches(name, repo) {
-                    hit_tids.extend(self.ext_repo_targets.neighbors(i).iter().copied());
-                    matched_any = true;
-                }
-            }
-            if !matched_any {
-                return Skr1EvalOutcome::Fallback(format!(
-                    "changed external repo `{repo}` has no SKR1 ExtRepo coverage"
-                ));
-            }
-        }
-
-        // 3. Classify every PR file change across all 4 SKR1 layers.
-        for ch in pr_changes {
-            let p = ch.path.trim_start_matches("./");
-            if p == "MODULE.bazel.lock" {
-                // Always seed `MODULE.bazel.lock` as an ordinary action input too (e.g. audit tests
-                // reading the lockfile directly), and fail closed if caller provided no external
-                // repo diff!
-                action_seed_paths.push(p);
-                if changed_ext_repos.is_empty() {
-                    return Skr1EvalOutcome::Fallback(
-                        "MODULE.bazel.lock changed without resolved external repo diff".to_string(),
-                    );
-                }
-                continue;
-            }
-            if is_root_global_seed(p, &opts.extra_full_rebuild_paths) {
-                return Skr1EvalOutcome::Resolved {
-                    targets: BTreeSet::new(),
-                    wildcards: BTreeSet::new(),
-                    full_rebuild: true,
-                    widened_actions: widened_actions.len(),
-                    barrier_hit: None,
-                };
-            }
-
-            // BUILD / BUILD.bazel (existing edit, brand-new package, package split, or delete)
-            if is_build_file(p) {
-                // Also seed action graph in case an audit/linter test consumes BUILD as a data input.
-                action_seed_paths.push(p);
-                let pkg = Path::new(p)
-                    .parent()
-                    .map(|d| d.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                if ch.kind != FileChangeKind::Deleted {
-                    wildcards.insert(pkg_wildcard(&pkg));
-                }
-                if let Some(&fd_idx) = self.file_dep_lookup.get(p) {
-                    for &pid in self.file_dep_pkgs.neighbors(fd_idx) {
-                        if ch.kind != FileChangeKind::Deleted || self.packages[pid as usize] != pkg {
-                            wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
-                        }
-                    }
-                    hit_tids.extend(self.file_dep_targets.neighbors(fd_idx).iter().copied());
-                }
-                // On new package (split) or deleted package, also emit nearest existing ancestor pkg!
-                if matches!(ch.kind, FileChangeKind::Added | FileChangeKind::Deleted | FileChangeKind::Renamed)
-                    && let Some(anc) = self.nearest_ancestor_package(&pkg)
-                {
-                    wildcards.insert(pkg_wildcard(anc));
-                    // Also pull in downstream targets of the ancestor package's BUILD!
-                    for base in ["BUILD.bazel", "BUILD"] {
-                        let anc_build = if anc.is_empty() {
-                            base.to_string()
-                        } else {
-                            format!("{anc}/{base}")
-                        };
-                        if let Some(&fd_idx) = self.file_dep_lookup.get(&anc_build) {
-                            hit_tids.extend(self.file_dep_targets.neighbors(fd_idx).iter().copied());
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // `.bzl` edits -> Layer 2 FileDeps (`//loading_pkgs:all` ∪ SKR1 downstream targets)
-            if p.ends_with(".bzl") {
-                if (self.feature_flags & FEAT_FILE_DEPS) == 0 {
-                    return Skr1EvalOutcome::Fallback(format!(
-                        "SKR1 has no FileDeps layer for .bzl edit: {p}"
-                    ));
-                }
-                // Always seed action graph too (e.g. `bzl_library` / audit tests reading `.bzl`).
-                action_seed_paths.push(p);
-                if let Some(&fd_idx) = self.file_dep_lookup.get(p) {
-                    for &pid in self.file_dep_pkgs.neighbors(fd_idx) {
-                        wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
-                    }
-                    hit_tids.extend(self.file_dep_targets.neighbors(fd_idx).iter().copied());
-                } else if ch.kind != FileChangeKind::Added {
-                    // Fail closed on unindexed `.bzl` edits (e.g. `MODULE.bazel` `use_extension`
-                    // or repository-rule generators like `verify_matrix_repo.bzl`).
-                    return Skr1EvalOutcome::Fallback(format!(
-                        "unindexed .bzl file modified: {p}"
-                    ));
-                }
-                continue;
-            }
-
-            // Non-modify (`A`/`D`/`R`/`T`) on non-BUILD source files:
-            //   - Check Layer 3 ListingDeps (`glob()` dirs)
-            //   - Check C++ `-I` IncludeRoots (header shadowing)
-            //   - If index lacks ListingDeps, check whether inside a known package (emit `//pkg:all`!)
-            if ch.kind != FileChangeKind::Modified {
-                let mut handled_by_listing = false;
-                if (self.feature_flags & FEAT_LISTING_DEPS) != 0 {
-                    // Check exact parent dir and any ancestor dir with a recursive glob listing.
-                    let mut dir = Path::new(p).parent();
-                    while let Some(d) = dir {
-                        let ds = d.to_string_lossy().replace('\\', "/");
-                        if let Some(&ld_idx) = self.listing_dir_lookup.get(&ds) {
-                            for &pid in self.listing_dir_pkgs.neighbors(ld_idx) {
-                                wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
-                            }
-                            hit_tids
-                                .extend(self.listing_dir_targets.neighbors(ld_idx).iter().copied());
-                            handled_by_listing = true;
-                        }
-                        dir = d.parent();
-                    }
-                } else if let Some(pkg) = self.containing_package(p) {
-                    // Without ListingDeps (standalone aquery SKR1), soundly emit `//pkg:all` +
-                    // pkg downstream targets whenever a file is added/deleted inside a known package!
-                    wildcards.insert(pkg_wildcard(pkg));
-                    for base in ["BUILD.bazel", "BUILD"] {
-                        let pb = if pkg.is_empty() {
-                            base.to_string()
-                        } else {
-                            format!("{pkg}/{base}")
-                        };
-                        if let Some(&fd_idx) = self.file_dep_lookup.get(&pb) {
-                            hit_tids.extend(self.file_dep_targets.neighbors(fd_idx).iter().copied());
-                        }
-                    }
-                    handled_by_listing = true;
-                }
-
-                // Check C++ `-I` include-root shadowing if a header was added/deleted.
-                if is_header_path(p) {
-                    for (i, root) in self.include_root_dirs.iter().enumerate() {
-                        if root.is_empty()
-                            || p.starts_with(root.as_str())
-                                && p.as_bytes().get(root.len()) == Some(&b'/')
-                        {
-                            hit_tids
-                                .extend(self.include_root_targets.neighbors(i).iter().copied());
-                        }
-                    }
-                }
-
-                // Also walk any existing action inputs (e.g., deleted source file).
-                if ch.kind == FileChangeKind::Deleted || !handled_by_listing {
-                    action_seed_paths.push(p);
-                }
-                continue;
-            }
-
-            // Plain `M` source edit -> Layer 1 Action graph!
-            action_seed_paths.push(p);
-        }
-
-        // If `include_suites` is requested AND package wildcards were emitted (from BUILD/.bzl/glob),
-        // `//pkg:all` in Bazel skips newly added `manual` suite members and cannot select
-        // cross-package generated manual wrappers (e.g., `verify_matrix_repo.bzl`). Fail closed!
-        if !opts.include_suites.is_empty() && !wildcards.is_empty() {
+        // R2-#13: `evaluate_diff` relies on target tags/manual/barrier flags from Bazel query.
+        if (self.feature_flags & FEAT_TARGET_META) == 0 {
             return Skr1EvalOutcome::Fallback(
-                "BUILD/.bzl/glob wildcard edit with explicit --include-suite requires Bazel suite expansion"
-                    .to_string(),
+                "SKR1 index lacks FEAT_TARGET_META; falling back to Bazel".into(),
             );
         }
-
-        // Seed action BFS from both modified source paths AND outputs of any target hit via
-        // Layer 2 (FileDeps), Layer 3 (ListingDeps), or Layer 4 (ExtRepos / IncludeRoots)
-        // so downstream action consumers are always transitively reached regardless of writer.
-        let mut seeds = if !action_seed_paths.is_empty() {
-            self.seed_artifacts_for_paths(&action_seed_paths)
-        } else {
-            Vec::new()
+        let Ok(canon_drift) = canonicalize_file_changes(drift_changes) else {
+            return Skr1EvalOutcome::Fallback("non-canonical drift path or change kind".into());
         };
-        if !hit_tids.is_empty() {
-            for (act_id, act) in self.actions.iter().enumerate() {
-                if hit_tids.contains(&act.target_id) {
-                    seeds.extend_from_slice(self.action_outputs.neighbors(act_id));
+        let Ok(canon_pr) = canonicalize_file_changes(pr_changes) else {
+            return Skr1EvalOutcome::Fallback("non-canonical PR path or change kind".into());
+        };
+        let lockfile_touched = canon_pr
+            .iter()
+            .any(|c| c.path.as_str() == "MODULE.bazel.lock");
+        let lock = if lockfile_touched && changed_ext_repos.is_empty() {
+            LockChange::Global
+        } else if lockfile_touched || !changed_ext_repos.is_empty() {
+            LockChange::ChangedExact(changed_ext_repos.to_vec())
+        } else {
+            LockChange::Unchanged
+        };
+        let extra_globs: Vec<String> = opts.extra_full_rebuild_paths.iter().cloned().collect();
+        let req = Skr1EvalRequest {
+            baseline_sha: &self.baseline_sha,
+            base_sha,
+            index_flags_hash: &self.flags_hash,
+            pr_flags_hash,
+            require_flags_match: opts.require_flags_match,
+            allow_stale_drift_widening: opts.allow_stale_drift_widening,
+            drift: DriftInput::Available(&canon_drift),
+            pr_changes: &canon_pr,
+            lock: &lock,
+            extra_full_globs: &extra_globs,
+            include_suites: &opts.include_suites,
+            needs_exact_patterns: opts.include_manual,
+        };
+        match eval_skr1_raw(self, &req) {
+            Skr1RawOutcome::Fallback(reason) => Skr1EvalOutcome::Fallback(reason),
+            Skr1RawOutcome::Resolved {
+                mut raw_target_ids,
+                wildcards,
+                full_rebuild,
+                widened_actions,
+            } => {
+                // R2-#2: Expand reached targets to any containing `mq-barrier` `test_suite`!
+                self.expand_barrier_suites(&mut raw_target_ids);
+                // Check `mq-barrier` BEFORE filtering out `manual` targets!
+                let barrier_hit = raw_target_ids.iter().find_map(|&tid| {
+                    let t = &self.targets[tid as usize];
+                    if t.label.starts_with("//") && (t.flags & TARGET_IS_MQ_BARRIER) != 0 {
+                        Some(t.label.clone())
+                    } else {
+                        None
+                    }
+                });
+                if full_rebuild {
+                    return Skr1EvalOutcome::Resolved {
+                        targets: BTreeSet::new(),
+                        wildcards: BTreeSet::new(),
+                        full_rebuild: true,
+                        widened_actions,
+                        barrier_hit,
+                    };
+                }
+                let suite_members = self.suite_member_tids(&opts.include_suites);
+                let ex_manual = if opts.include_manual {
+                    Vec::new()
+                } else {
+                    vec!["manual".to_string()]
+                };
+                let allow_manual = |lbl: &str| {
+                    self.label_to_target
+                        .get(lbl)
+                        .is_some_and(|tid| suite_members.contains(tid))
+                };
+                let filter = TargetFilter {
+                    rule_classes: &[],
+                    include_tags: &[],
+                    exclude_tags: &ex_manual,
+                    allow_manual_label: &allow_manual,
+                    drop_test_suites: false,
+                };
+                let mut target_labels = BTreeSet::new();
+                for tid in raw_target_ids {
+                    let t = &self.targets[tid as usize];
+                    if !t.label.starts_with("//") {
+                        continue;
+                    }
+                    if !opts.include_manual
+                        && (t.flags & TARGET_IS_MANUAL) != 0
+                        && !suite_members.contains(&tid)
+                    {
+                        continue;
+                    }
+                    if target_matches_filter(&t.label, &t.rule_class, &t.tags, &filter) {
+                        target_labels.insert(t.label.clone());
+                    }
+                }
+                Skr1EvalOutcome::Resolved {
+                    targets: target_labels,
+                    wildcards,
+                    full_rebuild: false,
+                    widened_actions,
+                    barrier_hit,
                 }
             }
-        }
-        if !seeds.is_empty() {
-            let (_, act_tids) = self.bfs_from_artifact_ids(&seeds, &widened_actions);
-            hit_tids.extend(act_tids);
-        }
-
-        // Check `mq-barrier` targets BEFORE filtering out `manual` targets so manual policy-bearing
-        // `filegroup` barriers can NEVER be silently stripped!
-        let barrier_hit = hit_tids.iter().find_map(|&tid| {
-            let t = &self.targets[tid as usize];
-            if t.label.starts_with("//") && (t.flags & TARGET_IS_MQ_BARRIER) != 0 {
-                Some(t.label.clone())
-            } else {
-                None
-            }
-        });
-
-        // Convert target IDs -> main-repo labels (filtering external bridge sentinels and `manual`,
-        // while allowing transitive members of requested `include_suites` through).
-        let mut target_labels = BTreeSet::new();
-        for tid in hit_tids {
-            let t = &self.targets[tid as usize];
-            if !t.label.starts_with("//") {
-                continue;
-            }
-            if !opts.include_manual
-                && (t.flags & TARGET_IS_MANUAL) != 0
-                && !suite_members.contains(&tid)
-            {
-                continue;
-            }
-            target_labels.insert(t.label.clone());
-        }
-
-        Skr1EvalOutcome::Resolved {
-            targets: target_labels,
-            wildcards,
-            full_rebuild: false,
-            widened_actions: widened_actions.len(),
-            barrier_hit,
         }
     }
 
     /// Evaluates a `git-mq` batch of candidate items in `< 1 ms` using `SKR1`.
+    /// Delegates admission, raw reachability, and terminal classification to `crate::tcb`.
     pub fn evaluate_mq_batch(
         &self,
         workspace: &Path,
@@ -1983,35 +1854,56 @@ impl Skr1Index {
         changes: &[ImpactChange],
         expected_flags_hash: Option<&str>,
     ) -> Result<BTreeMap<String, ItemImpact>> {
+        // A30: MQ requires complete target metadata (tags / barriers / rule_class).
+        if (self.feature_flags & FEAT_TARGET_META) == 0 {
+            bail!("SKR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
+        }
+        // R2-#4: Without FEAT_WORKSPACE_COMPLETE, SKR1 cannot prove universe coverage.
+        if (self.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
+            bail!("SKR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel for mq-impact");
+        }
+        // A34: Reject duplicate item IDs before evaluating.
+        let mut seen_ids = HashSet::with_capacity(changes.len());
+        for item in changes {
+            if !seen_ids.insert(item.id.as_str()) {
+                bail!("duplicate item id `{}` in mq-impact batch", item.id);
+            }
+        }
+
         let module_paths = crate::mq_impact::extract_module_bazel_paths(workspace);
+        let extra_globals: Vec<String> = discover_default_seeds(workspace)
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+
         let always_verify: BTreeSet<String> = self
             .targets
             .iter()
             .filter(|t| (t.flags & TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
             .map(|t| t.label.clone())
-            .chain(cfg.always_verify.iter().cloned())
+            .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
             .collect();
-        let ignore_affected: FxHashSet<String> = self
+        let ignore_affected: HashSet<String> = self
             .targets
             .iter()
             .filter(|t| (t.flags & TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
             .map(|t| t.label.clone())
             .chain(always_verify.iter().cloned())
-            .chain(cfg.exclude_affected.iter().cloned())
+            .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
             .collect();
 
         // Compute drift between `baseline_sha` and `base_sha` once for the whole batch.
-        // Fail closed (Err -> Bazel fallback) if git diff fails (never `.unwrap_or_default()`!).
-        let drift_changes = if !self.baseline_sha.is_empty()
-            && !base_sha.is_empty()
-            && self.baseline_sha != base_sha
-        {
-            git_name_status(workspace, &self.baseline_sha, base_sha).with_context(|| {
+        if self.baseline_sha.is_empty() || base_sha.is_empty() || self.baseline_sha == "HEAD" || base_sha == "HEAD" {
+            bail!("unauthenticated baseline_sha or base_sha for SKR1 mq-impact");
+        }
+        let canon_drift = if self.baseline_sha != base_sha {
+            let raw_drift = git_name_status(workspace, &self.baseline_sha, base_sha).with_context(|| {
                 format!(
                     "failed to compute drift {}..{base_sha}; refusing stale SKR1",
                     self.baseline_sha
                 )
-            })?
+            })?;
+            canonicalize_file_changes(&raw_drift)?
         } else {
             Vec::new()
         };
@@ -2020,14 +1912,16 @@ impl Skr1Index {
         let explicit_suites: Vec<String> = cfg
             .universe
             .iter()
+            .map(|u| u.trim())
             .filter(|u| {
                 u.starts_with("//")
                     && *u != "//..."
                     && *u != "//...:*"
                     && !u.ends_with("/...")
                     && !u.ends_with(":all")
+                    && !u.ends_with(":*")
             })
-            .cloned()
+            .map(ToOwned::to_owned)
             .collect();
         for suite in &explicit_suites {
             if !self.has_suite(suite) {
@@ -2035,59 +1929,43 @@ impl Skr1Index {
             }
         }
         let suite_members = self.suite_member_tids(&explicit_suites);
-
         let pr_flags = expected_flags_hash.unwrap_or("");
-        let opts = Skr1EvalOptions {
-            include_manual: false,
-            allow_stale_drift_widening: true,
-            require_flags_match: expected_flags_hash.is_some(),
-            extra_full_rebuild_paths: FxHashSet::default(),
-            include_suites: explicit_suites,
-        };
+        let no_lock = LockChange::Unchanged;
 
         let mut results = BTreeMap::new();
         for item in changes {
-            let id = &item.id;
-            let paths = &item.paths;
-            // Check custom barrier globs, `.mq.toml`, `MODULE.bazel.lock`, untracked files
-            // outside known packages, and `MODULE.bazel` referenced files (matching
-            // `mq_impact.rs` fail-closed semantics).
-            let mut barrier_hit = None;
-            for p in paths {
-                let norm = p.trim_start_matches("./");
-                if norm == ".mq.toml"
-                    || norm == ".bazelignore"
-                    || norm == "MODULE.bazel.lock"
-                    || norm == "REPO.bazel"
-                    || norm == "WORKSPACE.bzlmod"
+            let raw_fcs: Vec<(String, String)> = item
+                .file_changes
+                .iter()
+                .map(|fc| (fc.status.clone(), fc.path.clone()))
+                .collect();
+            let (canon_paths, explicit_fcs) = match validate_mq_item_paths(&item.paths, &raw_fcs) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.insert(
+                        item.id.clone(),
+                        ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, e.to_string()),
+                    );
+                    continue;
+                }
+            };
+            let all_paths: Vec<&str> = if !canon_paths.is_empty() {
+                canon_paths.iter().map(CanonicalPath::as_str).collect()
+            } else {
+                explicit_fcs.iter().map(|c| c.path.as_str()).collect()
+            };
+
+            let known_pkg = |pkg: &str| self.pkg_to_id.contains_key(pkg);
+            let mut precheck_hit = None;
+            for &norm in &all_paths {
+                if let Some(hit) =
+                    precheck_mq_path(norm, &extra_globals, &cfg.barrier_paths, &module_paths, known_pkg)
                 {
-                    barrier_hit = Some((
-                        BarrierClass::Structural,
-                        format!("barrier file changed: {norm}"),
-                    ));
+                    precheck_hit = Some(hit);
                     break;
                 }
-                if module_paths.contains(norm) {
-                    barrier_hit = Some((
-                        BarrierClass::ModuleRef,
-                        format!("MODULE.bazel references {norm}"),
-                    ));
-                    break;
-                }
-                if cfg
-                    .barrier_paths
-                    .iter()
-                    .any(|pat| crate::glob::matches_glob(pat, norm))
-                {
-                    barrier_hit = Some((
-                        BarrierClass::Structural,
-                        format!("matches barrier path: {norm}"),
-                    ));
-                    break;
-                }
-                if !is_root_global_seed(norm, &FxHashSet::default())
-                    && !is_build_file(norm)
-                    && !norm.ends_with(".bzl")
+                if !tcb::is_build_file(norm)
+                    && !tcb::is_bzl_file(norm)
                     && !self.path_to_artifacts.contains_key(norm)
                     && !self.file_dep_lookup.contains_key(norm)
                 {
@@ -2095,7 +1973,7 @@ impl Skr1Index {
                         .containing_package(norm)
                         .is_some_and(|pkg| !pkg.is_empty());
                     if !in_nonroot_pkg {
-                        barrier_hit = Some((
+                        precheck_hit = Some((
                             BarrierClass::Untracked,
                             format!("path outside Bazel targets: {norm}"),
                         ));
@@ -2103,56 +1981,39 @@ impl Skr1Index {
                     }
                 }
             }
-            if let Some((class, reason)) = barrier_hit {
-                results.insert(id.clone(), ItemImpact::barrier_with(class, reason));
+            if let Some((class, reason)) = precheck_hit {
+                results.insert(item.id.clone(), ItemImpact::barrier_with(class, reason));
                 continue;
             }
 
-            // Build `file_changes`: prefer explicit Git statuses when caller supplied
-            // `item.file_changes`; otherwise infer conservatively on the `base_sha` checkout!
-            let file_changes: Vec<FileChange> = if !item.file_changes.is_empty() {
-                item.file_changes
-                    .iter()
-                    .map(|fc| FileChange {
-                        kind: parse_git_status_byte(fc.status.as_bytes().first().copied()),
-                        path: fc.path.clone(),
-                    })
-                    .collect()
+            let file_changes: Vec<CanonicalChange> = if !explicit_fcs.is_empty() {
+                explicit_fcs
             } else {
-                let mut fcs = Vec::with_capacity(paths.len());
-                for p in paths {
-                    let norm = p.trim_start_matches("./");
+                let mut fcs = Vec::with_capacity(canon_paths.len());
+                for cp in &canon_paths {
+                    let norm = cp.as_str();
                     let in_index = self.path_to_artifacts.contains_key(norm)
                         || self.file_dep_lookup.contains_key(norm);
                     let exists_at_base = workspace.join(norm).exists();
                     if !in_index {
-                        // A path absent from both the baseline index and the clean `base_sha`
-                        // checkout is a brand-new candidate file (`Added`), NOT `Modified`!
-                        fcs.push(FileChange {
-                            kind: FileChangeKind::Added,
-                            path: p.clone(),
+                        fcs.push(CanonicalChange {
+                            kind: ChangeKind::Added,
+                            path: cp.clone(),
                         });
                     } else if !exists_at_base {
-                        fcs.push(FileChange {
-                            kind: FileChangeKind::Deleted,
-                            path: p.clone(),
+                        fcs.push(CanonicalChange {
+                            kind: ChangeKind::Deleted,
+                            path: cp.clone(),
                         });
                     } else {
-                        // Exists at `base_sha` & in index: in v1 protocol without explicit status,
-                        // could be `Modified` OR `Deleted`. Always include `Modified`, and for
-                        // `BUILD` / header / glob-listed files also union `Deleted` semantics so
-                        // deleting a file in a glob/header/package never misses invalidation!
-                        fcs.push(FileChange {
-                            kind: FileChangeKind::Modified,
-                            path: p.clone(),
+                        fcs.push(CanonicalChange {
+                            kind: ChangeKind::Modified,
+                            path: cp.clone(),
                         });
-                        if is_build_file(norm)
-                            || is_header_path(norm)
-                            || self.is_in_listed_dir(norm)
-                        {
-                            fcs.push(FileChange {
-                                kind: FileChangeKind::Deleted,
-                                path: p.clone(),
+                        if tcb::is_build_file(norm) || self.is_in_listed_dir(norm) {
+                            fcs.push(CanonicalChange {
+                                kind: ChangeKind::Deleted,
+                                path: cp.clone(),
                             });
                         }
                     }
@@ -2160,85 +2021,78 @@ impl Skr1Index {
                 fcs
             };
 
-            match self.evaluate_diff(base_sha, pr_flags, &drift_changes, &file_changes, &[], &opts) {
-                Skr1EvalOutcome::Fallback(reason) => {
-                    // Fail back to `bazel query` (never falsely force `BarrierClass::Structural`
-                    // on a scoped PR just because the SKR1 baseline is stale across structural drift!).
-                    bail!("SKR1 fallback for item {id}: {reason}");
+            let req = Skr1EvalRequest {
+                baseline_sha: &self.baseline_sha,
+                base_sha,
+                index_flags_hash: &self.flags_hash,
+                pr_flags_hash: pr_flags,
+                require_flags_match: expected_flags_hash.is_some(),
+                allow_stale_drift_widening: true,
+                drift: DriftInput::Available(&canon_drift),
+                pr_changes: &file_changes,
+                lock: &no_lock,
+                extra_full_globs: &extra_globals,
+                include_suites: &explicit_suites,
+                needs_exact_patterns: false,
+            };
+
+            match eval_skr1_raw(self, &req) {
+                Skr1RawOutcome::Fallback(reason) => {
+                    bail!("SKR1 fallback for item {}: {reason}", item.id);
                 }
-                Skr1EvalOutcome::Resolved {
-                    targets,
+                Skr1RawOutcome::Resolved {
+                    mut raw_target_ids,
                     wildcards,
                     full_rebuild,
-                    barrier_hit,
                     ..
                 } => {
-                    if full_rebuild {
-                        results.insert(
-                            id.clone(),
-                            ItemImpact::barrier_with(
-                                BarrierClass::Structural,
-                                "root build configuration changed",
-                            ),
-                        );
-                        continue;
-                    }
-                    // Check `mq-barrier` (computed BEFORE `manual` exclusion in `evaluate_diff`!).
-                    if let Some(bt) = barrier_hit {
-                        results.insert(
-                            id.clone(),
-                            ItemImpact::barrier_with(
-                                BarrierClass::MqBarrierTag,
-                                format!("impacts mq-barrier target {bt}"),
-                            ),
-                        );
-                        continue;
-                    }
-
-                    let mut affected: BTreeSet<String> = wildcards.clone();
-                    let mut verify: BTreeSet<String> = wildcards;
-                    for lbl in targets {
-                        if let Some(&tid) = self.label_to_target.get(&lbl) {
-                            let t = &self.targets[tid as usize];
-                            let is_suite = (t.flags & TARGET_IS_TEST_SUITE) != 0;
-                            let is_manual = (t.flags & TARGET_IS_MANUAL) != 0;
-                            let is_ignored = ignore_affected.contains(&lbl);
-                            if !is_suite && !is_ignored {
-                                affected.insert(lbl.clone());
-                            }
-                            let is_test = (t.flags & TARGET_IS_TEST) != 0
-                                || crate::mq_impact::is_test_rule_class(&t.rule_class);
-                            if is_test {
-                                if (!is_manual || suite_members.contains(&tid)) && !is_ignored {
-                                    verify.insert(lbl);
-                                }
-                            } else if !is_suite
-                                && !is_ignored
-                                && (!is_manual || suite_members.contains(&tid))
-                                && crate::mq_impact::is_buildable_rule_class(&t.rule_class)
-                            {
-                                verify.insert(lbl);
-                            }
-                        } else if !ignore_affected.contains(&lbl) {
-                            affected.insert(lbl);
+                    // R2-#2: Expand reached members to any containing `mq-barrier` `test_suite`!
+                    self.expand_barrier_suites(&mut raw_target_ids);
+                    let reached = raw_target_ids.into_iter().map(|tid| {
+                        let t = &self.targets[tid as usize];
+                        let is_suite = (t.flags & TARGET_IS_TEST_SUITE) != 0
+                            || t.rule_class == "test_suite";
+                        MqTargetMeta {
+                            label: &t.label,
+                            rule_class: &t.rule_class,
+                            is_test: (t.flags & TARGET_IS_TEST) != 0,
+                            is_manual: (t.flags & TARGET_IS_MANUAL) != 0,
+                            is_suite,
+                            is_mq_barrier: (t.flags & TARGET_IS_MQ_BARRIER) != 0,
+                            is_mq_always_verify: (t.flags & TARGET_IS_MQ_ALWAYS_VERIFY) != 0,
+                            is_mq_ignore_affected: (t.flags & TARGET_IS_MQ_IGNORE_AFFECTED) != 0,
+                            in_explicit_suite: suite_members.contains(&tid),
                         }
-                    }
-                    verify.extend(always_verify.iter().cloned());
-
-                    results.insert(
-                        id.clone(),
-                        ItemImpact {
-                            mode: ImpactMode::Scoped,
-                            barrier_class: BarrierClass::None,
-                            reason: None,
-                            affected: affected.into_iter().collect(),
-                            verify: verify.into_iter().collect(),
-                        },
+                    });
+                    let impact = classify_mq_item(
+                        None,
+                        full_rebuild,
+                        reached,
+                        &wildcards,
+                        &always_verify,
+                        &ignore_affected,
                     );
+                    results.insert(item.id.clone(), impact);
                 }
             }
         }
         Ok(results)
+    }
+
+    /// R2-#2: Expands reached target IDs to include any `mq-barrier`-tagged `test_suite`
+    /// that transitively contains them (via `skr1:suite=` annotations).
+    pub fn expand_barrier_suites(&self, raw_ids: &mut BTreeSet<u32>) {
+        let initial: Vec<u32> = raw_ids.iter().copied().collect();
+        for tid in initial {
+            for tag in &self.targets[tid as usize].tags {
+                if let Some(suite) = tag.strip_prefix("skr1:suite=")
+                    && let Some(&sid) = self.label_to_target.get(suite)
+                    && (self.targets[sid as usize].flags & TARGET_IS_MQ_BARRIER) != 0
+                {
+                    raw_ids.insert(sid);
+                }
+            }
+        }
     }
 
     fn is_in_listed_dir(&self, rel_path: &str) -> bool {
@@ -2256,9 +2110,12 @@ impl Skr1Index {
         false
     }
 
-    /// Returns true if `suite` is indexed in this SKR1 (either as a target or via `skr1:suite=`).
+    /// Returns true if `suite` is indexed in this SKR1 as an actual `test_suite` or via `skr1:suite=`.
     pub fn has_suite(&self, suite: &str) -> bool {
-        if self.label_to_target.contains_key(suite) {
+        if let Some(&tid) = self.label_to_target.get(suite)
+            && ((self.targets[tid as usize].flags & TARGET_IS_TEST_SUITE) != 0
+                || self.targets[tid as usize].rule_class == "test_suite")
+        {
             return true;
         }
         let needle = format!("skr1:suite={suite}");
@@ -2295,16 +2152,121 @@ impl Skr1Index {
     }
 
     fn containing_package(&self, rel_path: &str) -> Option<&str> {
-        let mut cur = Path::new(rel_path).parent();
-        while let Some(d) = cur {
-            let s = d.to_string_lossy();
-            if let Some(&pid) = self.pkg_to_id.get(s.as_ref()) {
-                return Some(&self.packages[pid as usize]);
-            }
-            cur = d.parent();
-        }
-        None
+        self.nearest_ancestor_package(rel_path)
     }
+}
+
+impl Skr1FactView for Skr1Index {
+    fn has_file_deps(&self) -> bool {
+        (self.feature_flags & FEAT_FILE_DEPS) != 0
+    }
+    fn has_listing_deps(&self) -> bool {
+        (self.feature_flags & FEAT_LISTING_DEPS) != 0
+    }
+    fn action_has_declared_overlay(&self, act_id: u32) -> bool {
+        if (self.feature_flags & FEAT_DECLARED_OVERLAY) == 0 {
+            return false;
+        }
+        // Single-pass `--include_pruned_inputs` indexes have `declared_depset_to_actions` empty
+        // because all declared inputs are already in `depset_to_actions`. Two-pass overlays MUST
+        // explicitly cover `act_id` in `declared_covered_actions` (prevents A27 partial overlays).
+        self.declared_depset_to_actions.edges.is_empty()
+            || self.declared_covered_actions.contains(&act_id)
+    }
+    fn has_indexed_suite(&self, suite: &str) -> bool {
+        self.has_suite(suite)
+    }
+    fn action_discovers_inputs(&self, act_id: u32) -> bool {
+        self.actions
+            .get(act_id as usize)
+            .is_some_and(|a| a.discovers_inputs)
+    }
+    fn seed_artifacts_for_paths(&self, paths: &[&str]) -> Vec<u32> {
+        self.seed_artifacts_for_paths(paths)
+    }
+    fn outputs_for_targets(&self, target_ids: &BTreeSet<u32>) -> Vec<u32> {
+        let mut seeds = Vec::new();
+        for (act_id, act) in self.actions.iter().enumerate() {
+            if target_ids.contains(&act.target_id) {
+                seeds.extend_from_slice(self.action_outputs.neighbors(act_id));
+            }
+        }
+        seeds
+    }
+    fn bfs_actions(&self, seeds: &[u32], widened: &FxHashSet<u32>) -> (FxHashSet<u32>, BTreeSet<u32>) {
+        self.bfs_from_artifact_ids(seeds, widened)
+    }
+    fn file_dep_lookup(&self, path: &str) -> Option<(Vec<String>, Vec<u32>)> {
+        let &fd_idx = self.file_dep_lookup.get(path)?;
+        let pkgs = self
+            .file_dep_pkgs
+            .neighbors(fd_idx)
+            .iter()
+            .map(|&pid| self.packages[pid as usize].clone())
+            .collect();
+        let tids = self.file_dep_targets.neighbors(fd_idx).to_vec();
+        Some((pkgs, tids))
+    }
+    fn listing_dir_lookup(&self, dir: &str) -> Option<(Vec<String>, Vec<u32>)> {
+        let &ld_idx = self.listing_dir_lookup.get(dir)?;
+        let pkgs = self
+            .listing_dir_pkgs
+            .neighbors(ld_idx)
+            .iter()
+            .map(|&pid| self.packages[pid as usize].clone())
+            .collect();
+        let tids = self.listing_dir_targets.neighbors(ld_idx).to_vec();
+        Some((pkgs, tids))
+    }
+    fn nearest_ancestor_pkg(&self, pkg: &str) -> Option<&str> {
+        self.nearest_ancestor_package(pkg)
+    }
+    fn containing_pkg(&self, path: &str) -> Option<&str> {
+        self.containing_package(path)
+    }
+    fn matching_ext_repo_targets(&self, changed_repo: &str) -> Option<Vec<u32>> {
+        let mut matched_any = false;
+        let mut out = Vec::new();
+        for (i, name) in self.ext_repo_names.iter().enumerate() {
+            if tcb::ext_repo_matches(name, changed_repo) {
+                out.extend_from_slice(self.ext_repo_targets.neighbors(i));
+                matched_any = true;
+            }
+        }
+        if matched_any { Some(out) } else { None }
+    }
+    fn include_root_targets_for_path(&self, path: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (i, root) in self.include_root_dirs.iter().enumerate() {
+            if root.is_empty()
+                || (path.starts_with(root.as_str())
+                    && path.as_bytes().get(root.len()) == Some(&b'/'))
+            {
+                out.extend_from_slice(self.include_root_targets.neighbors(i));
+            }
+        }
+        out
+    }
+}
+
+pub fn canonicalize_file_changes(changes: &[FileChange]) -> Result<Vec<CanonicalChange>> {
+    let mut out = Vec::with_capacity(changes.len());
+    for ch in changes {
+        let kind = match ch.kind {
+            FileChangeKind::Added => ChangeKind::Added,
+            FileChangeKind::Modified => ChangeKind::Modified,
+            FileChangeKind::Deleted => ChangeKind::Deleted,
+            FileChangeKind::TypeChanged => ChangeKind::TypeChanged,
+            FileChangeKind::Renamed => {
+                bail!("unexpanded Renamed status for `{}` must be split into Deleted + Added", ch.path)
+            }
+        };
+        out.push(CanonicalChange {
+            kind,
+            path: CanonicalPath::parse(&ch.path)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Resolves either a direct `.skr1`/`.skr1.zst` file OR a unified `.git/mq/cache` directory
@@ -2439,20 +2401,9 @@ pub fn publish_baseline_skr1(
     Ok(final_dir.join(filename))
 }
 
-fn parse_git_status_byte(b: Option<u8>) -> FileChangeKind {
-    match b {
-        Some(b'M') => FileChangeKind::Modified,
-        Some(b'A') => FileChangeKind::Added,
-        Some(b'D') => FileChangeKind::Deleted,
-        Some(b'R') => FileChangeKind::Renamed,
-        Some(b'T') => FileChangeKind::TypeChanged,
-        _ => FileChangeKind::Modified,
-    }
-}
-
 /// Runs `git -c core.quotePath=false diff --name-status --no-renames --relative -z <base>..<head>`
-/// (or `<base>` vs working tree + untracked files if `head` is empty) and returns parsed
-/// `FileChange` entries.
+/// (or `<base>` vs working tree + untracked files if `head` is empty) and strictly parses every
+/// status byte and UTF-8 path (R2-#10: rejects unknown statuses, truncated records, and non-UTF8).
 pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<FileChange>> {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(workspace)
@@ -2481,14 +2432,28 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
         if status_bytes.is_empty() {
             continue;
         }
-        let Some(path_bytes) = parts.next() else {
-            break;
+        let [status_byte] = status_bytes else {
+            bail!(
+                "invalid git diff --name-status token: {:?}",
+                String::from_utf8_lossy(status_bytes)
+            );
         };
-        let kind = parse_git_status_byte(status_bytes.first().copied());
-        let path = String::from_utf8_lossy(path_bytes).into_owned();
-        if !path.is_empty() {
-            changes.push(FileChange { kind, path });
+        let Some(path_bytes) = parts.next() else {
+            bail!("truncated git diff --name-status record (missing path after status)");
+        };
+        if path_bytes.is_empty() {
+            bail!("empty path in git diff --name-status record");
         }
+        let kind = match tcb::parse_git_status_strict(Some(*status_byte))? {
+            ChangeKind::Added => FileChangeKind::Added,
+            ChangeKind::Modified => FileChangeKind::Modified,
+            ChangeKind::Deleted => FileChangeKind::Deleted,
+            ChangeKind::TypeChanged => FileChangeKind::TypeChanged,
+        };
+        let path = std::str::from_utf8(path_bytes)
+            .context("non-UTF8 path in git diff --name-status")?
+            .to_owned();
+        changes.push(FileChange { kind, path });
     }
 
     // In working-tree mode (`head` empty), also include untracked files so newly created
@@ -2516,7 +2481,9 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
             if path_bytes.is_empty() {
                 continue;
             }
-            let path = String::from_utf8_lossy(path_bytes).into_owned();
+            let path = std::str::from_utf8(path_bytes)
+                .context("non-UTF8 path in git ls-files --others")?
+                .to_owned();
             if !changes.iter().any(|c| c.path == path) {
                 changes.push(FileChange {
                     kind: FileChangeKind::Added,
@@ -2574,50 +2541,6 @@ fn pkg_from_label(label: &str) -> Option<&str> {
     Some(pkg)
 }
 
-fn pkg_wildcard(pkg: &str) -> String {
-    if pkg.is_empty() {
-        "//:all".to_string()
-    } else {
-        format!("//{pkg}:all")
-    }
-}
-
-fn is_build_file(path: &str) -> bool {
-    let base = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    matches!(base, "BUILD" | "BUILD.bazel")
-}
-
-fn is_build_or_bzl(path: &str) -> bool {
-    is_build_file(path) || path.ends_with(".bzl")
-}
-
-fn is_root_global_seed(path: &str, extra: &FxHashSet<String>) -> bool {
-    if extra.contains(path) {
-        return true;
-    }
-    if matches!(
-        path,
-        "MODULE.bazel"
-            | "REPO.bazel"
-            | "WORKSPACE"
-            | "WORKSPACE.bazel"
-            | "WORKSPACE.bzlmod"
-            | ".bazelrc"
-            | ".bazelversion"
-            | ".bazelignore"
-    ) {
-        return true;
-    }
-    let base = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    base.starts_with(".bazelrc.") || path.ends_with(".bazelrc") || is_structural_path(path, extra) && !is_build_or_bzl(path) && path != "MODULE.bazel.lock"
-}
-
 fn is_header_path(path: &str) -> bool {
     matches!(
         Path::new(path).extension().and_then(|e| e.to_str()),
@@ -2648,36 +2571,6 @@ fn external_repo_from_label(label: &str) -> Option<&str> {
         .or_else(|| label.strip_prefix('@'))?;
     let (repo, _) = rest.split_once("//")?;
     if repo.is_empty() { None } else { Some(repo) }
-}
-
-/// Segment-boundary matching between canonical Bzlmod execpath repo names (e.g. `rules_cc+`,
-/// `rules_rust++crate+crates__serde-1.0.219`) and lockfile repo/module names (`rules_cc`,
-/// `crates__serde-1.0.219`, `+crate+crates__serde-1.0.219`).
-fn ext_repo_matches(canonical_name: &str, changed_repo: &str) -> bool {
-    if canonical_name == changed_repo {
-        return true;
-    }
-    // Canonical BCR module repo: `rules_cc+` or `rules_cc~1.0` -> base module is `rules_cc`.
-    if let Some(base) = canonical_name.split(['+', '~']).next()
-        && !base.is_empty()
-        && base == changed_repo
-    {
-        return true;
-    }
-    // Canonical extension repo: `rules_rust++crate+crates__serde` -> last `+` segment.
-    if let Some((_, last)) = canonical_name.rsplit_once('+')
-        && !last.is_empty()
-        && last == changed_repo
-    {
-        return true;
-    }
-    // Suffix match ONLY at a `+` or `~` segment boundary (never arbitrary substring like `my_foo`).
-    if let Some(prefix) = canonical_name.strip_suffix(changed_repo)
-        && (prefix.ends_with('+') || prefix.ends_with('~'))
-    {
-        return true;
-    }
-    false
 }
 
 fn write_u32(out: &mut Vec<u8>, v: u32) {
@@ -2809,9 +2702,7 @@ const CRC32_TABLES: [[u32; 256]; 4] = {
     tables
 };
 
-/// Standard IEEE 802.3 CRC32 (matches `java.util.zip.CRC32` byte-for-byte).
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(4);
     for c in &mut chunks {
         let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
@@ -2823,12 +2714,23 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     for &b in chunks.remainder() {
         crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+fn crc32_ieee_two_part(head: &[u8], body: &[u8]) -> u32 {
+    let c = crc32_ieee_update(0xFFFF_FFFFu32, head);
+    !crc32_ieee_update(c, body)
+}
+
+/// Standard IEEE 802.3 CRC32 (matches `java.util.zip.CRC32` byte-for-byte).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    !crc32_ieee_update(0xFFFF_FFFFu32, bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mq_impact::ImpactMode;
 
     #[test]
     fn crc32_matches_standard_check_vector() {
@@ -3128,11 +3030,11 @@ mod tests {
         write_lp_str(&mut payload, "sha");
         write_lp_str(&mut payload, "flags");
         write_u32(&mut payload, u32::MAX);
-        let crc = crc32_ieee(&payload);
         let mut raw = Vec::new();
         raw.extend_from_slice(SKR1_MAGIC);
         write_u32(&mut raw, SKR1_VERSION);
         write_u32(&mut raw, 0);
+        let crc = crc32_ieee_two_part(&raw[0..12], &payload);
         write_u32(&mut raw, crc);
         raw.extend_from_slice(&payload);
         assert!(Skr1Index::from_bytes(&raw).is_err());
@@ -3148,7 +3050,10 @@ mod tests {
         fs::write(ws.join("app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
 
         let mut idx = Skr1Index {
-            feature_flags: FEAT_FILE_DEPS | FEAT_LISTING_DEPS | FEAT_TARGET_META,
+            feature_flags: FEAT_FILE_DEPS
+                | FEAT_LISTING_DEPS
+                | FEAT_TARGET_META
+                | FEAT_WORKSPACE_COMPLETE,
             created_at_secs: 1_700_000_000,
             baseline_sha: "base123".into(),
             flags_hash: "rbe-verify".into(),

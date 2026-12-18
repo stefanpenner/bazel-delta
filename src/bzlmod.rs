@@ -68,11 +68,20 @@ impl BzlmodDigests {
         let mut per_repo_chunks: FxHashMap<String, Vec<Vec<u8>>> = FxHashMap::default();
 
         // 1. Registry file hashes: URLs contain `/modules/<name>/<version>/...`.
-        if let Some(reg) = root_obj.get("registryFileHashes").and_then(Value::as_object) {
+        if let Some(reg_val) = root_obj.get("registryFileHashes") {
+            let Some(reg) = reg_val.as_object() else {
+                anyhow::bail!("MODULE.bazel.lock `registryFileHashes` is not a JSON object");
+            };
             let mut per_module: FxHashMap<String, Vec<(&str, &str)>> = FxHashMap::default();
             for (url, hash_val) in reg {
+                let h = match hash_val {
+                    Value::String(s) => s.as_str(),
+                    Value::Null => "<null>",
+                    _ => anyhow::bail!(
+                        "MODULE.bazel.lock `registryFileHashes[{url}]` has unsupported non-string type"
+                    ),
+                };
                 if let Some(module_name) = extract_module_name_from_url(url) {
-                    let h = hash_val.as_str().unwrap_or("");
                     per_module
                         .entry(module_name.to_owned())
                         .or_default()
@@ -82,7 +91,7 @@ impl BzlmodDigests {
                     global_hasher.update(b"UNMAPPED_REG_URL\0");
                     global_hasher.update(url.as_bytes());
                     global_hasher.update(b"=");
-                    global_hasher.update(hash_val.as_str().unwrap_or("").as_bytes());
+                    global_hasher.update(h.as_bytes());
                     global_hasher.update(b"\0");
                 }
             }
@@ -102,39 +111,49 @@ impl BzlmodDigests {
         }
 
         // 2. Module extensions: `moduleExtensions[ext_id][factors].generatedRepoSpecs[repo_name]`.
-        if let Some(exts) = root_obj.get("moduleExtensions").and_then(Value::as_object) {
+        if let Some(exts_val) = root_obj.get("moduleExtensions") {
+            let Some(exts) = exts_val.as_object() else {
+                anyhow::bail!("MODULE.bazel.lock `moduleExtensions` is not a JSON object");
+            };
             for (ext_id, factors_map) in exts {
                 let Some(factors_obj) = factors_map.as_object() else {
-                    continue;
+                    anyhow::bail!(
+                        "MODULE.bazel.lock `moduleExtensions[{ext_id}]` is not a JSON object"
+                    );
                 };
                 for (factors_key, eval_val) in factors_obj {
+                    let Some(eval_obj) = eval_val.as_object() else {
+                        anyhow::bail!(
+                            "MODULE.bazel.lock `moduleExtensions[{ext_id}][{factors_key}]` is not a JSON object"
+                        );
+                    };
                     // Also fold non-`generatedRepoSpecs` extension fields (e.g. `recordedFileInputs`,
                     // `envVariables`, `moduleExtensionMetadata`) into global digest so they never fail open.
-                    if let Some(eval_obj) = eval_val.as_object() {
-                        let mut extra_eval_keys: Vec<&String> = eval_obj
-                            .keys()
-                            .filter(|k| k.as_str() != "generatedRepoSpecs")
-                            .collect();
-                        extra_eval_keys.sort_unstable();
-                        for ek in extra_eval_keys {
-                            global_hasher.update(b"EXT_META\0");
-                            global_hasher.update(ext_id.as_bytes());
-                            global_hasher.update(b"\0");
-                            global_hasher.update(factors_key.as_bytes());
-                            global_hasher.update(b"\0");
-                            global_hasher.update(ek.as_bytes());
-                            global_hasher.update(b"=");
-                            global_hasher.update(
-                                &serde_json::to_vec(&eval_obj[ek]).unwrap_or_default(),
-                            );
-                            global_hasher.update(b"\0");
-                        }
+                    let mut extra_eval_keys: Vec<&String> = eval_obj
+                        .keys()
+                        .filter(|k| k.as_str() != "generatedRepoSpecs")
+                        .collect();
+                    extra_eval_keys.sort_unstable();
+                    for ek in extra_eval_keys {
+                        global_hasher.update(b"EXT_META\0");
+                        global_hasher.update(ext_id.as_bytes());
+                        global_hasher.update(b"\0");
+                        global_hasher.update(factors_key.as_bytes());
+                        global_hasher.update(b"\0");
+                        global_hasher.update(ek.as_bytes());
+                        global_hasher.update(b"=");
+                        global_hasher.update(
+                            &serde_json::to_vec(&eval_obj[ek]).unwrap_or_default(),
+                        );
+                        global_hasher.update(b"\0");
                     }
-                    let Some(specs) = eval_val
-                        .get("generatedRepoSpecs")
-                        .and_then(Value::as_object)
-                    else {
+                    let Some(specs_val) = eval_obj.get("generatedRepoSpecs") else {
                         continue;
+                    };
+                    let Some(specs) = specs_val.as_object() else {
+                        anyhow::bail!(
+                            "MODULE.bazel.lock `generatedRepoSpecs` under `{ext_id}` is not a JSON object"
+                        );
                     };
                     for (repo_name, spec_val) in specs {
                         let canonical_json = serde_json::to_vec(spec_val).unwrap_or_default();
@@ -156,11 +175,8 @@ impl BzlmodDigests {
             }
         }
 
-        let final_global_digest = if global_digest == *global_hasher.finalize().as_bytes() {
-            global_digest
-        } else {
-            *global_hasher.finalize().as_bytes()
-        };
+        let final_global_digest = *global_hasher.finalize().as_bytes();
+        let _ = global_digest;
 
         let mut repo_digests = FxHashMap::default();
         for (repo_name, mut chunks) in per_repo_chunks {
@@ -199,28 +215,51 @@ impl BzlmodDigests {
         Some(self.diff_changed_repos(other))
     }
 
-    /// Looks up the digest for a canonical or apparent repository name
-    /// (e.g. `rules_rust+`, `rules_rust+0.75.0`, `+crate+crates__serde-1.0.219`, `zig_sdk`).
+    /// Looks up the combined digest for all applicable repository identities matching `repo`
+    /// (e.g. `rules_rust+`, `m++ext+foo` folds both `m` and `foo` when present).
     pub fn digest_for_repo(&self, repo: &str) -> Option<[u8; 32]> {
+        let mut matched: Vec<(&str, [u8; 32])> = Vec::new();
         if let Some(&d) = self.repo_digests.get(repo) {
-            return Some(d);
+            matched.push((repo, d));
         }
-        // Canonical Bzlmod extension repo: `<mod>+<ext>+<repo_name>` -> try last `+` segment.
-        if let Some((_, last)) = repo.rsplit_once('+') {
-            if !last.is_empty() {
-                if let Some(&d) = self.repo_digests.get(last) {
-                    return Some(d);
+        if let Some(base) = repo.split(['+', '~']).next()
+            && !base.is_empty()
+            && base != repo
+            && let Some(&d) = self.repo_digests.get(base)
+        {
+            matched.push((base, d));
+        }
+        if let Some((_, last)) = repo.rsplit_once(['+', '~'])
+            && !last.is_empty()
+            && last != repo
+            && !matched.iter().any(|(k, _)| *k == last)
+            && let Some(&d) = self.repo_digests.get(last)
+        {
+            matched.push((last, d));
+        }
+        // Catch any other suffix-boundary key (e.g. `+ext+foo`) via canonical TCB matcher.
+        for (k, &d) in &self.repo_digests {
+            if !matched.iter().any(|(mk, _)| *mk == k.as_str())
+                && crate::tcb::ext_repo_matches(repo, k)
+            {
+                matched.push((k.as_str(), d));
+            }
+        }
+        match matched.len() {
+            0 => None,
+            1 => Some(matched[0].1),
+            _ => {
+                matched.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut h = blake3::Hasher::new();
+                h.update(b"REPO_MULTI\0");
+                for (k, d) in matched {
+                    h.update(&(k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    h.update(&d);
                 }
+                Some(*h.finalize().as_bytes())
             }
         }
-        // Canonical BCR module repo: `<module_name>+` or `<module_name>~<ver>` -> strip suffix.
-        let base = repo.split(['+', '~']).next().unwrap_or(repo);
-        if !base.is_empty() {
-            if let Some(&d) = self.repo_digests.get(base) {
-                return Some(d);
-            }
-        }
-        None
     }
 
     /// Returns the sorted list of external repository names added, removed, or modified
@@ -253,28 +292,8 @@ pub fn build_external_pushdown_query(changed_repos: &[String], universe: &str) -
     if changed_repos.len() > MAX_PUSHDOWN_REPOS {
         return "deps(//...)".to_string();
     }
-    let escaped: Vec<String> = changed_repos
-        .iter()
-        .map(|r| escape_bazel_regex(r))
-        .collect();
-    let alternation = escaped.join("|");
-    format!(
-        "{universe} + rdeps(//..., filter(\"^@@([^/]*\\+)?({alternation})(~[^/]*)?//\", deps(//...)))"
-    )
-}
-
-fn escape_bazel_regex(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for ch in s.chars() {
-        match ch {
-            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    let regex = crate::tcb::build_external_pushdown_regex(changed_repos);
+    format!("{universe} + rdeps(//..., filter(\"{regex}\", deps(//...)))")
 }
 
 fn extract_module_name_from_url(url: &str) -> Option<&str> {

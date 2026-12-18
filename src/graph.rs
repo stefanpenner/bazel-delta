@@ -77,10 +77,15 @@ pub struct BuildGraph {
     pub label_to_node: FxHashMap<Sym, NodeId>,
     /// Maps workspace-relative file paths (normalized with `/`) to their `SourceFile` `NodeId`.
     pub path_to_source_node: FxHashMap<String, NodeId>,
+    /// Maps workspace-relative symlink referent paths (file or directory prefix) to the
+    /// symlink `SourceFile` `NodeId`s that point to them (R2-#9).
+    pub symlink_referent_to_nodes: FxHashMap<String, Vec<NodeId>>,
     /// CSR offsets for reverse dependencies (`rdeps_offsets.len() == nodes.len() + 1`).
     pub rdeps_offsets: Vec<u32>,
-    /// Flat CSR array of reverse dependency `NodeId`s.
-    pub rdeps_edges: Vec<NodeId>,
+    /// Flat CSR array of reverse dependency `NodeId` raw u32 values.
+    pub rdeps_edges: Vec<u32>,
+    /// Per-node sorted multi-configuration intrinsic digests (only allocated for multi-config cquery targets).
+    multi_config_hashes: FxHashMap<NodeId, Vec<[u8; 32]>>,
 }
 
 impl BuildGraph {
@@ -96,8 +101,10 @@ impl BuildGraph {
                 estimated_targets / 2,
                 Default::default(),
             ),
+            symlink_referent_to_nodes: FxHashMap::default(),
             rdeps_offsets: Vec::new(),
             rdeps_edges: Vec::new(),
+            multi_config_hashes: FxHashMap::default(),
         }
     }
 
@@ -127,6 +134,7 @@ impl BuildGraph {
             }
         }
 
+        graph.resolve_source_stubs_and_symlinks(workspace_root);
         graph.link_build_subincludes(workspace_root);
         graph.build_reverse_edges();
         Ok(graph)
@@ -143,6 +151,7 @@ impl BuildGraph {
     ) -> io::Result<Self> {
         let mut graph = Self::with_capacity(4096);
         let mut configs: FxHashMap<u32, Configuration> = FxHashMap::default();
+        let mut pending_targets: Vec<crate::proto::ConfiguredTarget> = Vec::new();
         let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(512);
 
         loop {
@@ -165,46 +174,107 @@ impl BuildGraph {
                         configs.insert(id, cfg);
                     }
                 }
-                for ct in chunk.results {
-                    let cfg_ref = ct.configuration_id.and_then(|id| configs.get(&id));
-                    let fallback_checksum =
-                        ct.configuration.as_ref().and_then(|c| c.checksum.as_deref());
-                    if let Some(target) = ct.target {
-                        graph.ingest_configured_target(
-                            target,
-                            cfg_ref,
-                            fallback_checksum,
-                            workspace_root,
-                        );
-                    }
-                }
+                pending_targets.extend(chunk.results);
             }
         }
 
-        // Resolve workspace-relative source paths for any main-repo input stubs referenced
-        // by configured rules (e.g. when querying `//...` without `deps(...)`).
-        if let Some(root) = workspace_root {
-            for i in 0..graph.nodes.len() {
-                if graph.nodes[i].kind == TargetKind::ExternalStub {
-                    let label = graph.interner.resolve(graph.nodes[i].label);
-                    if let Some(parsed) = parse_label(label) {
-                        if let Some(rel) = parsed.to_workspace_rel_path() {
-                            let full = root.join(&rel);
-                            if full.is_file() {
-                                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                                graph.nodes[i].kind = TargetKind::SourceFile;
-                                graph.nodes[i].source_path = Some(full);
-                                graph.path_to_source_node.insert(rel_str, NodeId(i as u32));
-                            }
-                        }
-                    }
-                }
+        // Resolve all configuration references AFTER ingesting every Configuration frame so
+        // forward-referenced `configuration_id`s are never dropped.
+        for ct in pending_targets {
+            let cfg_ref = ct.configuration_id.and_then(|id| configs.get(&id));
+            let fallback_checksum =
+                ct.configuration.as_ref().and_then(|c| c.checksum.as_deref());
+            if let Some(target) = ct.target {
+                graph.ingest_configured_target_with_configs(
+                    target,
+                    cfg_ref,
+                    fallback_checksum,
+                    Some(&configs),
+                    workspace_root,
+                );
             }
         }
 
+        graph.resolve_source_stubs_and_symlinks(workspace_root);
         graph.link_build_subincludes(workspace_root);
         graph.build_reverse_edges();
         Ok(graph)
+    }
+
+    /// Promotes referenced main-repo `ExternalStub`s that exist on disk to `SourceFile`s
+    /// (needed for narrower queries like `rdeps //p:lib` and `cquery //...`) AND records
+    /// reverse symlink-referent aliases for any workspace symlink `SourceFile`s (R2-#9/#12).
+    pub fn resolve_source_stubs_and_symlinks(&mut self, workspace_root: Option<&std::path::Path>) {
+        let Some(root) = workspace_root else {
+            return;
+        };
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].kind == TargetKind::ExternalStub {
+                let label = self.interner.resolve(self.nodes[i].label);
+                if let Some(parsed) = parse_label(label)
+                    && let Some(rel) = parsed.to_workspace_rel_path()
+                {
+                    let full = root.join(&rel);
+                    if std::fs::symlink_metadata(&full).is_ok() {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        self.nodes[i].kind = TargetKind::SourceFile;
+                        self.nodes[i].source_path = Some(full);
+                        self.path_to_source_node.insert(rel_str, NodeId(i as u32));
+                    }
+                }
+            }
+        }
+
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            return;
+        };
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].kind != TargetKind::SourceFile {
+                continue;
+            }
+            let Some(ref sp) = self.nodes[i].source_path else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(sp) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(resolved) = std::fs::canonicalize(sp)
+                && let Ok(rel_target) = resolved.strip_prefix(&canon_root)
+            {
+                let rel_str = rel_target.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    self.symlink_referent_to_nodes
+                        .entry(rel_str)
+                        .or_default()
+                        .push(NodeId(i as u32));
+                }
+            }
+        }
+    }
+
+    /// Returns all `SourceFile` nodes directly matching `rel` OR pointing to `rel` (or an
+    /// ancestor directory of `rel`) via a workspace symlink.
+    pub fn source_nodes_for_path(&self, rel: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if let Some(&id) = self.path_to_source_node.get(rel) {
+            out.push(id);
+        }
+        if !self.symlink_referent_to_nodes.is_empty() {
+            if let Some(ids) = self.symlink_referent_to_nodes.get(rel) {
+                out.extend_from_slice(ids);
+            }
+            let mut cur = rel;
+            while let Some((dir, _)) = cur.rsplit_once('/') {
+                if let Some(ids) = self.symlink_referent_to_nodes.get(dir) {
+                    out.extend_from_slice(ids);
+                }
+                cur = dir;
+            }
+        }
+        out
     }
 
     /// Links every main-repo `Rule` in package `pkg` to the `.bzl` `subinclude` nodes
@@ -289,16 +359,27 @@ impl BuildGraph {
         }
     }
 
-    fn ingest_configured_target(
+    pub fn ingest_configured_target(
         &mut self,
         target: Target,
         cfg: Option<&Configuration>,
         fallback_checksum: Option<&str>,
         workspace_root: Option<&std::path::Path>,
     ) {
+        self.ingest_configured_target_with_configs(target, cfg, fallback_checksum, None, workspace_root);
+    }
+
+    pub fn ingest_configured_target_with_configs(
+        &mut self,
+        target: Target,
+        cfg: Option<&Configuration>,
+        fallback_checksum: Option<&str>,
+        all_configs: Option<&FxHashMap<u32, Configuration>>,
+        workspace_root: Option<&std::path::Path>,
+    ) {
         if target.r#type.unwrap_or(0) == target_type::RULE {
             if let Some(rule) = target.rule {
-                self.ingest_rule(rule, true, cfg, fallback_checksum);
+                self.ingest_rule(rule, true, cfg, fallback_checksum, all_configs);
             }
         } else {
             self.ingest_target(target, workspace_root);
@@ -333,7 +414,7 @@ impl BuildGraph {
         match target.r#type.unwrap_or(0) {
             target_type::RULE => {
                 if let Some(rule) = target.rule {
-                    self.ingest_rule(rule, false, None, None);
+                    self.ingest_rule(rule, false, None, None, None);
                 }
             }
             target_type::SOURCE_FILE => {
@@ -460,6 +541,7 @@ impl BuildGraph {
         prefer_configured: bool,
         cfg: Option<&Configuration>,
         fallback_checksum: Option<&str>,
+        all_configs: Option<&FxHashMap<u32, Configuration>>,
     ) {
         let Some(name) = rule.name.as_deref() else {
             return;
@@ -492,13 +574,26 @@ impl BuildGraph {
         }
 
         // In cquery mode, Bazel evaluates `select()` into `configured_rule_input` and resolved
-        // `LABEL` (3) / `LABEL_LIST` (4) attributes, whereas `rule_input` still contains all
+        // `LABEL` (3) / `LABEL_LIST` (6) attributes, whereas `rule_input` still contains all
         // unconfigured select() branches.
         let mut dep_ids = Vec::new();
+        let mut cfg_edges: Vec<(String, String)> = Vec::new();
         if prefer_configured {
             for cri in &rule.configured_rule_input {
                 if let Some(lbl) = cri.label.as_deref() {
                     let dep_id = self.get_or_create_node(lbl);
+                    let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                    let child_cfg = cri
+                        .configuration_checksum
+                        .as_deref()
+                        .or_else(|| {
+                            cri.configuration_id
+                                .and_then(|cid| all_configs?.get(&cid)?.checksum.as_deref())
+                        })
+                        .map(str::to_owned)
+                        .or_else(|| cri.configuration_id.map(|cid| format!("id:{cid}")))
+                        .unwrap_or_default();
+                    cfg_edges.push((norm_lbl, child_cfg));
                     if dep_id != id {
                         dep_ids.push(dep_id);
                     }
@@ -511,6 +606,8 @@ impl BuildGraph {
                         if let Some(lbl) = attr.string_value.as_deref() {
                             if lbl.starts_with("//") || lbl.starts_with('@') {
                                 let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
                                 if dep_id != id {
                                     dep_ids.push(dep_id);
                                 }
@@ -521,6 +618,8 @@ impl BuildGraph {
                         for lbl in &attr.string_list_value {
                             if lbl.starts_with("//") || lbl.starts_with('@') {
                                 let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
                                 if dep_id != id {
                                     dep_ids.push(dep_id);
                                 }
@@ -542,12 +641,46 @@ impl BuildGraph {
         dep_ids.sort_unstable();
         dep_ids.dedup();
 
+        // In cquery mode, fold sorted `(normalized_dep_label, child_cfg_checksum)` pairs into
+        // this configuration's intrinsic hash so swapping child configs (R2-#7) or swapping
+        // edges across configurations (A17b) always changes the target digest!
+        if prefer_configured {
+            cfg_edges.sort_unstable();
+            cfg_edges.dedup();
+            let mut h = blake3::Hasher::new();
+            h.update(&intrinsic_hash);
+            h.update(b"\0CFG_DEPS\0");
+            h.update(&(cfg_edges.len() as u64).to_le_bytes());
+            for (dl, cc) in &cfg_edges {
+                h.update(&(dl.len() as u64).to_le_bytes());
+                h.update(dl.as_bytes());
+                h.update(&(cc.len() as u64).to_le_bytes());
+                h.update(cc.as_bytes());
+            }
+            intrinsic_hash = *h.finalize().as_bytes();
+        }
+
         let node = &mut self.nodes[id.0 as usize];
         if prefer_configured && node.kind == TargetKind::Rule {
-            // Multi-configuration target (e.g. exec + target): combine intrinsic hashes
-            // order-independently (XOR) and union deps so mutating ANY config invalidates it.
-            for (dst, src) in node.intrinsic_hash.iter_mut().zip(intrinsic_hash.iter()) {
-                *dst ^= *src;
+            // Multi-configuration target (e.g. exec + target): fold sorted per-config digests
+            // injectively (never XOR, which cancels duplicate records!) and union tags + deps.
+            let entry = self
+                .multi_config_hashes
+                .entry(id)
+                .or_insert_with(|| vec![node.intrinsic_hash]);
+            entry.push(intrinsic_hash);
+            entry.sort_unstable();
+            let mut mh = blake3::Hasher::new();
+            mh.update(b"MULTI_CFG\0");
+            mh.update(&(entry.len() as u64).to_le_bytes());
+            for d in entry.iter() {
+                mh.update(d);
+            }
+            node.intrinsic_hash = *mh.finalize().as_bytes();
+            for t in tags {
+                if !node.tags.contains(&t) {
+                    node.tags.push(t);
+                }
             }
             node.deps.extend(dep_ids);
             node.deps.sort_unstable();
@@ -581,9 +714,9 @@ impl BuildGraph {
         }
 
         let mut cursor = offsets[..n].to_vec();
-        let mut edges = vec![NodeId(0); total_edges];
+        let mut edges = vec![0u32; total_edges];
         for (i, node) in self.nodes.iter().enumerate() {
-            let from = NodeId(i as u32);
+            let from = i as u32;
             for &dep in &node.deps {
                 let d = dep.0 as usize;
                 let pos = cursor[d] as usize;
@@ -596,16 +729,10 @@ impl BuildGraph {
         self.rdeps_edges = edges;
     }
 
-    /// Returns the slice of direct reverse dependencies for `id` from the CSR index.
+    /// Returns the slice of direct reverse dependency node indices for `id` from the CSR index.
     #[inline]
-    pub fn rdeps_of(&self, id: NodeId) -> &[NodeId] {
-        let i = id.0 as usize;
-        if i + 1 >= self.rdeps_offsets.len() {
-            return &[];
-        }
-        let start = self.rdeps_offsets[i] as usize;
-        let end = self.rdeps_offsets[i + 1] as usize;
-        &self.rdeps_edges[start..end]
+    pub fn rdeps_of(&self, id: NodeId) -> &[u32] {
+        crate::tcb::csr_neighbors(&self.rdeps_offsets, &self.rdeps_edges, id.0 as usize)
     }
 
     #[inline]
@@ -693,32 +820,23 @@ impl BuildGraph {
     }
 
     /// Computes all targets transitively depending on `seeds` (including `seeds` themselves)
-    /// using a fast BFS over `rdeps`.
+    /// using the isolated TCB's cycle-safe CSR reverse BFS.
     pub fn reverse_deps(&self, seeds: &[NodeId]) -> Vec<NodeId> {
-        let mut visited = vec![false; self.nodes.len()];
-        let mut queue = VecDeque::with_capacity(seeds.len() * 4);
-        let mut result = Vec::with_capacity(seeds.len() * 4);
-
-        for &seed in seeds {
-            let idx = seed.0 as usize;
-            if idx < visited.len() && !visited[idx] {
-                visited[idx] = true;
-                queue.push_back(seed);
-            }
-        }
-
-        while let Some(curr) = queue.pop_front() {
-            result.push(curr);
-            for &rdep in self.rdeps_of(curr) {
-                let idx = rdep.0 as usize;
-                if !visited[idx] {
-                    visited[idx] = true;
-                    queue.push_back(rdep);
-                }
-            }
-        }
-
-        result
+        let valid_seeds: Vec<u32> = seeds
+            .iter()
+            .map(|s| s.0)
+            .filter(|&s| (s as usize) < self.nodes.len())
+            .collect();
+        crate::tcb::reverse_bfs_graph(
+            &self.rdeps_offsets,
+            &self.rdeps_edges,
+            self.nodes.len(),
+            &valid_seeds,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(NodeId)
+        .collect()
     }
 
     /// Fast-path Kahn's topological layering for acyclic graphs (99.99% of Bazel graphs).
@@ -746,10 +864,10 @@ impl BuildGraph {
             let mut next = Vec::new();
             for &u in &current {
                 for &parent in self.rdeps_of(u) {
-                    let p = parent.0 as usize;
+                    let p = parent as usize;
                     remaining_deps[p] -= 1;
                     if remaining_deps[p] == 0 {
-                        next.push(parent);
+                        next.push(NodeId(parent));
                     }
                 }
             }
@@ -876,19 +994,57 @@ fn tarjan_scc_iterative(graph: &BuildGraph) -> Vec<Vec<NodeId>> {
     sccs
 }
 
-/// Computes a deterministic BLAKE3 hash of a rule's intrinsic definition
-/// (rule class, sorted attributes, outputs, default settings).
+#[inline]
+fn feed_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn feed_license(h: &mut blake3::Hasher, lic: &crate::proto::License) {
+    h.update(&(lic.license_type.len() as u64).to_le_bytes());
+    for s in &lic.license_type {
+        feed_str(h, s);
+    }
+    h.update(&(lic.exception.len() as u64).to_le_bytes());
+    for s in &lic.exception {
+        feed_str(h, s);
+    }
+}
+
+fn feed_fileset(h: &mut blake3::Hasher, fs: &[crate::proto::FilesetEntry]) {
+    h.update(&(fs.len() as u64).to_le_bytes());
+    for e in fs {
+        feed_str(h, e.source.as_deref().unwrap_or(""));
+        feed_str(h, e.destination_directory.as_deref().unwrap_or(""));
+        h.update(&[e.files_present.map_or(2, u8::from)]);
+        h.update(&(e.file.len() as u64).to_le_bytes());
+        for f in &e.file {
+            feed_str(h, f);
+        }
+        h.update(&(e.exclude.len() as u64).to_le_bytes());
+        for x in &e.exclude {
+            feed_str(h, x);
+        }
+        h.update(&e.symlink_behavior.unwrap_or(-1).to_le_bytes());
+        feed_str(h, e.strip_prefix.as_deref().unwrap_or(""));
+    }
+}
+
+/// Computes a deterministic, injective, length-framed BLAKE3 hash of a rule's intrinsic definition
+/// (rule class, sorted attributes, selector lists, outputs, and default settings).
 fn hash_rule_intrinsic(rule: &Rule) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"RULE\0");
-    if let Some(rc) = rule.rule_class.as_deref() {
-        hasher.update(rc.as_bytes());
-    }
-    hasher.update(b"\0");
+    feed_str(&mut hasher, rule.rule_class.as_deref().unwrap_or(""));
 
     // Sort attributes by name for determinism across Bazel query runs.
     let mut attrs: Vec<&Attribute> = rule.attribute.iter().collect();
     attrs.sort_unstable_by_key(|a| a.name.as_deref().unwrap_or(""));
+    let filtered_count = attrs
+        .iter()
+        .filter(|a| a.name.as_deref().unwrap_or("") != "generator_location")
+        .count();
+    hasher.update(&(filtered_count as u64).to_le_bytes());
 
     for attr in attrs {
         let attr_name = attr.name.as_deref().unwrap_or("");
@@ -897,116 +1053,180 @@ fn hash_rule_intrinsic(rule: &Rule) -> [u8; 32] {
         if attr_name == "generator_location" {
             continue;
         }
-        hasher.update(attr_name.as_bytes());
-        hasher.update(b"=");
+        feed_str(&mut hasher, attr_name);
+        hasher.update(&attr.r#type.unwrap_or(-1).to_le_bytes());
+        hasher.update(&[attr.nodep.map_or(2, u8::from)]);
+
         if let Some(v) = attr.int_value {
+            hasher.update(&[1u8]);
             hasher.update(&v.to_le_bytes());
+        } else {
+            hasher.update(&[0u8]);
         }
         if let Some(v) = attr.boolean_value {
-            hasher.update(&[u8::from(v)]);
+            hasher.update(&[1u8, u8::from(v)]);
+        } else {
+            hasher.update(&[0u8]);
         }
         if let Some(v) = attr.tristate_value {
+            hasher.update(&[1u8]);
             hasher.update(&v.to_le_bytes());
+        } else {
+            hasher.update(&[0u8]);
         }
         if let Some(s) = attr.string_value.as_deref() {
-            hasher.update(s.as_bytes());
+            hasher.update(&[1u8]);
+            feed_str(&mut hasher, s);
+        } else {
+            hasher.update(&[0u8]);
         }
+
+        hasher.update(&(attr.string_list_value.len() as u64).to_le_bytes());
         for s in &attr.string_list_value {
-            hasher.update(s.as_bytes());
-            hasher.update(b"\x1f");
+            feed_str(&mut hasher, s);
         }
+        hasher.update(&(attr.int_list_value.len() as u64).to_le_bytes());
         for v in &attr.int_list_value {
             hasher.update(&v.to_le_bytes());
         }
+        hasher.update(&(attr.string_dict_value.len() as u64).to_le_bytes());
         for e in &attr.string_dict_value {
-            hasher.update(e.key.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b":");
-            hasher.update(e.value.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b"\x1f");
+            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
         }
+        hasher.update(&(attr.label_dict_unary_value.len() as u64).to_le_bytes());
         for e in &attr.label_dict_unary_value {
-            hasher.update(e.key.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b":");
-            hasher.update(e.value.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b"\x1f");
+            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
         }
+        hasher.update(&(attr.label_keyed_string_dict_value.len() as u64).to_le_bytes());
         for e in &attr.label_keyed_string_dict_value {
-            hasher.update(e.key.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b":");
-            hasher.update(e.value.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b"\x1f");
+            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
         }
+        hasher.update(&(attr.label_list_dict_value.len() as u64).to_le_bytes());
         for e in &attr.label_list_dict_value {
-            hasher.update(e.key.as_deref().unwrap_or("").as_bytes());
-            hasher.update(b":");
-            for v in &e.value {
-                hasher.update(v.as_bytes());
-                hasher.update(b",");
-            }
-            hasher.update(b"\x1f");
-        }
-        for e in &attr.string_list_dict_value {
-            let k = e.key.as_deref().unwrap_or("");
-            hasher.update(&(k.len() as u64).to_le_bytes());
-            hasher.update(k.as_bytes());
+            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
             hasher.update(&(e.value.len() as u64).to_le_bytes());
             for v in &e.value {
-                hasher.update(&(v.len() as u64).to_le_bytes());
-                hasher.update(v.as_bytes());
+                feed_str(&mut hasher, v);
             }
         }
+        hasher.update(&(attr.string_list_dict_value.len() as u64).to_le_bytes());
+        for e in &attr.string_list_dict_value {
+            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+            hasher.update(&(e.value.len() as u64).to_le_bytes());
+            for v in &e.value {
+                feed_str(&mut hasher, v);
+            }
+        }
+        if let Some(lic) = &attr.license {
+            hasher.update(&[1u8]);
+            feed_license(&mut hasher, lic);
+        } else {
+            hasher.update(&[0u8]);
+        }
+        feed_fileset(&mut hasher, &attr.fileset_list_value);
+
         if let Some(sel_list) = &attr.selector_list {
+            hasher.update(&[1u8]);
+            hasher.update(&sel_list.r#type.unwrap_or(-1).to_le_bytes());
+            hasher.update(&(sel_list.elements.len() as u64).to_le_bytes());
             for sel in &sel_list.elements {
+                hasher.update(&[sel.has_default_value.map_or(2, u8::from)]);
+                feed_str(&mut hasher, sel.no_match_error.as_deref().unwrap_or(""));
+                hasher.update(&(sel.entries.len() as u64).to_le_bytes());
                 for entry in &sel.entries {
-                    let lbl = entry.label.as_deref().unwrap_or("");
-                    hasher.update(&(lbl.len() as u64).to_le_bytes());
-                    hasher.update(lbl.as_bytes());
+                    feed_str(&mut hasher, entry.label.as_deref().unwrap_or(""));
+                    hasher.update(&[entry.is_default_value.map_or(2, u8::from)]);
                     if let Some(v) = entry.int_value {
-                        hasher.update(b"i");
+                        hasher.update(&[1u8]);
                         hasher.update(&v.to_le_bytes());
+                    } else {
+                        hasher.update(&[0u8]);
                     }
                     if let Some(v) = entry.boolean_value {
-                        hasher.update(b"b");
-                        hasher.update(&[u8::from(v)]);
+                        hasher.update(&[1u8, u8::from(v)]);
+                    } else {
+                        hasher.update(&[0u8]);
                     }
                     if let Some(v) = entry.tristate_value {
-                        hasher.update(b"t");
+                        hasher.update(&[1u8]);
                         hasher.update(&v.to_le_bytes());
+                    } else {
+                        hasher.update(&[0u8]);
                     }
                     if let Some(s) = entry.string_value.as_deref() {
-                        hasher.update(b"s");
-                        hasher.update(&(s.len() as u64).to_le_bytes());
-                        hasher.update(s.as_bytes());
+                        hasher.update(&[1u8]);
+                        feed_str(&mut hasher, s);
+                    } else {
+                        hasher.update(&[0u8]);
                     }
+                    hasher.update(&(entry.string_list_value.len() as u64).to_le_bytes());
                     for s in &entry.string_list_value {
-                        hasher.update(b"l");
-                        hasher.update(&(s.len() as u64).to_le_bytes());
-                        hasher.update(s.as_bytes());
+                        feed_str(&mut hasher, s);
                     }
+                    hasher.update(&(entry.int_list_value.len() as u64).to_le_bytes());
                     for v in &entry.int_list_value {
-                        hasher.update(b"I");
                         hasher.update(&v.to_le_bytes());
                     }
+                    hasher.update(&(entry.string_dict_value.len() as u64).to_le_bytes());
                     for e in &entry.string_dict_value {
-                        let k = e.key.as_deref().unwrap_or("");
-                        let v = e.value.as_deref().unwrap_or("");
-                        hasher.update(b"d");
-                        hasher.update(&(k.len() as u64).to_le_bytes());
-                        hasher.update(k.as_bytes());
-                        hasher.update(&(v.len() as u64).to_le_bytes());
-                        hasher.update(v.as_bytes());
+                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
                     }
+                    hasher.update(&(entry.label_dict_unary_value.len() as u64).to_le_bytes());
+                    for e in &entry.label_dict_unary_value {
+                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
+                    }
+                    hasher.update(&(entry.label_keyed_string_dict_value.len() as u64).to_le_bytes());
+                    for e in &entry.label_keyed_string_dict_value {
+                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
+                    }
+                    hasher.update(&(entry.label_list_dict_value.len() as u64).to_le_bytes());
+                    for e in &entry.label_list_dict_value {
+                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+                        hasher.update(&(e.value.len() as u64).to_le_bytes());
+                        for v in &e.value {
+                            feed_str(&mut hasher, v);
+                        }
+                    }
+                    hasher.update(&(entry.string_list_dict_value.len() as u64).to_le_bytes());
+                    for e in &entry.string_list_dict_value {
+                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
+                        hasher.update(&(e.value.len() as u64).to_le_bytes());
+                        for v in &e.value {
+                            feed_str(&mut hasher, v);
+                        }
+                    }
+                    if let Some(lic) = &entry.license {
+                        hasher.update(&[1u8]);
+                        feed_license(&mut hasher, lic);
+                    } else {
+                        hasher.update(&[0u8]);
+                    }
+                    feed_fileset(&mut hasher, &entry.fileset_list_value);
                 }
             }
+        } else {
+            hasher.update(&[0u8]);
         }
-        hasher.update(b"\0");
     }
 
     let mut outputs = rule.rule_output.clone();
     outputs.sort();
+    hasher.update(&(outputs.len() as u64).to_le_bytes());
     for out in &outputs {
-        hasher.update(out.as_bytes());
-        hasher.update(b"\0");
+        feed_str(&mut hasher, out);
+    }
+
+    let mut default_settings = rule.default_setting.clone();
+    default_settings.sort();
+    hasher.update(&(default_settings.len() as u64).to_le_bytes());
+    for ds in &default_settings {
+        feed_str(&mut hasher, ds);
     }
 
     *hasher.finalize().as_bytes()

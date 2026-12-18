@@ -317,6 +317,8 @@ pub struct FileChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallbackReason {
     FlagsMismatch,
+    UnauthenticatedRevision,
+    MissingDeclaredOverlay,
     StructuralFileInDrift(String),
     NonModifyInDrift(FileChangeKind, String),
     StaleIndexWithoutWidening,
@@ -570,6 +572,9 @@ impl InvertedActionIndex {
     /// `git-mq` batch running `aquery --noinclude_pruned_inputs <batch_targets>`) and
     /// advances `index_sha`.
     pub fn patch_from_scoped(&mut self, scoped: &InvertedActionIndex, new_sha: impl Into<String>) {
+        // A06/R2-#6: Conservatively downgrade complete single-pass declared coverage if
+        // patching from a pruned scoped index.
+        self.includes_declared_inputs &= scoped.includes_declared_inputs;
         let updated_targets: FxHashSet<&str> = scoped
             .actions
             .iter()
@@ -841,6 +846,9 @@ impl InvertedActionIndex {
         if self.flags_fingerprint != pr_flags_fingerprint {
             return FastPathResult::Fallback(FallbackReason::FlagsMismatch);
         }
+        if self.index_sha.is_empty() || base_sha.is_empty() || self.index_sha == "HEAD" || base_sha == "HEAD" {
+            return FastPathResult::Fallback(FallbackReason::UnauthenticatedRevision);
+        }
 
         // Check drift between `index_sha` and `base_sha`.
         let widened_actions = if self.index_sha != base_sha {
@@ -870,6 +878,15 @@ impl InvertedActionIndex {
             }
             let empty = FxHashSet::default();
             let (dirty_actions, _) = self.query_impacted(&drift_paths, &empty);
+            // A27: Every dirty `discovers_inputs` action must have declared-input coverage!
+            if !self.includes_declared_inputs
+                && dirty_actions.iter().any(|&aid| {
+                    let act = &self.actions[aid];
+                    act.discovers_inputs && act.declared_extra_dep_set_ids.is_empty()
+                })
+            {
+                return FastPathResult::Fallback(FallbackReason::MissingDeclaredOverlay);
+            }
             dirty_actions
         } else {
             FxHashSet::default()
@@ -937,20 +954,29 @@ pub fn query_action_index(
     index_sha: &str,
     flags_fingerprint: &str,
 ) -> Result<InvertedActionIndex> {
+    // R2-#5: Reject conflicting user flags and append the authoritative pruned-input flag LAST
+    // so Bazel can never silently disable declared inputs while `includes_declared_inputs = true`.
+    if include_pruned_inputs
+        && extra_flags
+            .iter()
+            .any(|f| f == "--noinclude_pruned_inputs" || f == "--include_pruned_inputs=false")
+    {
+        bail!("conflicting --noinclude_pruned_inputs flag when declared inputs are required");
+    }
     let mut cmd = Command::new(bazel_bin);
     cmd.current_dir(workspace_path)
         .arg("aquery")
         .arg("--noshow_progress")
         .arg("--output=streamed_proto")
-        .arg("--noinclude_commandline")
-        .arg(if include_pruned_inputs {
-            "--include_pruned_inputs"
-        } else {
-            "--noinclude_pruned_inputs"
-        });
+        .arg("--noinclude_commandline");
     for f in extra_flags {
         cmd.arg(f);
     }
+    cmd.arg(if include_pruned_inputs {
+        "--include_pruned_inputs"
+    } else {
+        "--noinclude_pruned_inputs"
+    });
     cmd.arg(expr);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1080,25 +1106,11 @@ fn is_non_spawn_mnemonic(m: &str) -> bool {
 }
 
 pub fn is_structural_path(path: &str, extra: &FxHashSet<String>) -> bool {
-    if extra.contains(path) {
-        return true;
-    }
-    let base = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    matches!(
-        base,
-        "BUILD"
-            | "BUILD.bazel"
-            | "MODULE.bazel"
-            | "MODULE.bazel.lock"
-            | "WORKSPACE"
-            | "WORKSPACE.bazel"
-            | ".bazelrc"
-            | ".bazelversion"
-            | ".bazelignore"
-    ) || base.ends_with(".bzl")
-        || base.starts_with(".bazelrc.")
-        || path.ends_with(".bazelrc")
+    let extra_vec: Vec<String> = extra.iter().cloned().collect();
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm == "MODULE.bazel.lock"
+        || crate::tcb::is_build_file(norm)
+        || crate::tcb::is_bzl_file(norm)
+        || crate::tcb::is_root_global(norm, &extra_vec)
 }

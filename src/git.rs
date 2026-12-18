@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::bzlmod::BzlmodDigests;
+use crate::tcb::LockChange;
 
 /// Returns workspace-relative paths changed between `base` and `head` (or working tree if `head` is None).
 /// Uses two-dot `base..head` so it works reliably on shallow CI checkouts that only contain `base`..`head`.
@@ -61,17 +62,17 @@ pub fn read_file_at_ref(
     }
 }
 
-/// Diffs `MODULE.bazel.lock` between `base` and `head` (or working tree if `head` is None),
-/// returning the exact sorted list of added/modified/removed external repository names.
-pub fn diff_bzlmod_lockfile(
+/// Strictly diffs `MODULE.bazel.lock` between `base` and `head` (or working tree if `head` is None),
+/// returning `LockChange` (`Exact(repos)` vs fail-closed `Global` on add/delete/parse-error/global-delta).
+pub fn diff_bzlmod_lockfile_strict(
     workspace: &Path,
     base: &str,
     head: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<LockChange> {
     let base_bytes = read_file_at_ref(workspace, base, "MODULE.bazel.lock")?;
     let head_bytes = match head {
-        Some(h) => read_file_at_ref(workspace, h, "MODULE.bazel.lock")?,
-        None => match fs::read(workspace.join("MODULE.bazel.lock")) {
+        Some(h) if !h.is_empty() => read_file_at_ref(workspace, h, "MODULE.bazel.lock")?,
+        _ => match fs::read(workspace.join("MODULE.bazel.lock")) {
             Ok(b) => Some(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -85,14 +86,36 @@ pub fn diff_bzlmod_lockfile(
         },
     };
 
-    let d_base = base_bytes
-        .as_deref()
-        .map(BzlmodDigests::from_lockfile_bytes)
-        .unwrap_or_default();
-    let d_head = head_bytes
-        .as_deref()
-        .map(BzlmodDigests::from_lockfile_bytes)
-        .unwrap_or_default();
+    match (base_bytes.as_deref(), head_bytes.as_deref()) {
+        (None, None) => Ok(LockChange::Unchanged),
+        (Some(_), None) | (None, Some(_)) => Ok(LockChange::Global),
+        (Some(b), Some(h)) => {
+            if b == h {
+                return Ok(LockChange::Unchanged);
+            }
+            let (Ok(d_base), Ok(d_head)) = (
+                BzlmodDigests::try_from_lockfile_bytes(b),
+                BzlmodDigests::try_from_lockfile_bytes(h),
+            ) else {
+                return Ok(LockChange::Global);
+            };
+            match d_base.diff_changed_repos_strict(&d_head) {
+                Some(repos) => Ok(LockChange::ChangedExact(repos)),
+                None => Ok(LockChange::Global),
+            }
+        }
+    }
+}
 
-    Ok(d_base.diff_changed_repos(&d_head))
+/// Diffs `MODULE.bazel.lock` between `base` and `head` (or working tree if `head` is None),
+/// returning the exact sorted list of added/modified/removed external repository names.
+pub fn diff_bzlmod_lockfile(
+    workspace: &Path,
+    base: &str,
+    head: Option<&str>,
+) -> Result<Vec<String>> {
+    match diff_bzlmod_lockfile_strict(workspace, base, head)? {
+        LockChange::ChangedExact(repos) => Ok(repos),
+        LockChange::Unchanged | LockChange::Global => Ok(Vec::new()),
+    }
 }

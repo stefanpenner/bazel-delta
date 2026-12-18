@@ -42,9 +42,57 @@ pub struct GraphHashes {
 
 /// Hashes a file, symlink, or directory on disk using streaming BLAKE3.
 /// - Regular files: mixes user-executable bit (`mode & 0o100`) + file contents.
-/// - Symlinks: hashes link target path (handles dangling symlinks).
+/// - Symlinks: hashes link target path plus referent metadata/content (regular file + exec bit,
+///   or recursive directory contents), propagating non-NotFound I/O errors cleanly.
 /// - Directories: recursively hashes sorted `(name, child_digest)` entries.
 pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    hash_file_bounded(path, 0)
+}
+
+const MAX_SYMLINK_DIR_DEPTH: usize = 64;
+
+fn file_exec_bit(meta: &std::fs::Metadata) -> u8 {
+    #[cfg(unix)]
+    {
+        u8::from((std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0u8
+    }
+}
+
+fn hash_dir_contents(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
+    if depth > MAX_SYMLINK_DIR_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("directory/symlink nesting exceeded {MAX_SYMLINK_DIR_DEPTH}: {}", path.display()),
+        ));
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"DIR\0");
+    hasher.update(&(entries.len() as u64).to_le_bytes());
+    for (name, child_path) in entries {
+        let child_hash = hash_file_bounded(&child_path, depth + 1)?;
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&child_hash);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn hash_file_bounded(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     let meta = std::fs::symlink_metadata(path)?;
     let ft = meta.file_type();
 
@@ -55,54 +103,40 @@ pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
         let target_str = target.to_string_lossy();
         hasher.update(&(target_str.len() as u64).to_le_bytes());
         hasher.update(target_str.as_bytes());
-        // Also hash referent bytes if the symlink resolves to an existing regular file.
-        if let Ok(resolved_meta) = std::fs::metadata(path) {
-            if resolved_meta.is_file() {
-                if let Ok(mut file) = File::open(path) {
-                    hasher.update(&[1u8]);
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..n]);
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                hasher.update(&[0u8]); // dangling symlink
+            }
+            Err(e) => return Err(e),
+            Ok(resolved_meta) if resolved_meta.is_file() => {
+                let mut file = File::open(path)?;
+                hasher.update(&[1u8, file_exec_bit(&resolved_meta)]);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
                     }
+                    hasher.update(&buf[..n]);
                 }
+            }
+            Ok(resolved_meta) if resolved_meta.is_dir() => {
+                let dir_hash = hash_dir_contents(path, depth + 1)?;
+                hasher.update(&[2u8]);
+                hasher.update(&dir_hash);
+            }
+            Ok(_) => {
+                hasher.update(&[3u8]);
             }
         }
         return Ok(*hasher.finalize().as_bytes());
     }
 
     if ft.is_dir() {
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            entries.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            ));
-        }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"DIR\0");
-        for (name, child_path) in entries {
-            let child_hash = hash_file(&child_path)?;
-            hasher.update(name.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(&child_hash);
-        }
-        return Ok(*hasher.finalize().as_bytes());
+        return hash_dir_contents(path, depth);
     }
 
-    #[cfg(unix)]
-    let exec_bit = u8::from(
-        (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100) != 0,
-    );
-    #[cfg(not(unix))]
-    let exec_bit = 0u8;
-
+    let exec_bit = file_exec_bit(&meta);
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"FILE\0");
@@ -299,9 +333,14 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                             &mut scratch,
                         );
                     } else {
-                        for (id, h) in
-                            hash_scc_cycle(graph, scc, &seed_digest, &file_hashes, &node_hashes)
-                        {
+                        for (id, h) in hash_scc_cycle(
+                            graph,
+                            scc,
+                            &seed_digest,
+                            &bzlmod,
+                            &file_hashes,
+                            &node_hashes,
+                        ) {
                             node_hashes[id.0 as usize] = h;
                         }
                     }
@@ -325,7 +364,14 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
                                 );
                                 vec![(id, h)]
                             } else {
-                                hash_scc_cycle(graph, scc, &seed_digest, &file_hashes, &node_hashes)
+                                hash_scc_cycle(
+                                    graph,
+                                    scc,
+                                    &seed_digest,
+                                    &bzlmod,
+                                    &file_hashes,
+                                    &node_hashes,
+                                )
                             }
                         },
                     )
@@ -348,7 +394,27 @@ pub fn compute_graph_hashes(graph: &BuildGraph, config: &HashConfig) -> io::Resu
     })
 }
 
-// do not pretty — hot kernel: reuses caller scratch Vec for zero per-node heap allocs.
+#[inline]
+fn resolve_content_digest(
+    graph: &BuildGraph,
+    id: NodeId,
+    bzlmod: &BzlmodDigests,
+    file_hashes: &[Option<[u8; 32]>],
+) -> crate::tcb::NodeContentDigest {
+    if let Some(fh) = file_hashes[id.0 as usize] {
+        return crate::tcb::NodeContentDigest::SourceFile(fh);
+    }
+    if !bzlmod.repo_digests.is_empty()
+        && let Some(parsed) = parse_label(graph.label_of(id))
+        && !parsed.is_main_repo()
+        && let Some(repo_digest) = bzlmod.digest_for_repo(parsed.repo)
+    {
+        return crate::tcb::NodeContentDigest::ExternalRepo(repo_digest);
+    }
+    crate::tcb::NodeContentDigest::None
+}
+
+// do not pretty — hot kernel: delegates to pure `tcb::hash_merkle_node`, reusing caller scratch for >8 deps.
 #[inline]
 fn hash_single_node(
     graph: &BuildGraph,
@@ -360,104 +426,95 @@ fn hash_single_node(
     scratch: &mut Vec<[u8; 32]>,
 ) -> [u8; 32] {
     let node = &graph.nodes[id.0 as usize];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(seed_digest);
-    hasher.update(&node.intrinsic_hash);
-
-    if let Some(fh) = file_hashes[id.0 as usize] {
-        hasher.update(&[1u8]);
-        hasher.update(&fh);
-    } else if !bzlmod.repo_digests.is_empty() {
-        if let Some(parsed) = parse_label(graph.label_of(id)) {
-            if !parsed.is_main_repo() {
-                if let Some(repo_digest) = bzlmod.digest_for_repo(parsed.repo) {
-                    hasher.update(&[2u8]);
-                    hasher.update(&repo_digest);
-                } else {
-                    hasher.update(&[0u8]);
-                }
-            } else {
-                hasher.update(&[0u8]);
-            }
-        } else {
-            hasher.update(&[0u8]);
-        }
-    } else {
-        hasher.update(&[0u8]);
-    }
-
+    let content = resolve_content_digest(graph, id, bzlmod, file_hashes);
+    let label = graph.label_of(id);
     let dep_len = node.deps.len();
-    if dep_len == 1 {
-        hasher.update(&node_hashes[node.deps[0].0 as usize]);
-    } else if dep_len > 1 && dep_len <= 8 {
+    if dep_len == 0 {
+        crate::tcb::hash_merkle_node_mut(
+            label,
+            seed_digest,
+            &bzlmod.global_digest,
+            &node.intrinsic_hash,
+            content,
+            &mut [],
+        )
+    } else if dep_len <= 8 {
         let mut small = [[0u8; 32]; 8];
         for (i, &d) in node.deps.iter().enumerate() {
             small[i] = node_hashes[d.0 as usize];
         }
-        small[..dep_len].sort_unstable();
-        for dh in &small[..dep_len] {
-            hasher.update(dh);
-        }
-    } else if dep_len > 8 {
+        crate::tcb::hash_merkle_node_mut(
+            label,
+            seed_digest,
+            &bzlmod.global_digest,
+            &node.intrinsic_hash,
+            content,
+            &mut small[..dep_len],
+        )
+    } else {
         scratch.clear();
         for &d in &node.deps {
             scratch.push(node_hashes[d.0 as usize]);
         }
-        scratch.sort_unstable();
-        for dh in scratch.iter() {
-            hasher.update(dh);
-        }
+        crate::tcb::hash_merkle_node_mut(
+            label,
+            seed_digest,
+            &bzlmod.global_digest,
+            &node.intrinsic_hash,
+            content,
+            scratch,
+        )
     }
-
-    *hasher.finalize().as_bytes()
 }
 
 fn hash_scc_cycle(
     graph: &BuildGraph,
     scc: &[NodeId],
     seed_digest: &[u8; 32],
+    bzlmod: &BzlmodDigests,
     file_hashes: &[Option<[u8; 32]>],
     node_hashes: &[[u8; 32]],
 ) -> Vec<(NodeId, [u8; 32])> {
     let mut members: Vec<NodeId> = scc.to_vec();
     members.sort_unstable_by(|&a, &b| graph.label_of(a).cmp(graph.label_of(b)));
+    let member_set: rustc_hash::FxHashSet<NodeId> = members.iter().copied().collect();
 
-    let mut scc_hasher = blake3::Hasher::new();
-    scc_hasher.update(b"SCC\0");
-    scc_hasher.update(seed_digest);
+    let mut int_lists: Vec<Vec<&str>> = Vec::with_capacity(members.len());
+    let mut ext_lists: Vec<Vec<(&str, [u8; 32])>> = Vec::with_capacity(members.len());
+    let mut contents = Vec::with_capacity(members.len());
 
-    let mut ext_dep_hashes: Vec<[u8; 32]> = Vec::new();
     for &id in &members {
         let node = &graph.nodes[id.0 as usize];
-        scc_hasher.update(graph.label_of(id).as_bytes());
-        scc_hasher.update(&node.intrinsic_hash);
-        if let Some(fh) = file_hashes[id.0 as usize] {
-            scc_hasher.update(&[1u8]);
-            scc_hasher.update(&fh);
-        } else {
-            scc_hasher.update(&[0u8]);
-        }
+        contents.push(resolve_content_digest(graph, id, bzlmod, file_hashes));
+        let mut int_deps = Vec::new();
+        let mut ext_deps = Vec::new();
         for &dep in &node.deps {
-            if !members.contains(&dep) {
-                ext_dep_hashes.push(node_hashes[dep.0 as usize]);
+            if member_set.contains(&dep) {
+                int_deps.push(graph.label_of(dep));
+            } else {
+                ext_deps.push((graph.label_of(dep), node_hashes[dep.0 as usize]));
             }
         }
-    }
-    ext_dep_hashes.sort_unstable();
-    ext_dep_hashes.dedup();
-    for dh in &ext_dep_hashes {
-        scc_hasher.update(dh);
+        int_lists.push(int_deps);
+        ext_lists.push(ext_deps);
     }
 
-    let scc_digest = *scc_hasher.finalize().as_bytes();
+    let inputs: Vec<crate::tcb::SccMemberInput<'_>> = members
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| crate::tcb::SccMemberInput {
+            label: graph.label_of(id),
+            intrinsic_hash: &graph.nodes[id.0 as usize].intrinsic_hash,
+            content: contents[i],
+            internal_dep_labels: &int_lists[i],
+            external_deps: &ext_lists[i],
+        })
+        .collect();
+
+    let hashed = crate::tcb::hash_merkle_scc(seed_digest, &bzlmod.global_digest, &inputs);
     members
         .into_iter()
-        .map(|id| {
-            let mut h = blake3::Hasher::new();
-            h.update(&scc_digest);
-            h.update(graph.label_of(id).as_bytes());
-            (id, *h.finalize().as_bytes())
-        })
+        .zip(hashed.into_iter().map(|(_, h)| h))
         .collect()
 }
 

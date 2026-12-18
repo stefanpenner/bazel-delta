@@ -35,7 +35,11 @@ CONSTANTS
     GuardUnmatchedExtRepo,          \* TRUE: fallback when changed ext repo has 0 SKR1 coverage
     GuardSuiteWildcards,            \* TRUE: fallback on wildcards when --include-suite is requested
     GuardManualBarrierBeforeFilter, \* TRUE: check mq-barrier BEFORE stripping manual targets
-    GuardForwardingBuildTest        \* TRUE: wire transitive build_test through alias/wrapper chains
+    GuardForwardingBuildTest,       \* TRUE: wire transitive build_test through alias/wrapper chains
+    GuardRevisionAuth,              \* TRUE: fallback when baseline_sha/base_sha is unauthenticated (A25)
+    GuardCumulativeBzlGlob,         \* TRUE: Added .bzl still runs ListingDeps + action seeding (A06/B05)
+    GuardAncestorPkgSeed,           \* TRUE: new/deleted BUILD seeds nearest strict ancestor pkg (R2-#1)
+    GuardPatchDowngradesOverlay     \* TRUE: pruned scoped patch clears complete overlay certificate (R2-#6)
 
 \* ---------------------------------------------------------------------------
 \* Workspace entities: packages, files, actions, and targets
@@ -45,8 +49,8 @@ Packages == {"pkg_app", "pkg_gen", "pkg_nc", "pkg_new"}
 
 Files == {
     "add_cc", "table_cc", "h1", "h2", "tpl", "nocache_src", "readme",
-    "cargo_toml", "app_build", "defs_bzl", "unindexed_bzl", "repo_bazel",
-    "new_pkg_build", "glob_file", "nonglob_file", "shadow_hdr",
+    "cargo_toml", "app_build", "defs_bzl", "new_glob_bzl", "unindexed_bzl", "repo_bazel",
+    "new_pkg_build", "glob_file", "nonglob_file", "shadow_hdr", "extless_cfg",
     "cross_pkg_glob_file", "ext_repo_a", "ext_starlark_only"
 }
 
@@ -124,19 +128,19 @@ FileDepTargets(f) ==
       [] f = "defs_bzl"  -> {"T_gen"}
       [] OTHER           -> {}
 
-\* Layer 3 (SKR1 ListingDependencies): glob() directories
+\* Layer 3 (SKR1 ListingDependencies): glob() directories (including `new_glob_bzl` A06!)
 ListingDepPkgs(f) ==
-    CASE f = "glob_file" -> {"pkg_gen"}
-      [] OTHER           -> {}
+    CASE f \in {"glob_file", "new_glob_bzl"} -> {"pkg_gen"}
+      [] OTHER                               -> {}
 
 ListingDepTargets(f) ==
-    CASE f = "glob_file" -> {"T_gen"}
-      [] OTHER           -> {}
+    CASE f \in {"glob_file", "new_glob_bzl"} -> {"T_gen"}
+      [] OTHER                               -> {}
 
-\* C++ -I include root table in SKR1
+\* C++ -I include root table in SKR1 (extensionless `extless_cfg` covered too — A29!)
 IncludeRootTargets(f) ==
-    CASE f = "shadow_hdr" -> {"T_add", "T_table", "T_wrapper_bt"}
-      [] OTHER            -> {}
+    CASE f \in {"shadow_hdr", "extless_cfg"} -> {"T_add", "T_table", "T_wrapper_bt"}
+      [] OTHER                               -> {}
 
 \* Layer 4 (SKR1 ExtRepo table): `ext_starlark_only` has 0 SKR1 coverage!
 ExtRepoTargets(f) ==
@@ -177,7 +181,8 @@ VARIABLES
     phase,
     baseEpoch,          \* 0 (M0) or 1 (M1)
     indexEpoch,         \* 0 (M0) or 1 (M1 after incremental patch)
-    hasDeclaredOverlay, \* TRUE iff SKR1 carries FEAT_DECLARED_OVERLAY
+    overlayMode,        \* "none" | "partial_tbl_only" (A27!) | "complete"
+    revisionAuth,       \* TRUE iff baseline_sha & base_sha are concrete non-empty SHAs (A25!)
     driftFetchFailed,   \* TRUE iff `git diff baseline..base` failed
     driftFiles,         \* files changed in M0..M1
     driftKind,          \* "none" | "M" | "A"
@@ -194,10 +199,15 @@ VARIABLES
     selectedWildcards,  \* package wildcards (`//pkg:all`) emitted by SKR1
     barrierHit          \* TRUE iff mq-barrier target was detected
 
-vars == <<phase, baseEpoch, indexEpoch, hasDeclaredOverlay, driftFetchFailed,
+vars == <<phase, baseEpoch, indexEpoch, overlayMode, revisionAuth, driftFetchFailed,
           driftFiles, driftKind, addIncludesH2, buildAddedDepOnTpl, driftAddedCrossPkg,
           indexedDiscovered, prKind, prFile, prFlagsMatch, requestSuite,
           usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
+
+ActionHasOverlay(a) ==
+    CASE overlayMode \in {"complete", "false_complete_after_pruned_patch"} -> TRUE
+      [] overlayMode = "partial_tbl_only" -> (a = "A_tbl_c")
+      [] OTHER                            -> FALSE
 
 ActualInputs(a) ==
     CASE a = "A_add_c" ->
@@ -224,8 +234,9 @@ DirtyDriftActions ==
 
 EffectiveIndexedInputs ==
     [a \in Actions |->
-        IF UseStaleDriftWidening /\ UseAquerySkeleton /\ hasDeclaredOverlay
-           /\ (a \in DirtyDriftActions) THEN
+        IF UseStaleDriftWidening /\ UseAquerySkeleton /\ ActionHasOverlay(a)
+           /\ (a \in DirtyDriftActions)
+           /\ ~(overlayMode = "false_complete_after_pruned_patch" /\ a = "A_add_c") THEN
             DeclaredInputs(a)
         ELSE
             BaseIndexedInputs[a]
@@ -239,16 +250,18 @@ RawTrueImpactedAt(kind, f, flagsOk) ==
         IF f = "ext_repo_a" THEN {"T_add", "T_wrapper_bt"}
         ELSE AllTargets \* `ext_starlark_only` affects Starlark consumers
     ELSE IF f = "new_pkg_build" /\ kind = "A" THEN
-        {"T_brand_new_pkg"}
+        \* R2-#1: Adding a subpackage BUILD file inside `pkg_gen` creates `T_brand_new_pkg`
+        \* AND shrinks parent recursive `glob(...)` on `T_gen`!
+        {"T_brand_new_pkg", "T_gen"}
     ELSE IF f = "app_build" THEN
         {"T_add", "T_table", "T_app_new", "T_wrapper_bt", "T_manual_suite_new"}
     ELSE IF f = "defs_bzl" THEN
         {"T_gen", "T_gen_new"}
-    ELSE IF f = "glob_file" /\ kind \in {"A", "D"} THEN
+    ELSE IF f \in {"glob_file", "new_glob_bzl"} /\ kind \in {"A", "D"} THEN
         {"T_gen", "T_gen_new"}
     ELSE IF f = "nonglob_file" /\ kind \in {"A", "D"} THEN
         {}
-    ELSE IF f = "shadow_hdr" /\ kind \in {"A", "D"} THEN
+    ELSE IF f \in {"shadow_hdr", "extless_cfg"} /\ kind \in {"A", "D"} THEN
         {"T_add", "T_table", "T_wrapper_bt"}
     ELSE
         ImpactedTargetsFromMap({f}, [a \in Actions |-> ActualInputs(a)])
@@ -269,7 +282,8 @@ Init ==
     /\ phase = "init"
     /\ baseEpoch = 0
     /\ indexEpoch = 0
-    /\ hasDeclaredOverlay \in {TRUE, FALSE}
+    /\ overlayMode \in {"none", "partial_tbl_only", "complete"}
+    /\ revisionAuth \in {TRUE, FALSE}
     /\ driftFetchFailed = FALSE
     /\ driftFiles = {}
     /\ driftKind = "none"
@@ -296,7 +310,7 @@ Init ==
 MainStaysAtM0 ==
     /\ phase = "init"
     /\ phase' = "main_moved"
-    /\ UNCHANGED <<baseEpoch, indexEpoch, hasDeclaredOverlay, driftFetchFailed,
+    /\ UNCHANGED <<baseEpoch, indexEpoch, overlayMode, revisionAuth, driftFetchFailed,
                    driftFiles, driftKind, addIncludesH2, buildAddedDepOnTpl,
                    driftAddedCrossPkg, indexedDiscovered, prKind, prFile, prFlagsMatch,
                    requestSuite, usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
@@ -308,7 +322,7 @@ MainDriftsDirectInclude ==
     /\ driftFiles' = {"add_cc"}
     /\ driftKind' = "M"
     /\ addIncludesH2' = TRUE
-    /\ UNCHANGED <<indexEpoch, hasDeclaredOverlay, driftFetchFailed, buildAddedDepOnTpl,
+    /\ UNCHANGED <<indexEpoch, overlayMode, revisionAuth, driftFetchFailed, buildAddedDepOnTpl,
                    driftAddedCrossPkg, indexedDiscovered, prKind, prFile, prFlagsMatch,
                    requestSuite, usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
 
@@ -319,7 +333,7 @@ MainDriftsTransitiveInclude ==
     /\ driftFiles' = {"h1"}
     /\ driftKind' = "M"
     /\ addIncludesH2' = TRUE
-    /\ UNCHANGED <<indexEpoch, hasDeclaredOverlay, driftFetchFailed, buildAddedDepOnTpl,
+    /\ UNCHANGED <<indexEpoch, overlayMode, revisionAuth, driftFetchFailed, buildAddedDepOnTpl,
                    driftAddedCrossPkg, indexedDiscovered, prKind, prFile, prFlagsMatch,
                    requestSuite, usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
 
@@ -330,7 +344,7 @@ MainDriftsStructural ==
     /\ driftFiles' = {"app_build"}
     /\ driftKind' = "M"
     /\ buildAddedDepOnTpl' = TRUE
-    /\ UNCHANGED <<indexEpoch, hasDeclaredOverlay, driftFetchFailed, addIncludesH2,
+    /\ UNCHANGED <<indexEpoch, overlayMode, revisionAuth, driftFetchFailed, addIncludesH2,
                    driftAddedCrossPkg, indexedDiscovered, prKind, prFile, prFlagsMatch,
                    requestSuite, usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
 
@@ -341,7 +355,7 @@ MainDriftsAddCrossPkgGlob ==
     /\ driftFiles' = {"cross_pkg_glob_file"}
     /\ driftKind' = "A"
     /\ driftAddedCrossPkg' = TRUE
-    /\ UNCHANGED <<indexEpoch, hasDeclaredOverlay, driftFetchFailed, addIncludesH2,
+    /\ UNCHANGED <<indexEpoch, overlayMode, revisionAuth, driftFetchFailed, addIncludesH2,
                    buildAddedDepOnTpl, indexedDiscovered, prKind, prFile, prFlagsMatch,
                    requestSuite, usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
 
@@ -353,7 +367,7 @@ MainDriftsFetchFailed ==
     /\ driftFiles' = {}
     /\ driftKind' = "none"
     /\ addIncludesH2' = TRUE
-    /\ UNCHANGED <<indexEpoch, hasDeclaredOverlay, buildAddedDepOnTpl, driftAddedCrossPkg,
+    /\ UNCHANGED <<indexEpoch, overlayMode, revisionAuth, buildAddedDepOnTpl, driftAddedCrossPkg,
                    indexedDiscovered, prKind, prFile, prFlagsMatch, requestSuite,
                    usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
 
@@ -366,9 +380,39 @@ MainDriftsWithIncrementalPatch ==
     /\ driftKind' = "none"
     /\ addIncludesH2' = TRUE
     /\ indexedDiscovered' = [indexedDiscovered EXCEPT !["A_add_c"] = {"h1", "h2"}]
-    /\ UNCHANGED <<hasDeclaredOverlay, driftFetchFailed, buildAddedDepOnTpl, driftAddedCrossPkg,
+    /\ UNCHANGED <<overlayMode, revisionAuth, driftFetchFailed, buildAddedDepOnTpl, driftAddedCrossPkg,
                    prKind, prFile, prFlagsMatch, requestSuite,
                    usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
+
+\* R2-#6: Patching an action from a pruned scoped index (missing h2) then drifting `add_cc`.
+MainDriftsWithPrunedPatch ==
+    /\ phase = "init"
+    /\ phase' = "main_moved"
+    /\ baseEpoch' = 1
+    /\ indexEpoch' = 0
+    /\ overlayMode' = IF GuardPatchDowngradesOverlay THEN "none"
+                      ELSE IF overlayMode = "complete" THEN "false_complete_after_pruned_patch"
+                      ELSE overlayMode
+    /\ driftFiles' = {"add_cc"}
+    /\ driftKind' = "M"
+    /\ addIncludesH2' = TRUE
+    /\ indexedDiscovered' = [indexedDiscovered EXCEPT !["A_add_c"] = {"h1"}]
+    /\ UNCHANGED <<revisionAuth, driftFetchFailed, buildAddedDepOnTpl, driftAddedCrossPkg,
+                   prKind, prFile, prFlagsMatch, requestSuite,
+                   usedZeroBazel, selectedConcrete, selectedWildcards, barrierHit>>
+
+\* R2-#19: Independent Bazel fallback reachability model (does NOT assume fallback is sound!).
+FallbackReached(kind, f, flagsOk) ==
+    IF ~flagsOk \/ f = "repo_bazel" THEN
+        AllTargets
+    ELSE IF f = "new_pkg_build" /\ kind = "A" THEN
+        IF GuardAncestorPkgSeed THEN
+            {"T_brand_new_pkg", "T_gen"}
+        ELSE
+            \* Without ancestor seeding, `new_pkg_build` is in head graph so only `pkg_new` is seeded!
+            {"T_brand_new_pkg"}
+    ELSE
+        RawTrueImpactedAt(kind, f, flagsOk)
 
 \* ---------------------------------------------------------------------------
 \* Transition 2: Evaluate PR using SKR1 (0 Bazel calls) or fallback
@@ -376,8 +420,9 @@ MainDriftsWithIncrementalPatch ==
 
 ValidPrPair(kind, f) ==
     \/ (kind = "LOCK" /\ f \in {"ext_repo_a", "ext_starlark_only"})
-    \/ (kind = "A" /\ f \in {"new_pkg_build", "glob_file", "nonglob_file", "shadow_hdr"})
-    \/ (kind = "D" /\ f \in {"glob_file", "nonglob_file", "shadow_hdr"})
+    \/ (kind = "A" /\ f \in {"new_pkg_build", "glob_file", "new_glob_bzl", "nonglob_file", "shadow_hdr", "extless_cfg"})
+    \/ (kind = "D" /\ f \in {"glob_file", "nonglob_file", "shadow_hdr", "extless_cfg"})
+    \/ (kind = "T" /\ f = "cargo_toml")
     \/ (kind = "M" /\ f \in {"add_cc", "table_cc", "h1", "h2", "tpl", "nocache_src",
                              "readme", "cargo_toml", "app_build", "defs_bzl",
                              "unindexed_bzl", "repo_bazel", "cross_pkg_glob_file"})
@@ -387,47 +432,45 @@ DriftIsSafeForSkr1 ==
     /\ (~GuardNonModifyDrift \/ driftKind \in {"none", "M"})
     /\ (driftFiles \cap {"app_build", "defs_bzl"}) = {}
     /\ (~GuardDeclaredOverlay
-        \/ hasDeclaredOverlay
-        \/ (\A a \in DirtyDriftActions : ~DiscoversInputs(a)))
+        \/ (\A a \in DirtyDriftActions : DiscoversInputs(a) => ActionHasOverlay(a)))
 
 EvaluatePR ==
     /\ phase = "main_moved"
-    /\ \E kind \in {"M", "A", "D", "LOCK"},
+    /\ \E kind \in {"M", "A", "D", "T", "LOCK"},
           f \in Files,
           flagsOk \in {TRUE, FALSE},
           reqSuite \in {TRUE, FALSE} :
         /\ ValidPrPair(kind, f)
-        /\ LET epochOk == (indexEpoch = baseEpoch) \/ (UseStaleDriftWidening /\ DriftIsSafeForSkr1)
+        /\ LET revPass == ~GuardRevisionAuth \/ revisionAuth
+               epochOk == (indexEpoch = baseEpoch) \/ (UseStaleDriftWidening /\ DriftIsSafeForSkr1)
                flagsPass == ~GuardFlagMismatch \/ flagsOk
                extRepoPass == ~(kind = "LOCK" /\ GuardUnmatchedExtRepo /\ ExtRepoTargets(f) = {})
                bzlPass == ~(f = "unindexed_bzl")
-               \* Compute raw SKR1 concrete targets (BEFORE manual filter!) & wildcards
+               \* Cumulative 4-layer seeding (A06/B05: NEVER skip action or listing layers!)
                skr1RawConcrete ==
                    IF f = "repo_bazel" THEN
                        AllTargets
                    ELSE IF kind = "LOCK" THEN
                        ExtRepoTargets(f)
-                   ELSE IF f = "new_pkg_build" /\ kind = "A" THEN
-                       {}
-                   ELSE IF f \in {"app_build", "defs_bzl"} THEN
-                       FileDepTargets(f)
-                   ELSE IF kind \in {"A", "D"} THEN
-                       ListingDepTargets(f) \cup IncludeRootTargets(f)
                    ELSE
                        ImpactedTargetsFromMap({f}, EffectiveIndexedInputs)
+                       \cup FileDepTargets(f)
+                       \cup (IF kind \in {"A", "D", "T"} /\ (GuardCumulativeBzlGlob \/ f # "new_glob_bzl")
+                             THEN ListingDepTargets(f) \cup IncludeRootTargets(f)
+                             ELSE {})
                skr1Wildcards ==
                    IF f = "repo_bazel" THEN
                        {}
                    ELSE IF f = "new_pkg_build" /\ kind = "A" THEN
-                       {"pkg_new"}
-                   ELSE IF f \in {"app_build", "defs_bzl"} THEN
-                       FileDepPkgs(f)
-                   ELSE IF kind \in {"A", "D"} THEN
-                       ListingDepPkgs(f)
+                       IF GuardAncestorPkgSeed THEN {"pkg_new", "pkg_gen"} ELSE {"pkg_new"}
                    ELSE
-                       {}
+                       FileDepPkgs(f)
+                       \cup (IF kind \in {"A", "D", "T"} /\ (GuardCumulativeBzlGlob \/ f # "new_glob_bzl")
+                             THEN ListingDepPkgs(f)
+                             ELSE {})
                suiteWildcardPass == ~(GuardSuiteWildcards /\ reqSuite /\ skr1Wildcards # {})
                canUseSkr1 ==
+                   /\ revPass
                    /\ epochOk
                    /\ flagsPass
                    /\ extRepoPass
@@ -437,6 +480,9 @@ EvaluatePR ==
                        \/ (kind = "M" /\ f \notin {"app_build", "defs_bzl"}))
                filteredConcrete ==
                    { t \in skr1RawConcrete : ~IsManual(t) \/ (reqSuite /\ IsSuiteMember(t)) }
+               fallbackRaw == FallbackReached(kind, f, flagsOk)
+               fallbackFiltered ==
+                   { t \in fallbackRaw : ~IsManual(t) \/ (reqSuite /\ IsSuiteMember(t)) }
                detectedBarrier ==
                    IF canUseSkr1 THEN
                        IF GuardManualBarrierBeforeFilter THEN
@@ -444,7 +490,7 @@ EvaluatePR ==
                        ELSE
                            \E t \in filteredConcrete : IsMqBarrier(t)
                    ELSE
-                       \E t \in RawTrueImpactedAt(kind, f, flagsOk) : IsMqBarrier(t)
+                       \E t \in fallbackRaw : IsMqBarrier(t)
            IN
                /\ phase' = "pr_evaluated"
                /\ prKind' = kind
@@ -452,10 +498,10 @@ EvaluatePR ==
                /\ prFlagsMatch' = flagsOk
                /\ requestSuite' = reqSuite
                /\ usedZeroBazel' = canUseSkr1
-               /\ selectedConcrete' = IF canUseSkr1 THEN filteredConcrete ELSE AllTargets
+               /\ selectedConcrete' = IF canUseSkr1 THEN filteredConcrete ELSE fallbackFiltered
                /\ selectedWildcards' = IF canUseSkr1 THEN skr1Wildcards ELSE {}
                /\ barrierHit' = detectedBarrier
-               /\ UNCHANGED <<baseEpoch, indexEpoch, hasDeclaredOverlay, driftFetchFailed,
+               /\ UNCHANGED <<baseEpoch, indexEpoch, overlayMode, revisionAuth, driftFetchFailed,
                               driftFiles, driftKind, addIncludesH2, buildAddedDepOnTpl,
                               driftAddedCrossPkg, indexedDiscovered>>
 
@@ -471,6 +517,7 @@ Next ==
     \/ MainDriftsAddCrossPkgGlob
     \/ MainDriftsFetchFailed
     \/ MainDriftsWithIncrementalPatch
+    \/ MainDriftsWithPrunedPatch
     \/ EvaluatePR
     \/ Stutter
 
@@ -490,11 +537,15 @@ Soundness ==
 BarrierSoundness ==
     phase = "pr_evaluated" => (TrueBarrierHit => barrierHit)
 
-\* 3. Missing declared overlay on discovering drift action MUST fail closed
+\* 3. Missing OR partial declared overlay on discovering drift action MUST fail closed (A27)
 DeclaredOverlayGuardInv ==
-    (phase = "pr_evaluated" /\ ~hasDeclaredOverlay
-     /\ (\E a \in DirtyDriftActions : DiscoversInputs(a)))
+    (phase = "pr_evaluated"
+     /\ (\E a \in DirtyDriftActions : DiscoversInputs(a) /\ ~ActionHasOverlay(a)))
     => ~usedZeroBazel
+
+\* 3b. Unauthenticated revision identity MUST fail closed (A25)
+RevisionAuthGuardInv ==
+    (phase = "pr_evaluated" /\ ~revisionAuth) => ~usedZeroBazel
 
 \* 4. Failed git drift diff MUST fail closed
 FailClosedDriftFetchInv ==
@@ -502,25 +553,27 @@ FailClosedDriftFetchInv ==
 
 \* 5. Action-level C++ header pruning on fresh M0
 HeaderPruningPrecision ==
-    (phase = "pr_evaluated" /\ baseEpoch = 0 /\ prKind = "M" /\ prFile = "h1" /\ prFlagsMatch)
+    (phase = "pr_evaluated" /\ revisionAuth /\ baseEpoch = 0 /\ prKind = "M" /\ prFile = "h1" /\ prFlagsMatch)
     => (usedZeroBazel /\ ("T_add" \in EffectiveSelected) /\ ("T_table" \notin EffectiveSelected))
 
-\* 6. Zero-Bazel BUILD / .bzl / glob() / new_pkg / lockfile / non-glob A/D precision!
+\* 6. Zero-Bazel BUILD / .bzl / glob() / new_glob_bzl / extless_cfg / new_pkg / lockfile precision!
 ZeroBazelAllCases ==
-    (phase = "pr_evaluated" /\ baseEpoch = indexEpoch /\ prFlagsMatch /\ ~requestSuite
+    (phase = "pr_evaluated" /\ revisionAuth /\ baseEpoch = indexEpoch /\ prFlagsMatch /\ ~requestSuite
      /\ prFile \notin {"unindexed_bzl", "ext_starlark_only"})
     => (/\ usedZeroBazel
         /\ (prFile = "nonglob_file" => EffectiveSelected = {})
         /\ (prFile = "readme" => EffectiveSelected = {})
         /\ (prFile = "ext_repo_a" => EffectiveSelected = {"T_add"})
-        /\ (prFile = "new_pkg_build" => EffectiveSelected = {"T_brand_new_pkg"})
+        /\ (prFile = "new_pkg_build" => ("T_brand_new_pkg" \in EffectiveSelected /\ "T_gen" \in EffectiveSelected))
         /\ (prFile = "defs_bzl" => ("T_gen_new" \in EffectiveSelected /\ "T_add" \notin EffectiveSelected))
         /\ (prFile = "app_build" => ("T_app_new" \in EffectiveSelected /\ "T_gen" \notin EffectiveSelected))
-        /\ (prFile = "glob_file" => ("T_gen_new" \in EffectiveSelected /\ "T_add" \notin EffectiveSelected)))
+        /\ (prFile = "glob_file" => ("T_gen_new" \in EffectiveSelected /\ "T_add" \notin EffectiveSelected))
+        /\ (prFile = "new_glob_bzl" => ("T_gen_new" \in EffectiveSelected /\ "T_add" \notin EffectiveSelected))
+        /\ (prFile = "extless_cfg" => ("T_add" \in EffectiveSelected /\ "T_table" \in EffectiveSelected)))
 
-\* 7. Stale-Drift Widening catches direct & transitive #include drift when overlay is present
+\* 7. Stale-Drift Widening catches direct & transitive #include drift when overlay covers dirty action
 StaleDriftWideningWorks ==
-    (phase = "pr_evaluated" /\ baseEpoch = 1 /\ indexEpoch = 0 /\ hasDeclaredOverlay
+    (phase = "pr_evaluated" /\ revisionAuth /\ baseEpoch = 1 /\ indexEpoch = 0 /\ overlayMode = "complete"
      /\ driftFiles \in {{"add_cc"}, {"h1"}} /\ prFlagsMatch /\ ~requestSuite
      /\ prFile \notin {"unindexed_bzl", "ext_starlark_only"})
     => (/\ usedZeroBazel

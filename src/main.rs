@@ -17,10 +17,14 @@ use bazel_delta::mq_impact::{
     ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
 };
 use bazel_delta::skr1::{
-    Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, changed_bzlmod_repos_between_strict,
+    FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, Skr1Index, canonicalize_file_changes,
     git_name_status, publish_baseline_skr1,
 };
-use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, diff_snapshots};
+use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, try_diff_snapshots};
+use bazel_delta::tcb::{
+    self, ChangeKind, DriftInput, LockChange, Skr1EvalRequest, Skr1RawOutcome, TargetFilter,
+    eval_skr1_raw, full_rebuild_patterns, target_matches_filter,
+};
 
 #[derive(Parser)]
 #[command(
@@ -181,7 +185,7 @@ enum Commands {
         bazel_path: String,
 
         /// Bazel query expression for the target universe.
-        #[arg(short = 'q', long, default_value = "//...")]
+        #[arg(short = 'q', long, default_value = "//...:*")]
         query: String,
 
         /// Explicit workspace-relative changed file paths.
@@ -419,6 +423,7 @@ fn main() -> Result<()> {
         _ => "debug",
     };
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .init();
@@ -515,13 +520,18 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to read {}", final_hashes.display()))?;
 
             let filter = DiffFilter {
-                target_kinds: vec![TargetKind::Rule],
+                target_kinds: if s1.has_metadata && s2.has_metadata {
+                    vec![TargetKind::Rule]
+                } else {
+                    Vec::new()
+                },
                 rule_classes,
                 include_tags,
                 exclude_tags,
                 allow_manual_labels: Default::default(),
             };
-            let diff = diff_snapshots(&s1, &s2, &filter);
+            let diff = try_diff_snapshots(&s1, &s2, &filter)
+                .context("snapshot merge-diff failed validation")?;
             info!(
                 added = diff.added.len(),
                 modified = diff.modified.len(),
@@ -575,9 +585,7 @@ fn main() -> Result<()> {
             let mut seed_nodes = Vec::new();
             for f in &changed_files {
                 let norm = f.replace('\\', "/");
-                if let Some(&id) = graph.path_to_source_node.get(&norm) {
-                    seed_nodes.push(id);
-                }
+                seed_nodes.extend(graph.source_nodes_for_path(&norm));
             }
             let impacted = graph.reverse_deps(&seed_nodes);
             let mut labels: Vec<&str> = impacted
@@ -648,6 +656,11 @@ fn main() -> Result<()> {
             let write_head_snapshot = resolved.write_head_snapshot;
 
             let t0 = Instant::now();
+            let default_seeds = discover_default_seeds(&workspace_path);
+            let mut extra_full_globs: Vec<String> = full_if.clone();
+            for seed in &default_seeds {
+                extra_full_globs.push(seed.to_string_lossy().replace('\\', "/"));
+            }
 
             // Zero-Bazel SKR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
             let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
@@ -660,191 +673,196 @@ fn main() -> Result<()> {
             let effective_flags_hash = flags_hash
                 .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()))
                 .or_else(|| platforms.clone());
+            let workspace_wide_query = matches!(query.trim(), "//..." | "//...:*");
+            let needs_exact_patterns = !rule_classes.is_empty()
+                || exclude_tags.iter().any(|t| t != "manual")
+                || include_manual;
             if !explicit_write_head_snapshot
+                && workspace_wide_query
                 && !auto_skr1_candidates.is_empty()
                 && let Ok(pr_changes) = git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
+                && let Ok(canon_pr) = canonicalize_file_changes(&pr_changes)
+                && let Ok(lock_change) = git::diff_bzlmod_lockfile_strict(&workspace_path, &base, head.as_deref())
             {
-                let head_ref = head.as_deref().unwrap_or("");
                 let base_sha =
                     git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
-                let lockfile_touched = pr_changes
-                    .iter()
-                    .any(|c| c.path.trim_start_matches("./") == "MODULE.bazel.lock");
-                let strict_changed_repos = if lockfile_touched {
-                    changed_bzlmod_repos_between_strict(&workspace_path, &base, head_ref)
-                } else {
-                    Some(Vec::new())
-                };
                 let mut full_triggers = Vec::new();
-                for ch in &pr_changes {
-                    if let Some(pat) = full_if.iter().find(|pat| matches_glob(pat, &ch.path)) {
-                        full_triggers
-                            .push(serde_json::json!({ "file": ch.path, "pattern": pat }));
+                for ch in &canon_pr {
+                    if let Some(pat) = full_if.iter().find(|pat| matches_glob(pat, ch.path.as_str())) {
+                        full_triggers.push(serde_json::json!({ "file": ch.path.as_str(), "pattern": pat }));
                     }
                 }
-                let opts = Skr1EvalOptions {
-                    include_manual,
-                    allow_stale_drift_widening: true,
-                    require_flags_match: effective_flags_hash.is_some(),
-                    extra_full_rebuild_paths: Default::default(),
-                    include_suites: include_suites.clone(),
-                };
+                let global_seed_triggers: Vec<String> = canon_pr
+                    .iter()
+                    .filter(|c| tcb::is_root_global(c.path.as_str(), &extra_full_globs))
+                    .map(|c| c.path.as_str().to_string())
+                    .collect();
                 let pr_flags = effective_flags_hash.as_deref().unwrap_or("");
+                let changed_repos_for_json: Vec<String> = match &lock_change {
+                    LockChange::ChangedExact(r) => r.clone(),
+                    LockChange::Unchanged | LockChange::Global => Vec::new(),
+                };
 
-                if let Some(changed_repos) = strict_changed_repos {
-                    for skr1_path in &auto_skr1_candidates {
-                        let Ok(skr1_idx) = Skr1Index::read_from_path(skr1_path) else {
-                            continue;
-                        };
-                        let drift_changes = if !skr1_idx.baseline_sha.is_empty()
-                            && skr1_idx.baseline_sha != base_sha
+                for skr1_path in &auto_skr1_candidates {
+                    let Ok(skr1_idx) = Skr1Index::read_from_path(skr1_path) else {
+                        continue;
+                    };
+                    // R2-#4 & R2-#13: Workspace-wide diff requires complete universe + target metadata.
+                    if (skr1_idx.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
+                        info!(
+                            skr1 = %skr1_path.display(),
+                            "SKR1 candidate lacks FEAT_WORKSPACE_COMPLETE; skipping"
+                        );
+                        continue;
+                    }
+                    if (skr1_idx.feature_flags & FEAT_TARGET_META) == 0 {
+                        info!(
+                            skr1 = %skr1_path.display(),
+                            "SKR1 candidate lacks FEAT_TARGET_META; skipping"
+                        );
+                        continue;
+                    }
+                    let drift_vec = if !skr1_idx.baseline_sha.is_empty()
+                        && skr1_idx.baseline_sha != base_sha
+                    {
+                        match git_name_status(&workspace_path, &skr1_idx.baseline_sha, &base_sha)
+                            .and_then(|dc| canonicalize_file_changes(&dc))
                         {
-                            match git_name_status(&workspace_path, &skr1_idx.baseline_sha, &base_sha) {
-                                Ok(dc) => dc,
-                                Err(err) => {
-                                    info!(
-                                        skr1 = %skr1_path.display(),
-                                        error = %err,
-                                        "failed to compute SKR1 drift; refusing stale candidate"
-                                    );
-                                    continue;
-                                }
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        let outcome = if !full_triggers.is_empty() {
-                            Skr1EvalOutcome::Resolved {
-                                targets: Default::default(),
-                                wildcards: Default::default(),
-                                full_rebuild: true,
-                                widened_actions: 0,
-                                barrier_hit: None,
-                            }
-                        } else {
-                            skr1_idx.evaluate_diff(
-                                &base_sha,
-                                pr_flags,
-                                &drift_changes,
-                                &pr_changes,
-                                &changed_repos,
-                                &opts,
-                            )
-                        };
-                        if let Skr1EvalOutcome::Resolved {
-                            targets: raw_targets,
-                            wildcards,
-                            full_rebuild: is_full,
-                            ..
-                        } = outcome
-                        {
-                            // Never leak un-filtered `//pkg:all` wildcards when caller requested
-                            // `--rule-class` filtering (e.g. `*_test` in `verify_delta.py`); fall
-                            // back to Bazel so only matching concrete rule targets are returned!
-                            if !is_full && !rule_classes.is_empty() && !wildcards.is_empty() {
+                            Ok(dc) => Some(dc),
+                            Err(err) => {
                                 info!(
                                     skr1 = %skr1_path.display(),
-                                    wildcards = wildcards.len(),
-                                    "SKR1 emitted package wildcards with --rule-class filter; falling back to Bazel"
+                                    error = %err,
+                                    "failed to compute SKR1 drift; refusing stale candidate"
                                 );
-                                continue;
+                                None
                             }
-                            let suite_members = skr1_idx.suite_member_tids(&include_suites);
-                            let mut target_tags_map = serde_json::Map::new();
-                            let impacted_targets: Vec<String> = if is_full {
-                                vec!["//...".to_string()]
-                            } else {
-                                let mut out = std::collections::BTreeSet::new();
-                                for w in wildcards {
-                                    out.insert(w);
-                                }
-                                for lbl in raw_targets {
-                                    if let Some(&tid) = skr1_idx.label_to_target.get(&lbl) {
-                                        let t = &skr1_idx.targets[tid as usize];
-                                        let rc = t.rule_class.as_str();
-                                        if !rule_classes.is_empty() {
-                                            let matched = rule_classes.iter().any(|pat| {
-                                                if let Some(suf) = pat.strip_prefix('*') {
-                                                    rc.ends_with(suf)
-                                                } else if let Some(pre) = pat.strip_suffix('*') {
-                                                    rc.starts_with(pre)
-                                                } else {
-                                                    pat == rc
-                                                }
-                                            });
-                                            if !matched {
-                                                continue;
-                                            }
-                                        } else if !include_suites.is_empty() && rc == "test_suite" {
-                                            continue;
-                                        }
-                                        if !exclude_tags.is_empty()
-                                            && t.tags.iter().any(|tag| {
-                                                if tag == "manual" && suite_members.contains(&tid) {
-                                                    return false;
-                                                }
-                                                exclude_tags.iter().any(|ex| ex == tag)
-                                            })
-                                        {
-                                            continue;
-                                        }
-                                        let clean_tags: Vec<String> = t
-                                            .tags
-                                            .iter()
-                                            .filter(|tag| !tag.starts_with("skr1:suite="))
-                                            .cloned()
-                                            .collect();
-                                        if !clean_tags.is_empty() {
-                                            target_tags_map.insert(
-                                                lbl.clone(),
-                                                serde_json::json!(clean_tags),
-                                            );
-                                        }
-                                        out.insert(lbl);
-                                    } else if rule_classes.is_empty() {
-                                        out.insert(lbl);
-                                    }
-                                }
-                                out.into_iter().collect()
-                            };
-                            if let Some(ref pattern_path) = target_pattern_file {
-                                write_target_pattern_file(pattern_path, &impacted_targets)?;
-                            }
-                            info!(
-                                targets = impacted_targets.len(),
-                                elapsed_us = t0.elapsed().as_micros(),
-                                skr1 = %skr1_path.display(),
-                                "resolved diff via SKR1 fast path (0 Bazel calls)"
-                            );
-                            if json {
-                                let changed_files: Vec<String> =
-                                    pr_changes.iter().map(|c| c.path.clone()).collect();
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&serde_json::json!({
-                                        "changed_files": changed_files,
-                                        "changed_external_repos": changed_repos,
-                                        "impacted_targets": impacted_targets,
-                                        "target_tags": target_tags_map,
-                                        "global_seed_triggers": [],
-                                        "full_rebuild": is_full,
-                                        "full_rebuild_triggers": full_triggers,
-                                        "base_snapshot_hit": false,
-                                        "skr1_fast_path": true,
-                                    }))?
-                                );
-                            } else {
-                                for t in impacted_targets {
-                                    println!("{t}");
-                                }
-                            }
-                            return Ok(());
-                        } else if let Skr1EvalOutcome::Fallback(reason) = outcome {
-                            info!(skr1 = %skr1_path.display(), reason = %reason, "SKR1 candidate fell back");
                         }
+                    } else {
+                        Some(Vec::new())
+                    };
+                    let drift_input = match &drift_vec {
+                        Some(v) => DriftInput::Available(v),
+                        None => DriftInput::Unavailable,
+                    };
+                    let outcome = if !full_triggers.is_empty() {
+                        Skr1RawOutcome::Resolved {
+                            raw_target_ids: Default::default(),
+                            wildcards: Default::default(),
+                            full_rebuild: true,
+                            widened_actions: 0,
+                        }
+                    } else {
+                        let req = Skr1EvalRequest {
+                            baseline_sha: &skr1_idx.baseline_sha,
+                            base_sha: &base_sha,
+                            index_flags_hash: &skr1_idx.flags_hash,
+                            pr_flags_hash: pr_flags,
+                            require_flags_match: effective_flags_hash.is_some(),
+                            allow_stale_drift_widening: true,
+                            drift: drift_input,
+                            pr_changes: &canon_pr,
+                            lock: &lock_change,
+                            extra_full_globs: &extra_full_globs,
+                            include_suites: &include_suites,
+                            needs_exact_patterns,
+                        };
+                        eval_skr1_raw(&skr1_idx, &req)
+                    };
+                    if let Skr1RawOutcome::Resolved {
+                        raw_target_ids,
+                        wildcards,
+                        full_rebuild: is_full,
+                        ..
+                    } = outcome
+                    {
+                        let suite_members = skr1_idx.suite_member_tids(&include_suites);
+                        let allow_manual = |lbl: &str| {
+                            skr1_idx
+                                .label_to_target
+                                .get(lbl)
+                                .is_some_and(|tid| suite_members.contains(tid))
+                        };
+                        let tcb_filter = TargetFilter {
+                            rule_classes: &rule_classes,
+                            include_tags: &[],
+                            exclude_tags: &exclude_tags,
+                            allow_manual_label: &allow_manual,
+                            drop_test_suites: !include_suites.is_empty(),
+                        };
+                        let mut target_tags_map = serde_json::Map::new();
+                        let impacted_targets: Vec<String> = if is_full {
+                            full_rebuild_patterns(&include_suites)
+                        } else {
+                            let mut out = std::collections::BTreeSet::new();
+                            for w in wildcards {
+                                out.insert(w);
+                            }
+                            for tid in raw_target_ids {
+                                let t = &skr1_idx.targets[tid as usize];
+                                if !t.label.starts_with("//") {
+                                    continue;
+                                }
+                                if !include_manual
+                                    && (t.flags & bazel_delta::skr1::TARGET_IS_MANUAL) != 0
+                                    && !suite_members.contains(&tid)
+                                {
+                                    continue;
+                                }
+                                if !target_matches_filter(&t.label, &t.rule_class, &t.tags, &tcb_filter) {
+                                    continue;
+                                }
+                                let clean_tags: Vec<String> = t
+                                    .tags
+                                    .iter()
+                                    .filter(|tag| !tag.starts_with("skr1:suite="))
+                                    .cloned()
+                                    .collect();
+                                if !clean_tags.is_empty() {
+                                    target_tags_map.insert(
+                                        t.label.clone(),
+                                        serde_json::json!(clean_tags),
+                                    );
+                                }
+                                out.insert(t.label.clone());
+                            }
+                            out.into_iter().collect()
+                        };
+                        if let Some(ref pattern_path) = target_pattern_file {
+                            write_target_pattern_file(pattern_path, &impacted_targets)?;
+                        }
+                        info!(
+                            targets = impacted_targets.len(),
+                            elapsed_us = t0.elapsed().as_micros(),
+                            skr1 = %skr1_path.display(),
+                            "resolved diff via SKR1 fast path (0 Bazel calls)"
+                        );
+                        if json {
+                            let changed_files: Vec<String> =
+                                pr_changes.iter().map(|c| c.path.clone()).collect();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "changed_files": changed_files,
+                                    "changed_external_repos": changed_repos_for_json,
+                                    "impacted_targets": impacted_targets,
+                                    "target_tags": target_tags_map,
+                                    "global_seed_triggers": global_seed_triggers,
+                                    "full_rebuild": !full_triggers.is_empty(),
+                                    "full_rebuild_triggers": full_triggers,
+                                    "base_snapshot_hit": false,
+                                    "skr1_fast_path": true,
+                                }))?
+                            );
+                        } else {
+                            for t in impacted_targets {
+                                println!("{t}");
+                            }
+                        }
+                        return Ok(());
+                    } else if let Skr1RawOutcome::Fallback(reason) = outcome {
+                        info!(skr1 = %skr1_path.display(), reason = %reason, "SKR1 candidate fell back");
                     }
-                } else {
-                    info!("MODULE.bazel.lock changed without strict per-repo diff; falling back to Bazel");
                 }
             }
             // Load optional base snapshot concurrently while git + Bazel run.
@@ -852,11 +870,25 @@ fn main() -> Result<()> {
                 std::thread::spawn(move || load_snapshot_from_path_or_url(&src))
             });
 
-            let changed_files = git::changed_files(&workspace_path, &base, head.as_deref())?;
-            let changed_repos =
-                git::diff_bzlmod_lockfile(&workspace_path, &base, head.as_deref())?;
+            // R2-#10: Strict Git adapter (never fall back to lossy `git::changed_files` on parse failure).
+            let raw_git_changes =
+                git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
+                    .context("failed to read strict git diff --name-status -z")?;
+            let canon_changes = canonicalize_file_changes(&raw_git_changes)
+                .context("failed to canonicalize git diff paths")?;
+            let changed_files: Vec<String> = canon_changes
+                .iter()
+                .map(|c| c.path.as_str().to_string())
+                .collect();
+            let lock_change =
+                git::diff_bzlmod_lockfile_strict(&workspace_path, &base, head.as_deref())?;
+            let (changed_repos, lock_global_changed) = match lock_change {
+                LockChange::Unchanged => (Vec::new(), false),
+                LockChange::ChangedExact(repos) => (repos, false),
+                LockChange::Global => (Vec::new(), true),
+            };
 
-            let full_rebuild_triggers: Vec<serde_json::Value> = changed_files
+            let mut full_rebuild_triggers: Vec<serde_json::Value> = changed_files
                 .iter()
                 .filter_map(|f| {
                     full_if
@@ -865,10 +897,16 @@ fn main() -> Result<()> {
                         .map(|pat| serde_json::json!({ "file": f, "pattern": pat }))
                 })
                 .collect();
+            if lock_global_changed {
+                full_rebuild_triggers.push(serde_json::json!({
+                    "file": "MODULE.bazel.lock",
+                    "pattern": "bzlmod_global_or_unparseable"
+                }));
+            }
             let full_rebuild = !full_rebuild_triggers.is_empty();
             let global_seed_triggers: Vec<String> = changed_files
                 .iter()
-                .filter(|f| matches!(f.as_str(), ".bazelversion" | ".bazelrc" | "MODULE.bazel"))
+                .filter(|f| tcb::is_root_global(f, &extra_full_globs))
                 .cloned()
                 .collect();
 
@@ -894,7 +932,7 @@ fn main() -> Result<()> {
                     let hashes = compute_graph_hashes(
                         &graph,
                         &HashConfig {
-                            seed_filepaths: Vec::new(),
+                            seed_filepaths: default_seeds.clone(),
                             workspace_root: Some(opts.workspace_path.clone()),
                             bzlmod_digests: None,
                             cache_path: None,
@@ -910,7 +948,7 @@ fn main() -> Result<()> {
                 let base_snapshot_hit = base_snap_handle
                     .and_then(|h| h.join().ok().flatten())
                     .is_some();
-                (vec!["//...".to_string()], base_snapshot_hit)
+                (full_rebuild_patterns(&include_suites), base_snapshot_hit)
             } else {
                 let global_seed_changed = !global_seed_triggers.is_empty();
 
@@ -954,42 +992,89 @@ fn main() -> Result<()> {
                     (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
                 } else {
                     let mut seeds = Vec::new();
-                    for f in &changed_files {
-                        if let Some(&id) = graph.path_to_source_node.get(f) {
-                            seeds.push(id);
+                    let mut force_all_nodes = false;
+                    let mut known_pkgs: rustc_hash::FxHashSet<String> = Default::default();
+                    if !base_snapshot_hit {
+                        for node in &graph.nodes {
+                            if node.kind == TargetKind::Rule
+                                && let Some(parsed) = parse_label(graph.interner.resolve(node.label))
+                                && parsed.is_main_repo()
+                            {
+                                known_pkgs.insert(parsed.package.to_owned());
+                            }
                         }
-                        // When no base snapshot is available, editing `pkg/BUILD.bazel` or
-                        // `pkg/BUILD` (e.g. changing `copts`) doesn't create a rule->BUILD dep
-                        // edge, so conservatively seed all rules in `pkg`.
-                        // When `base_snap` IS present, `diff_snapshots` compares exact per-rule
-                        // intrinsic & transitive Merkle hashes, avoiding false invalidation of
-                        // untouched sibling targets in `pkg/BUILD.bazel`.
+                    }
+
+                    for ch in &canon_changes {
+                        let f = ch.path.as_str();
+                        let kind = ch.kind;
+                        let matched_nodes = graph.source_nodes_for_path(f);
+                        let in_graph = !matched_nodes.is_empty();
+                        seeds.extend(matched_nodes);
                         if !base_snapshot_hit {
                             if let Some(pkg) = build_file_package(f) {
                                 seeds.extend(graph.rules_in_package(pkg));
+                                // R2-#1: Adding/deleting/type-changing a BUILD file alters package
+                                // boundaries for parent recursive `glob(...)` even when the new
+                                // BUILD file is itself indexed as a source node in the head graph.
+                                if kind != ChangeKind::Modified {
+                                    let mut cur = std::path::Path::new(pkg).parent();
+                                    while let Some(d) = cur {
+                                        let ps = d.to_string_lossy().replace('\\', "/");
+                                        if known_pkgs.contains(&ps) {
+                                            seeds.extend(graph.rules_in_package(&ps));
+                                            break;
+                                        }
+                                        cur = d.parent();
+                                    }
+                                }
+                            } else if tcb::is_bzl_file(f) && !in_graph && kind != ChangeKind::Added {
+                                // Unindexed .bzl edit (e.g. MODULE.bazel extension) -> fail closed!
+                                force_all_nodes = true;
+                            }
+                            // A01: Deleted/Added/TypeChanged path missing from head graph
+                            // (e.g., deleted globbed source!) -> conservatively seed containing
+                            // or nearest existing ancestor package rules!
+                            if !in_graph && kind != ChangeKind::Modified {
+                                let mut cur = std::path::Path::new(f).parent();
+                                while let Some(d) = cur {
+                                    let ps = d.to_string_lossy().replace('\\', "/");
+                                    if known_pkgs.contains(&ps) {
+                                        seeds.extend(graph.rules_in_package(&ps));
+                                        break;
+                                    }
+                                    cur = d.parent();
+                                }
                             }
                         }
                     }
                     if !changed_repos.is_empty() {
                         for (i, node) in graph.nodes.iter().enumerate() {
                             let lbl = graph.interner.resolve(node.label);
-                            if let Some(parsed) = parse_label(lbl) {
-                                if !parsed.is_main_repo() {
-                                    let repo = parsed.repo;
-                                    let last_seg =
-                                        repo.rsplit_once('+').map(|(_, s)| s).unwrap_or(repo);
-                                    let base_seg = repo.split(['+', '~']).next().unwrap_or(repo);
-                                    if changed_repos
-                                        .iter()
-                                        .any(|r| r == repo || r == last_seg || r == base_seg)
-                                    {
-                                        seeds.push(NodeId(i as u32));
-                                    }
-                                }
+                            if let Some(parsed) = parse_label(lbl)
+                                && !parsed.is_main_repo()
+                                && changed_repos
+                                    .iter()
+                                    .any(|r| tcb::ext_repo_matches(parsed.repo, r))
+                            {
+                                seeds.push(NodeId(i as u32));
                             }
                         }
                     }
-                    graph.reverse_deps(&seeds)
+                    if force_all_nodes {
+                        (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
+                    } else {
+                        graph.reverse_deps(&seeds)
+                    }
+                };
+
+                let allow_manual = |lbl: &str| suite_member_labels.contains(lbl);
+                let tcb_filter = TargetFilter {
+                    rule_classes: &rule_classes,
+                    include_tags: &[],
+                    exclude_tags: &exclude_tags,
+                    allow_manual_label: &allow_manual,
+                    drop_test_suites: !include_suites.is_empty(),
                 };
 
                 let mut targets: Vec<String> = impacted_ids
@@ -999,49 +1084,23 @@ fn main() -> Result<()> {
                         if node.kind != TargetKind::Rule {
                             return None;
                         }
+                        let label = graph.label_of(id);
                         let rc = node
                             .rule_class
                             .map(|s| graph.interner.resolve(s))
                             .unwrap_or("");
-                        if !rule_classes.is_empty() {
-                            let matched = rule_classes.iter().any(|pat| {
-                                if let Some(suf) = pat.strip_prefix('*') {
-                                    rc.ends_with(suf)
-                                } else if let Some(pre) = pat.strip_suffix('*') {
-                                    rc.starts_with(pre)
-                                } else {
-                                    pat == rc
-                                }
-                            });
-                            if !matched {
-                                return None;
-                            }
-                        } else if !include_suites.is_empty() && rc == "test_suite" {
+                        let tags: Vec<String> = node
+                            .tags
+                            .iter()
+                            .map(|&t| graph.interner.resolve(t).to_owned())
+                            .collect();
+                        if !target_matches_filter(label, rc, &tags, &tcb_filter) {
                             return None;
                         }
-                        if !exclude_tags.is_empty()
-                            && node.tags.iter().any(|&t| {
-                                let tag = graph.interner.resolve(t);
-                                if tag == "manual" && suite_member_ids.contains(&id) {
-                                    return false;
-                                }
-                                exclude_tags.iter().any(|ex| ex == tag)
-                            })
-                        {
-                            return None;
+                        if json && !tags.is_empty() {
+                            target_tags.insert(label.to_owned(), tags);
                         }
-                        let label = graph.label_of(id).to_owned();
-                        if json {
-                            let tags: Vec<String> = node
-                                .tags
-                                .iter()
-                                .map(|&t| graph.interner.resolve(t).to_owned())
-                                .collect();
-                            if !tags.is_empty() {
-                                target_tags.insert(label.clone(), tags);
-                            }
-                        }
-                        Some(label)
+                        Some(label.to_owned())
                     })
                     .collect();
 
@@ -1049,7 +1108,7 @@ fn main() -> Result<()> {
                     let hashes = compute_graph_hashes(
                         &graph,
                         &HashConfig {
-                            seed_filepaths: Vec::new(),
+                            seed_filepaths: default_seeds.clone(),
                             workspace_root: Some(opts.workspace_path.clone()),
                             bzlmod_digests: None,
                             cache_path: None,
@@ -1065,7 +1124,8 @@ fn main() -> Result<()> {
                             exclude_tags: exclude_tags.clone(),
                             allow_manual_labels: suite_member_labels,
                         };
-                        let snap_diff = diff_snapshots(base_snap, &head_snap, &filter);
+                        let snap_diff = try_diff_snapshots(base_snap, &head_snap, &filter)
+                            .context("snapshot merge-diff failed validation")?;
                         for lbl in snap_diff.impacted() {
                             if !include_suites.is_empty()
                                 && rule_classes.is_empty()
@@ -1165,6 +1225,12 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let req: ImpactRequest = serde_json::from_reader(std::io::stdin())
                 .context("failed to parse git-mq ImpactRequest JSON from stdin")?;
+            if req.schema_version != 1 {
+                anyhow::bail!(
+                    "unsupported ImpactRequest schema_version {}; expected 1",
+                    req.schema_version
+                );
+            }
             let cfg = MqImpactConfig {
                 universe: if universe.is_empty() {
                     vec!["//...".to_string()]
@@ -1307,7 +1373,10 @@ fn main() -> Result<()> {
                 };
                 Some(query_build_graph(&qopts)?)
             };
-            let skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+            let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+            if is_workspace_complete_query(&query) {
+                skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
+            }
             if let Some(ref out_path) = output {
                 skr1.write_atomic(out_path, compress)?;
                 println!("{}", out_path.display());
@@ -1358,7 +1427,7 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let (prefix, schema) = match kind {
-                CacheKeyKind::Snapshot => ("snap", "bdlt2"),
+                CacheKeyKind::Snapshot => ("snap", "bdlt3"),
                 CacheKeyKind::Stat => ("stat", "bdlc2"),
             };
             println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
@@ -1378,6 +1447,35 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Returns true iff `q` is provably an additive union (`+`) of positive target patterns
+/// that includes the full main-repo universe (`//...`, `//...:*`, or `//...:all`).
+fn is_workspace_complete_query(q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let mut has_all = false;
+    for raw_term in q.split('+') {
+        let term = raw_term.trim();
+        if term.is_empty()
+            || term.chars().any(char::is_whitespace)
+            || term.starts_with('-')
+            || term.contains('^')
+            || term.contains('(')
+            || term.contains(')')
+            || term.contains('\'')
+            || term.contains('"')
+            || (!term.starts_with("//") && !term.starts_with('@'))
+        {
+            return false;
+        }
+        if matches!(term, "//..." | "//...:*" | "//...:all") {
+            has_all = true;
+        }
+    }
+    has_all
 }
 
 /// Uploads a generated snapshot file to an HTTP(S) URL via `curl -fsSL -T`.

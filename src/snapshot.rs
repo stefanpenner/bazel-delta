@@ -1,7 +1,6 @@
 //! Ultra-fast binary (`BDLT` + zstd) and `bazel-diff`-compatible JSON snapshot formats,
 //! plus O(N + M) sorted-merge diffing with rich target filtering.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -13,8 +12,8 @@ use crate::graph::{BuildGraph, TargetKind};
 use crate::hasher::{GraphHashes, hex_decode, hex_encode};
 
 const MAGIC: &[u8; 4] = b"BDLT";
-/// v2 incorporates `.bzl` `subinclude` hashes into package rule Merkle hashes.
-const FORMAT_VERSION: u8 = 2;
+/// v3 uses injective TCB node/SCC Merkle hashing (node identity + bzlmod global_digest + SCC topology).
+const FORMAT_VERSION: u8 = 3;
 
 /// Output/input serialization format for target hash snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +33,22 @@ pub struct SnapshotEntry {
 }
 
 /// Sorted collection of target hashes for a Bazel workspace at a point in time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Sorted by `label` ascending for O(N + M) merge-diffing.
     pub entries: Vec<SnapshotEntry>,
+    /// True when entries carry complete target metadata (`kind`, `rule_class`, `tags`).
+    /// Legacy `bazel-diff` JSON snapshots set this to `false` so metadata-dependent filters fail closed.
+    pub has_metadata: bool,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            has_metadata: true,
+        }
+    }
 }
 
 impl Snapshot {
@@ -71,7 +82,10 @@ impl Snapshot {
             });
         }
         entries.sort_unstable_by(|a, b| a.label.cmp(&b.label));
-        Self { entries }
+        Self {
+            entries,
+            has_metadata: true,
+        }
     }
 
     /// Writes the snapshot to `path` in either zstd-compressed `BDLT` binary or `bazel-diff` JSON format.
@@ -180,7 +194,12 @@ impl Snapshot {
             decoder.read_exact(&mut hash)?;
             let mut kind_buf = [0u8; 1];
             decoder.read_exact(&mut kind_buf)?;
-            let kind = u8_to_kind(kind_buf[0]);
+            let kind = u8_to_kind(kind_buf[0]).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown TargetKind byte in BDLT snapshot: {}", kind_buf[0]),
+                )
+            })?;
             let rule_class = read_str(&mut decoder)?;
             let mut tag_cnt_buf = [0u8; 4];
             decoder.read_exact(&mut tag_cnt_buf)?;
@@ -197,7 +216,20 @@ impl Snapshot {
                 tags,
             });
         }
-        Ok(Self { entries })
+        // Reject understated entry counts / trailing bytes after declared records.
+        let mut trailing = [0u8; 1];
+        if decoder.read(&mut trailing)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes after BDLT snapshot entries",
+            ));
+        }
+        crate::tcb::validate_sorted_labels(entries.iter().map(|e| e.label.as_str()))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self {
+            entries,
+            has_metadata: true,
+        })
     }
 
     pub fn write_json<W: Write>(&self, out: W) -> io::Result<()> {
@@ -210,11 +242,44 @@ impl Snapshot {
     }
 
     fn read_json<R: Read>(input: R) -> io::Result<Self> {
-        let map: BTreeMap<String, String> = serde_json::from_reader(input)
+        use serde::de::{self, Deserializer, MapAccess, Visitor};
+
+        struct StrictSnapshotMap(BTreeMap<String, [u8; 32]>);
+
+        impl<'de> serde::Deserialize<'de> for StrictSnapshotMap {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct MapVisitor;
+                impl<'de> Visitor<'de> for MapVisitor {
+                    type Value = StrictSnapshotMap;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a JSON object mapping target labels to 64-hex BLAKE3 digests")
+                    }
+                    fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                        let mut map = BTreeMap::new();
+                        while let Some((label, hex_hash)) = access.next_entry::<String, String>()? {
+                            if map.contains_key(&label) {
+                                return Err(de::Error::custom(format!(
+                                    "duplicate label `{label}` in JSON snapshot"
+                                )));
+                            }
+                            let hash = hex_decode(&hex_hash).ok_or_else(|| {
+                                de::Error::custom(format!(
+                                    "invalid 64-hex BLAKE3 digest for `{label}`: `{hex_hash}`"
+                                ))
+                            })?;
+                            map.insert(label, hash);
+                        }
+                        Ok(StrictSnapshotMap(map))
+                    }
+                }
+                deserializer.deserialize_map(MapVisitor)
+            }
+        }
+
+        let StrictSnapshotMap(map) = serde_json::from_reader(input)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut entries = Vec::with_capacity(map.len());
-        for (label, hex_hash) in map {
-            let hash = hex_decode(&hex_hash).unwrap_or_else(|| *blake3::hash(hex_hash.as_bytes()).as_bytes());
+        for (label, hash) in map {
             entries.push(SnapshotEntry {
                 label,
                 hash,
@@ -223,7 +288,10 @@ impl Snapshot {
                 tags: Vec::new(),
             });
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            has_metadata: false,
+        })
     }
 }
 
@@ -253,14 +321,15 @@ fn kind_to_u8(k: TargetKind) -> u8 {
     }
 }
 
-fn u8_to_kind(v: u8) -> TargetKind {
+fn u8_to_kind(v: u8) -> Option<TargetKind> {
     match v {
-        1 => TargetKind::Rule,
-        2 => TargetKind::SourceFile,
-        3 => TargetKind::GeneratedFile,
-        4 => TargetKind::PackageGroup,
-        5 => TargetKind::EnvironmentGroup,
-        _ => TargetKind::ExternalStub,
+        1 => Some(TargetKind::Rule),
+        2 => Some(TargetKind::SourceFile),
+        3 => Some(TargetKind::GeneratedFile),
+        4 => Some(TargetKind::PackageGroup),
+        5 => Some(TargetKind::EnvironmentGroup),
+        6 => Some(TargetKind::ExternalStub),
+        _ => None,
     }
 }
 
@@ -284,38 +353,15 @@ impl DiffFilter {
         if !self.target_kinds.is_empty() && !self.target_kinds.contains(&entry.kind) {
             return false;
         }
-        if !self.rule_classes.is_empty()
-            && !self
-                .rule_classes
-                .iter()
-                .any(|pat| matches_simple_glob(pat, &entry.rule_class))
-        {
-            return false;
-        }
-        if !self.include_tags.is_empty()
-            && !self.include_tags.iter().any(|t| entry.tags.contains(t))
-        {
-            return false;
-        }
-        if self.exclude_tags.iter().any(|t| {
-            if t == "manual" && self.allow_manual_labels.contains(&entry.label) {
-                return false;
-            }
-            entry.tags.contains(t)
-        }) {
-            return false;
-        }
-        true
-    }
-}
-
-fn matches_simple_glob(pattern: &str, value: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        value.ends_with(suffix)
-    } else if let Some(prefix) = pattern.strip_suffix('*') {
-        value.starts_with(prefix)
-    } else {
-        pattern == value
+        let allow_manual = |lbl: &str| self.allow_manual_labels.contains(lbl);
+        let tcb_filter = crate::tcb::TargetFilter {
+            rule_classes: &self.rule_classes,
+            include_tags: &self.include_tags,
+            exclude_tags: &self.exclude_tags,
+            allow_manual_label: &allow_manual,
+            drop_test_suites: false,
+        };
+        crate::tcb::target_matches_filter(&entry.label, &entry.rule_class, &entry.tags, &tcb_filter)
     }
 }
 
@@ -341,54 +387,45 @@ impl DiffResult {
     }
 }
 
+/// Fallible, verified O(N + M) sorted merge diff between `starting` and `final_snap`.
+/// Returns `Err` if either snapshot has unsorted/duplicate labels, OR if metadata-dependent
+/// filters (`rule_classes`, `include_tags`, `exclude_tags`) are applied to metadata-less JSON snapshots.
+pub fn try_diff_snapshots(
+    starting: &Snapshot,
+    final_snap: &Snapshot,
+    filter: &DiffFilter,
+) -> Result<DiffResult, crate::tcb::TcbError> {
+    let needs_metadata = !filter.target_kinds.is_empty()
+        || !filter.rule_classes.is_empty()
+        || !filter.include_tags.is_empty()
+        || !filter.exclude_tags.is_empty();
+    if needs_metadata && (!starting.has_metadata || !final_snap.has_metadata) {
+        return Err(crate::tcb::TcbError::MissingSnapshotMetadata);
+    }
+    let diff = crate::tcb::diff_sorted_entries(
+        &starting.entries,
+        &final_snap.entries,
+        |e| e.label.as_str(),
+        |e| &e.hash,
+        |e| filter.matches(e),
+    )?;
+    Ok(DiffResult {
+        added: diff.added,
+        modified: diff.modified,
+        removed: diff.removed,
+    })
+}
+
 /// Performs an O(N + M) sorted merge diff between `starting` and `final_snap`.
+/// Panics if inputs violate the strictly-sorted unique-label precondition (use `try_diff_snapshots`
+/// for fallible handling of untrusted snapshots).
 pub fn diff_snapshots(
     starting: &Snapshot,
     final_snap: &Snapshot,
     filter: &DiffFilter,
 ) -> DiffResult {
-    let mut res = DiffResult::default();
-    let a = &starting.entries;
-    let b = &final_snap.entries;
-    let (mut i, mut j) = (0, 0);
-
-    while i < a.len() && j < b.len() {
-        match a[i].label.cmp(&b[j].label) {
-            Ordering::Less => {
-                if filter.matches(&a[i]) {
-                    res.removed.push(a[i].label.clone());
-                }
-                i += 1;
-            }
-            Ordering::Greater => {
-                if filter.matches(&b[j]) {
-                    res.added.push(b[j].label.clone());
-                }
-                j += 1;
-            }
-            Ordering::Equal => {
-                if a[i].hash != b[j].hash && filter.matches(&b[j]) {
-                    res.modified.push(b[j].label.clone());
-                }
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    while i < a.len() {
-        if filter.matches(&a[i]) {
-            res.removed.push(a[i].label.clone());
-        }
-        i += 1;
-    }
-    while j < b.len() {
-        if filter.matches(&b[j]) {
-            res.added.push(b[j].label.clone());
-        }
-        j += 1;
-    }
-
-    res
+    try_diff_snapshots(starting, final_snap, filter)
+        .expect("Snapshot entries must be strictly sorted with unique labels")
 }
 
 #[cfg(test)]
@@ -415,6 +452,7 @@ mod tests {
                     tags: vec!["unit".into()],
                 },
             ],
+            has_metadata: true,
         };
         let s2 = Snapshot {
             entries: vec![
@@ -440,6 +478,7 @@ mod tests {
                     tags: vec!["manual".into()],
                 },
             ],
+            has_metadata: true,
         };
 
         let bin_file = NamedTempFile::new().unwrap();
@@ -486,6 +525,7 @@ mod tests {
                 rule_class: "rust_library".into(),
                 tags: vec![],
             }],
+            has_metadata: true,
         };
         let s2 = Snapshot {
             entries: vec![SnapshotEntry {
@@ -495,6 +535,7 @@ mod tests {
                 rule_class: "rust_library".into(),
                 tags: vec![],
             }],
+            has_metadata: true,
         };
 
         s1.write_to_path_atomic(&target, SnapshotFormat::Binary)
