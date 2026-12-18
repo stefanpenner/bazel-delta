@@ -70,8 +70,8 @@
 
   <!-- Arrow Col 1 -> Col 2 -->
   <path d="M 304 220 L 368 220" fill="none" stroke="#0969da" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
-  <text x="339" y="204" text-anchor="middle" class="sans edge" fill="#0969da">invert &amp;</text>
-  <text x="339" y="217" text-anchor="middle" class="sans edge" fill="#0969da">collapse</text>
+  <text x="339" y="196" text-anchor="middle" class="sans edge" fill="#0969da">invert &amp;</text>
+  <text x="339" y="210" text-anchor="middle" class="sans edge" fill="#0969da">collapse</text>
   <text x="339" y="238" text-anchor="middle" class="sans time" fill="#848d97">once (~7 s)</text>
 
   <!-- COLUMN 2: Collapsed TGR1 Reverse Tree -->
@@ -103,8 +103,8 @@
 
   <!-- Arrow Col 2 -> Col 3 -->
   <path d="M 666 220 L 728 220" fill="none" stroke="#1a7f37" stroke-width="1.9" marker-end="url(#arrow-green)"/>
-  <text x="697" y="204" text-anchor="middle" class="sans edge" fill="#116329">binary</text>
-  <text x="697" y="217" text-anchor="middle" class="sans edge" fill="#116329">lookup</text>
+  <text x="697" y="196" text-anchor="middle" class="sans edge" fill="#116329">binary</text>
+  <text x="697" y="210" text-anchor="middle" class="sans edge" fill="#116329">lookup</text>
   <text x="697" y="238" text-anchor="middle" class="sans time" fill="#116329">&lt; 2 ms</text>
 
   <!-- COLUMN 3: Zero-Bazel Diff -->

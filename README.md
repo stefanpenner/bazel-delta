@@ -1,9 +1,6 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.jpg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.jpg" />
-    <img src="assets/logo-dark.jpg" alt="bazel-delta" width="760" />
-  </picture>
+  <a href="assets/logo-dark.jpg#gh-dark-mode-only"><img src="assets/logo-dark.jpg#gh-dark-mode-only" alt="bazel-delta" width="760" /></a>
+  <a href="assets/logo-light.jpg#gh-light-mode-only"><img src="assets/logo-light.jpg#gh-light-mode-only" alt="bazel-delta" width="760" /></a>
 </p>
 
 <h1 align="center">bazel-delta</h1>
@@ -13,11 +10,8 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/tree-diff-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/tree-diff-light.svg" />
-    <img src="docs/tree-diff-light.svg" width="1060" alt="How bazel-delta collapses Bazel's forward build tree into a 3.6 MB TGR1 reverse index for 15.6 ms zero-Bazel diffs" />
-  </picture>
+  <a href="docs/tree-diff-dark.svg#gh-dark-mode-only"><img src="docs/tree-diff-dark.svg#gh-dark-mode-only" width="1060" alt="How bazel-delta collapses Bazel's forward build tree into a 3.6 MB TGR1 reverse index for 15.6 ms zero-Bazel diffs" /></a>
+  <a href="docs/tree-diff-light.svg#gh-light-mode-only"><img src="docs/tree-diff-light.svg#gh-light-mode-only" width="1060" alt="How bazel-delta collapses Bazel's forward build tree into a 3.6 MB TGR1 reverse index for 15.6 ms zero-Bazel diffs" /></a>
 </p>
 
 ---
