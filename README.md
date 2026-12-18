@@ -52,7 +52,7 @@ Comparison across Bazel target determinators (`buildtools` / `sc-rs`, Apple Sili
 
 Bazel's dependency graph points **top-down** — from targets down through tens of thousands of actions and `DepSetOfFiles` to leaf files. Answering *"which tests depend on `shared.rs`?"* forces Bazel to load packages, lock its server, and walk the forward tree.
 
-`bazel-delta` **inverts and collapses** that tree **once** at a baseline commit (`SKY5` Local Skycache or `bazel-delta index-skr1`) into a target-only **Compressed Sparse Row (`CSR`)** reverse graph (`TGR1`):
+Inspired by [@rbosetti](https://github.com/rbosetti)'s inverted action-cache reverse index idea, `bazel-delta` **inverts and collapses** that tree **once** at a baseline commit (`SKY5` Local Skycache or `bazel-delta index-skr1`) into a target-only **Compressed Sparse Row (`CSR`)** reverse graph (`TGR1`):
 
 ```text
 BAZEL FORWARD TREE (slow: top-down per PR, ~18.9 s)
