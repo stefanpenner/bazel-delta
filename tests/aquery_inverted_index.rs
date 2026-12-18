@@ -1647,7 +1647,7 @@ test_suite(
         String::from_utf8_lossy(&idx_out.stderr)
     );
 
-    let idx = bazel_delta::skr1::Skr1Index::read_from_path(&skr1_path).unwrap();
+    let idx = bazel_delta::skr1::ReverseIndex::read_from_path(&skr1_path).unwrap();
     let cfg = bazel_delta::mq_impact::MqImpactConfig {
         universe: vec!["//...".into(), "//lib:verify_matrix".into()],
         ..Default::default()

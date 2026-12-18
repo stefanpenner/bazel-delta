@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 450" width="1060" height="450" role="img" aria-label="How bazel-delta collapses Bazel's forward build tree into a 3.6 MB TGR1 reverse index for 15.6 ms zero-Bazel diffs">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; }
+      .role { font-size: 10.5px; font-weight: 500; }
+      .h2 { font-size: 15.5px; font-weight: 650; letter-spacing: -0.015em; }
+      .body { font-size: 12.5px; font-weight: 400; }
+      .code { font-size: 12px; font-weight: 600; }
+      .code-sm { font-size: 11px; font-weight: 500; }
+      .pill { font-size: 11.5px; font-weight: 600; }
+      .edge { font-size: 11.5px; font-weight: 600; }
+      .time { font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; }
+    </style>
+    <marker id="arrow-neutral" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6e7681"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0.5" y="0.5" width="1059" height="449" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Column headers -->
+  <text x="28" y="32" class="sans eyebrow" fill="#8b949e">1. BAZEL FORWARD TREE</text>
+  <text x="28" y="48" class="sans role" fill="#6e7681">indexed once per baseline · SKY5 or aquery</text>
+
+  <text x="374" y="32" class="sans eyebrow" fill="#58a6ff">2. COLLAPSED TGR1 REVERSE TREE</text>
+  <text x="374" y="48" class="sans role" fill="#6e7681">3.6 MB raw · 171 KB zstd · CRC32 verified</text>
+
+  <text x="734" y="32" class="sans eyebrow" fill="#56d364">3. ZERO-BAZEL DIFF</text>
+  <text x="734" y="48" class="sans role" fill="#6e7681">every PR &amp; merge-queue batch · 0 Bazel calls</text>
+
+  <!-- COLUMN 1: Bazel Forward Tree -->
+  <rect x="28" y="64" width="276" height="358" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="48" y="92" class="sans h2" fill="#e6edf3">Configured Build Graph</text>
+  <text x="48" y="111" class="sans body" fill="#8b949e">Bazel walks top-down on every query:</text>
+
+  <!-- Forward tree visualization inside Column 1 -->
+  <rect x="44" y="128" width="244" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="58" y="147" class="mono code" fill="#e6edf3">//:starlift_macho_app_test</text>
+  <text x="58" y="163" class="sans time" fill="#6e7681">3,097 main-repo targets</text>
+
+  <line x1="166" y1="172" x2="166" y2="191" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+
+  <rect x="44" y="196" width="244" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="58" y="215" class="mono code" fill="#e6edf3">27,739 Actions + DepSets</text>
+  <text x="58" y="231" class="sans time" fill="#6e7681">rustc · cc · link · external bridges</text>
+
+  <line x1="166" y1="240" x2="166" y2="259" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+
+  <rect x="44" y="264" width="244" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="58" y="283" class="mono code" fill="#e6edf3">39,495 Artifacts + FileOps</text>
+  <text x="58" y="299" class="sans time" fill="#6e7681">sources · BUILD · .bzl · glob() · -I</text>
+
+  <!-- Cost callout pill in Column 1 -->
+  <rect x="44" y="328" width="244" height="76" rx="8" fill="#2d1317" stroke="#f85149"/>
+  <text x="58" y="350" class="sans pill" fill="#ff7b72">Live bazel query per PR</text>
+  <text x="58" y="369" class="mono code" fill="#ff7b72">18.9 s  (server lock contention)</text>
+  <text x="58" y="388" class="sans time" fill="#ff7b72">Reloads packages &amp; walks forward graph</text>
+
+  <!-- Arrow Col 1 -> Col 2 -->
+  <path d="M 304 220 L 368 220" fill="none" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <text x="339" y="204" text-anchor="middle" class="sans edge" fill="#58a6ff">invert &amp;</text>
+  <text x="339" y="217" text-anchor="middle" class="sans edge" fill="#58a6ff">collapse</text>
+  <text x="339" y="238" text-anchor="middle" class="sans time" fill="#6e7681">once (~7 s)</text>
+
+  <!-- COLUMN 2: Collapsed TGR1 Reverse Tree -->
+  <rect x="374" y="64" width="292" height="358" rx="12" fill="#0e223d" stroke="#58a6ff"/>
+  <text x="394" y="92" class="sans h2" fill="#58a6ff">4-Layer Seed Tables + CSR</text>
+  <text x="394" y="111" class="sans body" fill="#8b949e">Actions &amp; DepSets contracted away:</text>
+
+  <rect x="390" y="126" width="260" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="145" class="mono code" fill="#e6edf3">L1  files &amp; pruned_files</text>
+  <text x="404" y="161" class="sans time" fill="#8b949e">5,098 leaf paths → direct target IDs</text>
+
+  <rect x="390" y="178" width="260" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="197" class="mono code" fill="#e6edf3">L2  BUILD &amp; .bzl loads</text>
+  <text x="404" y="213" class="sans time" fill="#8b949e">1,695 files → exact loading packages</text>
+
+  <rect x="390" y="230" width="260" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="249" class="mono code" fill="#e6edf3">L3  glob() &amp; -I / TreeArt</text>
+  <text x="404" y="265" class="sans time" fill="#8b949e">805 dirs · stops at subpackage boundary</text>
+
+  <rect x="390" y="282" width="260" height="44" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="301" class="mono code" fill="#e6edf3">L4  ext_repos (Bzlmod)</text>
+  <text x="404" y="317" class="sans time" fill="#8b949e">517 repos → minimal target cover</text>
+
+  <!-- Collapsed CSR bar -->
+  <rect x="390" y="338" width="260" height="66" rx="8" fill="#0d1117" stroke="#58a6ff"/>
+  <text x="404" y="358" class="mono code" fill="#58a6ff">target_rdeps CSR (u32)</text>
+  <text x="404" y="376" class="sans body" fill="#e6edf3">3,097 targets · 30,399 edges</text>
+  <text x="404" y="393" class="sans time" fill="#8b949e">6× smaller than SKR1 · O(1) mmap/load</text>
+
+  <!-- Arrow Col 2 -> Col 3 -->
+  <path d="M 666 220 L 728 220" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-green)"/>
+  <text x="697" y="204" text-anchor="middle" class="sans edge" fill="#56d364">binary</text>
+  <text x="697" y="217" text-anchor="middle" class="sans edge" fill="#56d364">lookup</text>
+  <text x="697" y="238" text-anchor="middle" class="sans time" fill="#56d364">&lt; 2 ms</text>
+
+  <!-- COLUMN 3: Zero-Bazel Diff -->
+  <rect x="734" y="64" width="298" height="358" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="754" y="92" class="sans h2" fill="#e6edf3">Pure TCB Evaluation</text>
+  <text x="754" y="111" class="sans body" fill="#8b949e">Zero I/O · #![forbid(unsafe_code)]</text>
+
+  <!-- Git diff input -->
+  <rect x="750" y="128" width="266" height="52" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="764" y="148" class="mono code" fill="#e6edf3">git diff --name-status</text>
+  <text x="764" y="167" class="mono code-sm" fill="#8b949e">M shared.rs   A new_test.rs</text>
+
+  <line x1="883" y1="180" x2="883" y2="198" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+
+  <!-- Seed + BFS step -->
+  <rect x="750" y="203" width="266" height="60" rx="8" fill="#0d1117" stroke="#58a6ff"/>
+  <text x="764" y="223" class="mono code" fill="#58a6ff">Seed L1..L4 → Reverse BFS</text>
+  <text x="764" y="241" class="sans body" fill="#e6edf3">Walks only touched subgraph</text>
+  <text x="764" y="256" class="sans time" fill="#6e7681">15.6 ms single PR · 2.3 ms/PR batch</text>
+
+  <!-- Outcome branches -->
+  <path d="M 830 263 L 830 286" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-green)"/>
+  <path d="M 940 263 L 940 286" fill="none" stroke="#d29922" stroke-width="1.9" marker-end="url(#arrow-amber)"/>
+
+  <!-- Pass / Scoped card -->
+  <rect x="750" y="292" width="144" height="112" rx="8" fill="#0f291a" stroke="#3fb950"/>
+  <text x="762" y="314" class="sans pill" fill="#56d364">Scoped Targets</text>
+  <text x="762" y="334" class="mono code" fill="#56d364">100% 0-Bazel</text>
+  <text x="762" y="352" class="sans time" fill="#56d364">23/25 scoped</text>
+  <text x="762" y="368" class="sans time" fill="#56d364">0 missed tests</text>
+  <text x="762" y="388" class="mono code-sm" fill="#56d364">--explain-file</text>
+
+  <!-- Barrier / Fallback card -->
+  <rect x="904" y="292" width="112" height="112" rx="8" fill="#291e08" stroke="#d29922"/>
+  <text x="916" y="314" class="sans pill" fill="#e3b341">Fail-Closed</text>
+  <text x="916" y="334" class="mono code" fill="#e3b341">2/25 true</text>
+  <text x="916" y="352" class="sans time" fill="#e3b341">mq-barrier</text>
+  <text x="916" y="368" class="sans time" fill="#e3b341">root globals</text>
+  <text x="916" y="388" class="sans time" fill="#e3b341">Bazel fallback</text>
+</svg>

@@ -17,14 +17,15 @@ use bazel_delta::mq_impact::{
     ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
 };
 use bazel_delta::skr1::{
-    FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, Skr1Index, canonicalize_file_changes,
-    git_name_status, publish_baseline_skr1,
+    FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Index, canonicalize_file_changes, git_name_status,
+    publish_baseline_skr1, publish_baseline_tgr1, write_tgr1_atomic,
 };
 use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, try_diff_snapshots};
 use bazel_delta::tcb::{
     self, ChangeKind, DriftInput, LockChange, Skr1EvalRequest, Skr1RawOutcome, TargetFilter,
     eval_skr1_raw, full_rebuild_patterns, target_matches_filter,
 };
+use bazel_delta::tgr1::{TGR1_TARGET_IS_MANUAL, Tgr1EvalRequest, Tgr1Index};
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +55,14 @@ impl From<FormatArg> for SnapshotFormat {
             FormatArg::Json => SnapshotFormat::Json,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IndexFormatArg {
+    /// Collapsed target reverse graph (`TGR1` v1 — ~50x smaller, <2 ms lookup).
+    Tgr1,
+    /// Full action/DepSetOfFiles reverse index (`SKR1` v2 — legacy).
+    Skr1,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -383,6 +392,10 @@ enum Commands {
         #[arg(long = "bazel-arg", allow_hyphen_values = true)]
         bazel_args: Vec<String>,
 
+        /// Output reverse-index format (`tgr1` collapsed target graph or legacy `skr1`).
+        #[arg(long, value_enum, default_value_t = IndexFormatArg::Tgr1)]
+        format: IndexFormatArg,
+
         /// Zstd-compress the output (`rdeps.skr1.zst`).
         #[arg(long)]
         compress: bool,
@@ -407,10 +420,18 @@ enum Commands {
         gha: bool,
     },
 
-    /// Inspect metadata and statistics of a hash snapshot file.
+    /// Inspect metadata and statistics of a snapshot (`BDLT`) or reverse index (`TGR1`/`SKR1`).
     Inspect {
-        /// Snapshot file path.
+        /// Snapshot or reverse-index file path (or `.git/mq/cache` directory).
         snapshot: PathBuf,
+
+        /// Optional source file path to trace in a `TGR1` index (paired with `--explain-target`).
+        #[arg(long = "explain-file")]
+        explain_file: Option<String>,
+
+        /// Optional target label to trace in a `TGR1` index (paired with `--explain-file`).
+        #[arg(long = "explain-target")]
+        explain_target: Option<String>,
     },
 }
 
@@ -704,28 +725,30 @@ fn main() -> Result<()> {
                 };
 
                 for skr1_path in &auto_skr1_candidates {
-                    let Ok(skr1_idx) = Skr1Index::read_from_path(skr1_path) else {
+                    let Ok(rev_idx) = ReverseIndex::read_from_path(skr1_path) else {
                         continue;
                     };
                     // R2-#4 & R2-#13: Workspace-wide diff requires complete universe + target metadata.
-                    if (skr1_idx.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
+                    if !rev_idx.has_workspace_complete() {
                         info!(
                             skr1 = %skr1_path.display(),
-                            "SKR1 candidate lacks FEAT_WORKSPACE_COMPLETE; skipping"
+                            format = rev_idx.format_name(),
+                            "reverse index lacks FEAT_WORKSPACE_COMPLETE; skipping"
                         );
                         continue;
                     }
-                    if (skr1_idx.feature_flags & FEAT_TARGET_META) == 0 {
+                    if !rev_idx.has_target_meta() {
                         info!(
                             skr1 = %skr1_path.display(),
-                            "SKR1 candidate lacks FEAT_TARGET_META; skipping"
+                            format = rev_idx.format_name(),
+                            "reverse index lacks FEAT_TARGET_META; skipping"
                         );
                         continue;
                     }
-                    let drift_vec = if !skr1_idx.baseline_sha.is_empty()
-                        && skr1_idx.baseline_sha != base_sha
+                    let drift_vec = if !rev_idx.baseline_sha().is_empty()
+                        && rev_idx.baseline_sha() != base_sha
                     {
-                        match git_name_status(&workspace_path, &skr1_idx.baseline_sha, &base_sha)
+                        match git_name_status(&workspace_path, rev_idx.baseline_sha(), &base_sha)
                             .and_then(|dc| canonicalize_file_changes(&dc))
                         {
                             Ok(dc) => Some(dc),
@@ -733,7 +756,7 @@ fn main() -> Result<()> {
                                 info!(
                                     skr1 = %skr1_path.display(),
                                     error = %err,
-                                    "failed to compute SKR1 drift; refusing stale candidate"
+                                    "failed to compute reverse-index drift; refusing stale candidate"
                                 );
                                 None
                             }
@@ -753,21 +776,41 @@ fn main() -> Result<()> {
                             widened_actions: 0,
                         }
                     } else {
-                        let req = Skr1EvalRequest {
-                            baseline_sha: &skr1_idx.baseline_sha,
-                            base_sha: &base_sha,
-                            index_flags_hash: &skr1_idx.flags_hash,
-                            pr_flags_hash: pr_flags,
-                            require_flags_match: effective_flags_hash.is_some(),
-                            allow_stale_drift_widening: true,
-                            drift: drift_input,
-                            pr_changes: &canon_pr,
-                            lock: &lock_change,
-                            extra_full_globs: &extra_full_globs,
-                            include_suites: &include_suites,
-                            needs_exact_patterns,
-                        };
-                        eval_skr1_raw(&skr1_idx, &req)
+                        match &rev_idx {
+                            ReverseIndex::Tgr1(tgr1_idx) => {
+                                let req = Tgr1EvalRequest {
+                                    base_sha: &base_sha,
+                                    pr_flags_hash: pr_flags,
+                                    require_flags_match: effective_flags_hash.is_some(),
+                                    allow_stale_drift_widening: true,
+                                    drift: drift_input,
+                                    pr_changes: &canon_pr,
+                                    lock: &lock_change,
+                                    extra_full_globs: &extra_full_globs,
+                                    include_suites: &include_suites,
+                                    needs_exact_patterns,
+                                    base_sha_mq_mode: false,
+                                };
+                                tgr1_idx.eval_raw(&req)
+                            }
+                            ReverseIndex::Skr1(skr1_idx) => {
+                                let req = Skr1EvalRequest {
+                                    baseline_sha: &skr1_idx.baseline_sha,
+                                    base_sha: &base_sha,
+                                    index_flags_hash: &skr1_idx.flags_hash,
+                                    pr_flags_hash: pr_flags,
+                                    require_flags_match: effective_flags_hash.is_some(),
+                                    allow_stale_drift_widening: true,
+                                    drift: drift_input,
+                                    pr_changes: &canon_pr,
+                                    lock: &lock_change,
+                                    extra_full_globs: &extra_full_globs,
+                                    include_suites: &include_suites,
+                                    needs_exact_patterns,
+                                };
+                                eval_skr1_raw(skr1_idx, &req)
+                            }
+                        }
                     };
                     if let Skr1RawOutcome::Resolved {
                         raw_target_ids,
@@ -776,12 +819,19 @@ fn main() -> Result<()> {
                         ..
                     } = outcome
                     {
-                        let suite_members = skr1_idx.suite_member_tids(&include_suites);
-                        let allow_manual = |lbl: &str| {
-                            skr1_idx
+                        let suite_members: rustc_hash::FxHashSet<u32> = match &rev_idx {
+                            ReverseIndex::Tgr1(t) => t.expand_suites(&include_suites).into_iter().collect(),
+                            ReverseIndex::Skr1(s) => s.suite_member_tids(&include_suites),
+                        };
+                        let allow_manual = |lbl: &str| match &rev_idx {
+                            ReverseIndex::Tgr1(t) => t
                                 .label_to_target
                                 .get(lbl)
-                                .is_some_and(|tid| suite_members.contains(tid))
+                                .is_some_and(|tid| suite_members.contains(tid)),
+                            ReverseIndex::Skr1(s) => s
+                                .label_to_target
+                                .get(lbl)
+                                .is_some_and(|tid| suite_members.contains(tid)),
                         };
                         let tcb_filter = TargetFilter {
                             rule_classes: &rule_classes,
@@ -799,32 +849,48 @@ fn main() -> Result<()> {
                                 out.insert(w);
                             }
                             for tid in raw_target_ids {
-                                let t = &skr1_idx.targets[tid as usize];
-                                if !t.label.starts_with("//") {
+                                let (label, rc, is_manual, tags): (&str, &str, bool, &[String]) =
+                                    match &rev_idx {
+                                        ReverseIndex::Tgr1(idx) => {
+                                            let t = &idx.targets[tid as usize];
+                                            (
+                                                &t.label,
+                                                &t.rule_class,
+                                                (t.flags & TGR1_TARGET_IS_MANUAL) != 0,
+                                                &t.tags,
+                                            )
+                                        }
+                                        ReverseIndex::Skr1(idx) => {
+                                            let t = &idx.targets[tid as usize];
+                                            (
+                                                &t.label,
+                                                &t.rule_class,
+                                                (t.flags & bazel_delta::skr1::TARGET_IS_MANUAL) != 0,
+                                                &t.tags,
+                                            )
+                                        }
+                                    };
+                                if !label.starts_with("//") {
                                     continue;
                                 }
-                                if !include_manual
-                                    && (t.flags & bazel_delta::skr1::TARGET_IS_MANUAL) != 0
-                                    && !suite_members.contains(&tid)
-                                {
+                                if !include_manual && is_manual && !suite_members.contains(&tid) {
                                     continue;
                                 }
-                                if !target_matches_filter(&t.label, &t.rule_class, &t.tags, &tcb_filter) {
+                                if !target_matches_filter(label, rc, tags, &tcb_filter) {
                                     continue;
                                 }
-                                let clean_tags: Vec<String> = t
-                                    .tags
+                                let clean_tags: Vec<String> = tags
                                     .iter()
                                     .filter(|tag| !tag.starts_with("skr1:suite="))
                                     .cloned()
                                     .collect();
                                 if !clean_tags.is_empty() {
                                     target_tags_map.insert(
-                                        t.label.clone(),
+                                        label.to_owned(),
                                         serde_json::json!(clean_tags),
                                     );
                                 }
-                                out.insert(t.label.clone());
+                                out.insert(label.to_owned());
                             }
                             out.into_iter().collect()
                         };
@@ -834,8 +900,9 @@ fn main() -> Result<()> {
                         info!(
                             targets = impacted_targets.len(),
                             elapsed_us = t0.elapsed().as_micros(),
+                            format = rev_idx.format_name(),
                             skr1 = %skr1_path.display(),
-                            "resolved diff via SKR1 fast path (0 Bazel calls)"
+                            "resolved diff via reverse-index fast path (0 Bazel calls)"
                         );
                         if json {
                             let changed_files: Vec<String> =
@@ -1252,7 +1319,7 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()));
             let mut skr1_resp = None;
             for p in &skr1_candidates {
-                let Ok(idx) = Skr1Index::read_from_path(p) else {
+                let Ok(idx) = ReverseIndex::read_from_path(p) else {
                     continue;
                 };
                 match idx.evaluate_mq_batch(
@@ -1266,8 +1333,9 @@ fn main() -> Result<()> {
                         info!(
                             items = results.len(),
                             elapsed_us = t0.elapsed().as_micros(),
+                            format = idx.format_name(),
                             skr1 = %p.display(),
-                            "computed git-mq batch impact via SKR1 (0 Bazel calls)"
+                            "computed git-mq batch impact via reverse index (0 Bazel calls)"
                         );
                         skr1_resp = Some(ImpactResponse {
                             schema_version: 1,
@@ -1276,7 +1344,12 @@ fn main() -> Result<()> {
                         break;
                     }
                     Err(err) => {
-                        info!(skr1 = %p.display(), reason = %err, "SKR1 mq-impact candidate fell back");
+                        info!(
+                            skr1 = %p.display(),
+                            format = idx.format_name(),
+                            reason = %err,
+                            "reverse-index mq-impact candidate fell back"
+                        );
                     }
                 }
             }
@@ -1306,6 +1379,7 @@ fn main() -> Result<()> {
             with_declared_overlay,
             no_query_meta,
             bazel_args,
+            format,
             compress,
         } => {
             let t0 = Instant::now();
@@ -1377,28 +1451,59 @@ fn main() -> Result<()> {
             if is_workspace_complete_query(&query) {
                 skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
             }
-            if let Some(ref out_path) = output {
-                skr1.write_atomic(out_path, compress)?;
-                println!("{}", out_path.display());
+            match format {
+                IndexFormatArg::Tgr1 => {
+                    let tgr1 = Tgr1Index::from_skr1(&skr1);
+                    if let Some(ref out_path) = output {
+                        write_tgr1_atomic(&tgr1, out_path, compress)?;
+                        println!("{}", out_path.display());
+                    }
+                    if let Some(ref dir) = cache_dir {
+                        let published = publish_baseline_tgr1(dir, &branch, &tgr1, compress)?;
+                        println!("{}", published.display());
+                    }
+                    if output.is_none() && cache_dir.is_none() {
+                        let default_cache = discover_mq_cache_dir(&workspace_path)
+                            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
+                        let published =
+                            publish_baseline_tgr1(&default_cache, &branch, &tgr1, compress)?;
+                        println!("{}", published.display());
+                    }
+                    info!(
+                        targets = tgr1.targets.len(),
+                        rdeps_edges = tgr1.target_rdeps.edges.len(),
+                        files = tgr1.file_paths.len(),
+                        ext_repos = tgr1.ext_repo_names.len(),
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "indexed TGR1 collapsed target baseline"
+                    );
+                }
+                IndexFormatArg::Skr1 => {
+                    if let Some(ref out_path) = output {
+                        skr1.write_atomic(out_path, compress)?;
+                        println!("{}", out_path.display());
+                    }
+                    if let Some(ref dir) = cache_dir {
+                        let published = publish_baseline_skr1(dir, &branch, &skr1, compress)?;
+                        println!("{}", published.display());
+                    }
+                    if output.is_none() && cache_dir.is_none() {
+                        let default_cache = discover_mq_cache_dir(&workspace_path)
+                            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
+                        let published =
+                            publish_baseline_skr1(&default_cache, &branch, &skr1, compress)?;
+                        println!("{}", published.display());
+                    }
+                    info!(
+                        targets = skr1.targets.len(),
+                        actions = skr1.actions.len(),
+                        artifacts = skr1.artifacts.len(),
+                        ext_repos = skr1.ext_repo_names.len(),
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "indexed SKR1 baseline"
+                    );
+                }
             }
-            if let Some(ref dir) = cache_dir {
-                let published = publish_baseline_skr1(dir, &branch, &skr1, compress)?;
-                println!("{}", published.display());
-            }
-            if output.is_none() && cache_dir.is_none() {
-                let default_cache = discover_mq_cache_dir(&workspace_path)
-                    .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
-                let published = publish_baseline_skr1(&default_cache, &branch, &skr1, compress)?;
-                println!("{}", published.display());
-            }
-            info!(
-                targets = skr1.targets.len(),
-                actions = skr1.actions.len(),
-                artifacts = skr1.artifacts.len(),
-                ext_repos = skr1.ext_repo_names.len(),
-                elapsed_ms = t0.elapsed().as_millis(),
-                "indexed SKR1 baseline"
-            );
         }
 
         Commands::CacheKey {
@@ -1433,16 +1538,54 @@ fn main() -> Result<()> {
             println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
         }
 
-        Commands::Inspect { snapshot } => {
-            let snap = Snapshot::read_from_path(&snapshot)?;
-            let rules = snap
-                .entries
-                .iter()
-                .filter(|e| e.kind == TargetKind::Rule)
-                .count();
-            println!("Snapshot: {}", snapshot.display());
-            println!("Total targets: {}", snap.entries.len());
-            println!("Rule targets:  {rules}");
+        Commands::Inspect {
+            snapshot,
+            explain_file,
+            explain_target,
+        } => {
+            if let Ok(rev) = ReverseIndex::read_from_path(&snapshot) {
+                match rev {
+                    ReverseIndex::Tgr1(t) => {
+                        println!("Reverse Index: {} (TGR1 v1)", snapshot.display());
+                        println!("Baseline SHA:  {}", t.baseline_sha);
+                        println!("Flags hash:    {}", t.flags_hash);
+                        println!("Features:      0x{:02x}", t.feature_flags);
+                        println!("Packages:      {}", t.packages.len());
+                        println!("Targets:       {}", t.targets.len());
+                        println!("Target edges:  {}", t.target_rdeps.edges.len());
+                        println!("Pruned edges:  {}", t.pruned_rdeps.edges.len());
+                        println!("Files:         {}", t.file_paths.len());
+                        println!("FileDeps:      {}", t.file_dep_paths.len());
+                        println!("DirDeps:       {}", t.dir_paths.len());
+                        println!("ExtRepos:      {}", t.ext_repo_names.len());
+                        if let (Some(f), Some(tgt)) = (explain_file.as_deref(), explain_target.as_deref()) {
+                            match t.explain_path(f, tgt) {
+                                Some(chain) => println!("Explain:       {}", chain.join(" -> ")),
+                                None => println!("Explain:       no collapsed path from `{f}` to `{tgt}`"),
+                            }
+                        }
+                    }
+                    ReverseIndex::Skr1(s) => {
+                        println!("Reverse Index: {} (SKR1 v2)", snapshot.display());
+                        println!("Baseline SHA:  {}", s.baseline_sha);
+                        println!("Flags hash:    {}", s.flags_hash);
+                        println!("Features:      0x{:02x}", s.feature_flags);
+                        println!("Targets:       {}", s.targets.len());
+                        println!("Actions:       {}", s.actions.len());
+                        println!("Artifacts:     {}", s.artifacts.len());
+                    }
+                }
+            } else {
+                let snap = Snapshot::read_from_path(&snapshot)?;
+                let rules = snap
+                    .entries
+                    .iter()
+                    .filter(|e| e.kind == TargetKind::Rule)
+                    .count();
+                println!("Snapshot: {}", snapshot.display());
+                println!("Total targets: {}", snap.entries.len());
+                println!("Rule targets:  {rules}");
+            }
         }
     }
 

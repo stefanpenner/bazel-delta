@@ -17,3 +17,4 @@ pub mod proto;
 pub mod skr1;
 pub mod snapshot;
 pub mod tcb;
+pub mod tgr1;

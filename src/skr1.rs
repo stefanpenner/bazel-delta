@@ -30,11 +30,18 @@ use crate::aquery::{FileChange, FileChangeKind, InvertedActionIndex};
 use crate::bazel::discover_default_seeds;
 use crate::bzlmod::BzlmodDigests;
 use crate::graph::{BuildGraph, TargetKind};
-use crate::mq_impact::{BarrierClass, ImpactChange, ItemImpact, MqImpactConfig};
+use crate::mq_impact::{BarrierClass, ImpactChange, ImpactMode, ItemImpact, MqImpactConfig};
 use crate::tcb::{
     self, CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
     Skr1EvalRequest, Skr1FactView, Skr1RawOutcome, TargetFilter, classify_mq_item, eval_skr1_raw,
     precheck_mq_path, target_matches_filter, validate_mq_item_paths,
+};
+
+use crate::tgr1::{
+    TGR1_FEAT_FILE_DEPS, TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE, TGR1_MAGIC,
+    TGR1_TARGET_IS_MANUAL, TGR1_TARGET_IS_MQ_ALWAYS_VERIFY, TGR1_TARGET_IS_MQ_BARRIER,
+    TGR1_TARGET_IS_MQ_IGNORE_AFFECTED, TGR1_TARGET_IS_TEST, TGR1_TARGET_IS_TEST_SUITE,
+    TGR1_VERSION, Tgr1EvalRequest, Tgr1Index,
 };
 
 pub const SKR1_MAGIC: &[u8; 4] = b"SKR1";
@@ -2276,20 +2283,20 @@ pub fn resolve_skr1_path(path: &Path) -> Result<PathBuf> {
         return Ok(path.to_path_buf());
     }
     if path.is_dir() {
-        // 1. Direct `<baseline_dir>/rdeps.skr1`
-        for name in ["rdeps.skr1", "rdeps.skr1.zst"] {
+        // 1. Direct `<baseline_dir>/rdeps.{tgr1,skr1}`
+        for name in ["rdeps.tgr1", "rdeps.tgr1.zst", "rdeps.skr1", "rdeps.skr1.zst"] {
             let cand = path.join(name);
             if cand.is_file() {
                 return Ok(cand);
             }
         }
-        // 2. Unified `.git/mq/cache/baselines/latest/<key>/rdeps.skr1`
+        // 2. Unified `.git/mq/cache/baselines/latest/<key>/rdeps.{tgr1,skr1}`
         let latest_dir = path.join("baselines").join("latest");
         if latest_dir.is_dir() {
             let mut best: Option<(SystemTime, PathBuf)> = None;
             for entry in fs::read_dir(&latest_dir)? {
                 let entry = entry?;
-                for name in ["rdeps.skr1", "rdeps.skr1.zst"] {
+                for name in ["rdeps.tgr1", "rdeps.tgr1.zst", "rdeps.skr1", "rdeps.skr1.zst"] {
                     let cand = entry.path().join(name);
                     if cand.is_file() {
                         let mtime = fs::metadata(&cand)
@@ -2399,6 +2406,504 @@ pub fn publish_baseline_skr1(
     fs::rename(&tmp_link, &link_path)?;
 
     Ok(final_dir.join(filename))
+}
+
+/// Unified reverse-index loader supporting both collapsed `TGR1` v1 (preferred, ~50x smaller)
+/// and legacy `SKR1` v2, auto-detected by magic bytes (`TGR1` vs `SKR1`, raw or zstd).
+#[derive(Debug, Clone)]
+pub enum ReverseIndex {
+    Tgr1(Tgr1Index),
+    Skr1(Skr1Index),
+}
+
+impl ReverseIndex {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        let mut head = [0u8; 4];
+        let magic: &[u8] = if raw.len() >= 4 && raw[..4] == ZSTD_MAGIC {
+            let mut dec = zstd::Decoder::new(raw).context("failed to init zstd decoder")?;
+            let n = dec.read(&mut head).context("failed to peek zstd magic")?;
+            &head[..n]
+        } else if raw.len() >= 4 {
+            &raw[..4]
+        } else {
+            bail!("reverse index truncated ({} bytes)", raw.len());
+        };
+        if magic == TGR1_MAGIC {
+            Ok(Self::Tgr1(Tgr1Index::from_bytes(raw)?))
+        } else if magic == SKR1_MAGIC {
+            Ok(Self::Skr1(Skr1Index::from_bytes(raw)?))
+        } else {
+            bail!("unrecognized reverse index magic: {magic:?}");
+        }
+    }
+
+    pub fn read_from_path(path: &Path) -> Result<Self> {
+        let resolved = resolve_skr1_path(path)?;
+        let bytes = fs::read(&resolved)
+            .with_context(|| format!("failed to read reverse index at {}", resolved.display()))?;
+        Self::from_bytes(&bytes)
+            .with_context(|| format!("failed to decode reverse index at {}", resolved.display()))
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self {
+            Self::Tgr1(_) => "TGR1",
+            Self::Skr1(_) => "SKR1",
+        }
+    }
+
+    pub fn baseline_sha(&self) -> &str {
+        match self {
+            Self::Tgr1(i) => &i.baseline_sha,
+            Self::Skr1(i) => &i.baseline_sha,
+        }
+    }
+
+    pub fn flags_hash(&self) -> &str {
+        match self {
+            Self::Tgr1(i) => &i.flags_hash,
+            Self::Skr1(i) => &i.flags_hash,
+        }
+    }
+
+    pub fn has_workspace_complete(&self) -> bool {
+        match self {
+            Self::Tgr1(i) => (i.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) != 0,
+            Self::Skr1(i) => (i.feature_flags & FEAT_WORKSPACE_COMPLETE) != 0,
+        }
+    }
+
+    pub fn has_target_meta(&self) -> bool {
+        match self {
+            Self::Tgr1(i) => (i.feature_flags & TGR1_FEAT_TARGET_META) != 0,
+            Self::Skr1(i) => (i.feature_flags & FEAT_TARGET_META) != 0,
+        }
+    }
+
+    pub fn evaluate_mq_batch(
+        &self,
+        workspace: &Path,
+        base_sha: &str,
+        cfg: &MqImpactConfig,
+        changes: &[ImpactChange],
+        expected_flags_hash: Option<&str>,
+    ) -> Result<BTreeMap<String, ItemImpact>> {
+        match self {
+            Self::Tgr1(idx) => {
+                evaluate_mq_batch_tgr1(idx, workspace, base_sha, cfg, changes, expected_flags_hash)
+            }
+            Self::Skr1(idx) => {
+                idx.evaluate_mq_batch(workspace, base_sha, cfg, changes, expected_flags_hash)
+            }
+        }
+    }
+}
+
+/// Writes a `Tgr1Index` atomically to `path` (compressing with zstd iff `compress` or `.zst`).
+pub fn write_tgr1_atomic(index: &Tgr1Index, path: &Path, compress: bool) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = index.to_bytes();
+    let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tgr1.tmp.{}.{seq}", std::process::id()));
+    {
+        let file = File::create(&tmp)?;
+        let mut w = BufWriter::new(file);
+        if use_zst {
+            let mut enc = zstd::Encoder::new(&mut w, 3)?;
+            enc.write_all(&bytes)?;
+            enc.finish()?;
+        } else {
+            w.write_all(&bytes)?;
+        }
+        w.flush()?;
+        w.get_ref().sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Publishes a `TGR1` baseline (`rdeps.skr1` carrying `TGR1` magic + `manifest.json`) atomically
+/// into `.git/mq/cache/baselines/<id>/` and flips `baselines/latest/<branch>-<flags>`.
+pub fn publish_baseline_tgr1(
+    cache_root: &Path,
+    branch: &str,
+    index: &Tgr1Index,
+    compress: bool,
+) -> Result<PathBuf> {
+    let baselines_dir = cache_root.join("baselines");
+    let latest_dir = baselines_dir.join("latest");
+    let tmp_dir = cache_root.join("tmp");
+    fs::create_dir_all(&baselines_dir)?;
+    fs::create_dir_all(&latest_dir)?;
+    fs::create_dir_all(&tmp_dir)?;
+
+    let safe_flags = if index.flags_hash.is_empty() {
+        "default".to_string()
+    } else {
+        index
+            .flags_hash
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(16)
+            .collect()
+    };
+    let short_sha: String = index.baseline_sha.chars().take(12).collect();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let manifest_id = format!(
+        "{}-{}-{}-{}-{}",
+        if short_sha.is_empty() {
+            "head"
+        } else {
+            &short_sha
+        },
+        safe_flags,
+        index.created_at_secs,
+        std::process::id(),
+        seq,
+    );
+
+    let stage_dir = tmp_dir.join(format!("{manifest_id}.stage"));
+    fs::create_dir_all(&stage_dir)?;
+    let filename = if compress {
+        "rdeps.skr1.zst"
+    } else {
+        "rdeps.skr1"
+    };
+    let staged = stage_dir.join(filename);
+    write_tgr1_atomic(index, &staged, compress)?;
+
+    let manifest = serde_json::json!({
+        "format": "TGR1",
+        "version": TGR1_VERSION,
+        "manifest_id": manifest_id,
+        "branch": branch,
+        "baseline_sha": index.baseline_sha,
+        "flags_hash": index.flags_hash,
+        "created_at_secs": index.created_at_secs,
+        "rdeps_file": filename,
+        "targets": index.targets.len(),
+        "edges": index.target_rdeps.edges.len(),
+        "files": index.file_paths.len(),
+        "packages": index.packages.len(),
+    });
+    {
+        let mut mf = File::create(stage_dir.join("manifest.json"))?;
+        mf.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        mf.sync_all()?;
+    }
+
+    let final_dir = baselines_dir.join(&manifest_id);
+    fs::rename(&stage_dir, &final_dir)?;
+
+    let safe_branch: String = branch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let latest_link = latest_dir.join(format!("{safe_branch}-{safe_flags}"));
+    let tmp_link = latest_dir.join(format!(".link.{}.{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp_link);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(Path::new("..").join(&manifest_id), &tmp_link)?;
+        fs::rename(&tmp_link, &latest_link)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_dir_all(&latest_link);
+        fs::create_dir_all(&latest_link)?;
+        fs::copy(final_dir.join(filename), latest_link.join(filename))?;
+        fs::copy(final_dir.join("manifest.json"), latest_link.join("manifest.json"))?;
+    }
+    Ok(final_dir.join(filename))
+}
+
+/// Evaluates a `git-mq` batch of candidate items in `< 2 ms` using `TGR1`.
+/// Enforces P0-7 (transitive barrier suites), P0-8 (non-modify BUILD barriers), P0-9 (`.bzl`
+/// barriers when unindexed/missing FileDeps), and I5 (`base_sha_mq_mode` concrete seeding).
+pub fn evaluate_mq_batch_tgr1(
+    idx: &Tgr1Index,
+    workspace: &Path,
+    base_sha: &str,
+    cfg: &MqImpactConfig,
+    changes: &[ImpactChange],
+    expected_flags_hash: Option<&str>,
+) -> Result<BTreeMap<String, ItemImpact>> {
+    if (idx.feature_flags & TGR1_FEAT_TARGET_META) == 0 {
+        bail!("TGR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
+    }
+    if (idx.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
+        bail!("TGR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel for mq-impact");
+    }
+    let mut seen_ids = HashSet::with_capacity(changes.len());
+    for item in changes {
+        if !seen_ids.insert(item.id.as_str()) {
+            bail!("duplicate item id `{}` in mq-impact batch", item.id);
+        }
+    }
+
+    let module_paths = crate::mq_impact::extract_module_bazel_paths(workspace);
+    let extra_globals: Vec<String> = discover_default_seeds(workspace)
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    let always_verify: BTreeSet<String> = idx
+        .targets
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
+        .map(|t| t.label.clone())
+        .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
+    let ignore_affected: HashSet<String> = idx
+        .targets
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
+        .map(|t| t.label.clone())
+        .chain(always_verify.iter().cloned())
+        .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
+
+    if idx.baseline_sha.is_empty()
+        || base_sha.is_empty()
+        || idx.baseline_sha == "HEAD"
+        || base_sha == "HEAD"
+    {
+        bail!("unauthenticated baseline_sha or base_sha for TGR1 mq-impact");
+    }
+    let canon_drift = if idx.baseline_sha != base_sha {
+        let raw_drift = git_name_status(workspace, &idx.baseline_sha, base_sha).with_context(|| {
+            format!(
+                "failed to compute drift {}..{base_sha}; refusing stale TGR1",
+                idx.baseline_sha
+            )
+        })?;
+        canonicalize_file_changes(&raw_drift)?
+    } else {
+        Vec::new()
+    };
+
+    let explicit_suites: Vec<String> = cfg
+        .universe
+        .iter()
+        .map(|u| u.trim())
+        .filter(|u| {
+            u.starts_with("//")
+                && *u != "//..."
+                && *u != "//...:*"
+                && !u.ends_with("/...")
+                && !u.ends_with(":all")
+                && !u.ends_with(":*")
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    for suite in &explicit_suites {
+        if !idx.has_suite(suite) {
+            bail!("requested universe suite {suite} is not indexed in TGR1");
+        }
+    }
+    let suite_members = idx.expand_suites(&explicit_suites);
+    let pr_flags = expected_flags_hash.unwrap_or("");
+    let no_lock = LockChange::Unchanged;
+    let has_file_deps = (idx.feature_flags & TGR1_FEAT_FILE_DEPS) != 0;
+
+    let mut results = BTreeMap::new();
+    for item in changes {
+        let raw_fcs: Vec<(String, String)> = item
+            .file_changes
+            .iter()
+            .map(|fc| (fc.status.clone(), fc.path.clone()))
+            .collect();
+        let (canon_paths, explicit_fcs) = match validate_mq_item_paths(&item.paths, &raw_fcs) {
+            Ok(pair) => pair,
+            Err(err) => {
+                results.insert(
+                    item.id.clone(),
+                    ItemImpact::barrier_with(BarrierClass::Untracked, err.to_string()),
+                );
+                continue;
+            }
+        };
+        let all_paths: Vec<&str> = if !explicit_fcs.is_empty() {
+            explicit_fcs.iter().map(|c| c.path.as_str()).collect()
+        } else {
+            canon_paths.iter().map(CanonicalPath::as_str).collect()
+        };
+        if all_paths.is_empty() {
+            results.insert(
+                item.id.clone(),
+                ItemImpact {
+                    mode: ImpactMode::Scoped,
+                    barrier_class: BarrierClass::None,
+                    reason: None,
+                    affected: Vec::new(),
+                    verify: always_verify.iter().cloned().collect(),
+                },
+            );
+            continue;
+        }
+
+        let known_pkg = |pkg: &str| idx.pkg_id(pkg).is_some();
+        let mut precheck_hit = None;
+        for &norm in &all_paths {
+            if let Some(hit) =
+                precheck_mq_path(norm, &extra_globals, &cfg.barrier_paths, &module_paths, known_pkg)
+            {
+                precheck_hit = Some(hit);
+                break;
+            }
+            // P0-9: Barrier `.bzl` when FileDeps is absent or the `.bzl` isn't indexed.
+            if tcb::is_bzl_file(norm)
+                && (!has_file_deps
+                    || idx
+                        .file_dep_paths
+                        .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                        .is_err())
+            {
+                precheck_hit = Some((
+                    BarrierClass::Structural,
+                    format!("unindexed or uncovered .bzl changed: {norm}"),
+                ));
+                break;
+            }
+            if !tcb::is_build_file(norm)
+                && !tcb::is_bzl_file(norm)
+                && idx
+                    .file_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_err()
+                && idx
+                    .file_dep_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_err()
+            {
+                let in_nonroot_pkg = idx
+                    .containing_pkg_id(norm)
+                    .is_some_and(|pid| !idx.packages[pid as usize].is_empty());
+                if !in_nonroot_pkg {
+                    precheck_hit = Some((
+                        BarrierClass::Untracked,
+                        format!("path outside Bazel targets: {norm}"),
+                    ));
+                    break;
+                }
+            }
+        }
+        // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
+        if precheck_hit.is_none() {
+            for ch in &explicit_fcs {
+                if tcb::is_build_file(ch.path.as_str()) && ch.kind != ChangeKind::Modified {
+                    precheck_hit = Some((
+                        BarrierClass::Structural,
+                        format!("package boundary BUILD {:?}: {}", ch.kind, ch.path.as_str()),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some((class, reason)) = precheck_hit {
+            results.insert(item.id.clone(), ItemImpact::barrier_with(class, reason));
+            continue;
+        }
+
+        let file_changes: Vec<CanonicalChange> = if !explicit_fcs.is_empty() {
+            explicit_fcs
+        } else {
+            let mut fcs = Vec::with_capacity(canon_paths.len());
+            for cp in &canon_paths {
+                let norm = cp.as_str();
+                let in_index = idx
+                    .file_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_ok()
+                    || idx
+                        .file_dep_paths
+                        .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                        .is_ok();
+                let exists_at_base = workspace.join(norm).exists();
+                if !in_index {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Added,
+                        path: cp.clone(),
+                    });
+                } else if !exists_at_base {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Deleted,
+                        path: cp.clone(),
+                    });
+                } else {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Modified,
+                        path: cp.clone(),
+                    });
+                    if idx.is_in_listed_dir(norm) {
+                        fcs.push(CanonicalChange {
+                            kind: ChangeKind::Deleted,
+                            path: cp.clone(),
+                        });
+                    }
+                }
+            }
+            fcs
+        };
+
+        let req = Tgr1EvalRequest {
+            base_sha,
+            pr_flags_hash: pr_flags,
+            require_flags_match: expected_flags_hash.is_some(),
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&canon_drift),
+            pr_changes: &file_changes,
+            lock: &no_lock,
+            extra_full_globs: &extra_globals,
+            include_suites: &explicit_suites,
+            needs_exact_patterns: false,
+            base_sha_mq_mode: true,
+        };
+
+        match idx.eval_raw(&req) {
+            Skr1RawOutcome::Fallback(reason) => {
+                bail!("TGR1 fallback for item {}: {reason}", item.id);
+            }
+            Skr1RawOutcome::Resolved {
+                raw_target_ids,
+                wildcards,
+                full_rebuild,
+                ..
+            } => {
+                let reached = raw_target_ids.into_iter().map(|tid| {
+                    let t = &idx.targets[tid as usize];
+                    let is_suite = (t.flags & TGR1_TARGET_IS_TEST_SUITE) != 0
+                        || t.rule_class == "test_suite";
+                    MqTargetMeta {
+                        label: &t.label,
+                        rule_class: &t.rule_class,
+                        is_test: (t.flags & TGR1_TARGET_IS_TEST) != 0,
+                        is_manual: (t.flags & TGR1_TARGET_IS_MANUAL) != 0,
+                        is_suite,
+                        is_mq_barrier: (t.flags & TGR1_TARGET_IS_MQ_BARRIER) != 0,
+                        is_mq_always_verify: (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0,
+                        is_mq_ignore_affected: (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0,
+                        in_explicit_suite: suite_members.contains(&tid),
+                    }
+                });
+                let impact = classify_mq_item(
+                    None,
+                    full_rebuild,
+                    reached,
+                    &wildcards,
+                    &always_verify,
+                    &ignore_affected,
+                );
+                results.insert(item.id.clone(), impact);
+            }
+        }
+    }
+    Ok(results)
 }
 
 /// Runs `git -c core.quotePath=false diff --name-status --no-renames --relative -z <base>..<head>`
@@ -2717,7 +3222,7 @@ fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
-fn crc32_ieee_two_part(head: &[u8], body: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee_two_part(head: &[u8], body: &[u8]) -> u32 {
     let c = crc32_ieee_update(0xFFFF_FFFFu32, head);
     !crc32_ieee_update(c, body)
 }
