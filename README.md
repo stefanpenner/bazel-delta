@@ -185,6 +185,7 @@ cargo bench --bench graph_bench -- --sample-size 20
 
 ## Prior Art & Credits
 
+- [@rbosetti](https://github.com/rbosetti) — for the inverted action-cache reverse index idea that powers `bazel-delta`'s zero-Bazel `SKR1` / `TGR1` path.
 - [bazel-diff](https://github.com/Tinder/bazel-diff) — decoupled target-hash snapshots and Merkle-DAG diffing.
 - [target-determinator](https://github.com/bazel-contrib/target-determinator) — `cquery`-based configured target selection and Bazel edge-case rigor.
 - Git `DIRC` index & LevelDB/RocksDB SSTables — sorted, stat-keyed `BDLT` / `BDLC` binary formats.
