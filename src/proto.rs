@@ -1,8 +1,9 @@
-//! Streaming protobuf decoder for Bazel's `blaze_query.Target` messages
-//! produced by `bazel query --output=streamed_proto`.
+//! Streaming protobuf decoder for Bazel's `blaze_query.Target` and `analysis.CqueryResult`
+//! messages produced by `bazel query/cquery --output=streamed_proto`.
 //!
-//! Field numbers match Bazel's official `src/main/protobuf/build.proto`
-//! (compatible with Bazel 7, 8, and 9).
+//! Every struct tag, wire type, modifier, and discriminator enum is mechanically locked
+//! against the vendored upstream Bazel schemas in `proto/build.proto` and
+//! `proto/analysis_v2.proto` by `tests/proto_schema_lock.rs` (compatible with Bazel 7, 8, and 9).
 
 use std::io::{self, BufRead};
 
@@ -26,12 +27,101 @@ pub struct Target {
     pub environment_group: Option<EnvironmentGroup>,
 }
 
+/// Typed enums matching `blaze_query.Target` in `proto/build.proto`.
+pub mod target {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Discriminator {
+        Rule = 1,
+        SourceFile = 2,
+        GeneratedFile = 3,
+        PackageGroup = 4,
+        EnvironmentGroup = 5,
+    }
+}
+
 pub mod target_type {
-    pub const RULE: i32 = 1;
-    pub const SOURCE_FILE: i32 = 2;
-    pub const GENERATED_FILE: i32 = 3;
-    pub const PACKAGE_GROUP: i32 = 4;
-    pub const ENVIRONMENT_GROUP: i32 = 5;
+    use super::target::Discriminator;
+
+    pub const RULE: i32 = Discriminator::Rule as i32;
+    pub const SOURCE_FILE: i32 = Discriminator::SourceFile as i32;
+    pub const GENERATED_FILE: i32 = Discriminator::GeneratedFile as i32;
+    pub const PACKAGE_GROUP: i32 = Discriminator::PackageGroup as i32;
+    pub const ENVIRONMENT_GROUP: i32 = Discriminator::EnvironmentGroup as i32;
+}
+
+/// Typed enums matching `blaze_query.Attribute` in `proto/build.proto`.
+pub mod attribute {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Discriminator {
+        Integer = 1,
+        String = 2,
+        Label = 3,
+        Output = 4,
+        StringList = 5,
+        LabelList = 6,
+        OutputList = 7,
+        DistributionSet = 8,
+        License = 9,
+        StringDict = 10,
+        FilesetEntryList = 11,
+        LabelListDict = 12,
+        StringListDict = 13,
+        Boolean = 14,
+        Tristate = 15,
+        IntegerList = 16,
+        DeprecatedStringDictUnary = 17,
+        Unknown = 18,
+        LabelDictUnary = 19,
+        SelectorList = 20,
+        LabelKeyedStringDict = 21,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Tristate {
+        No = 0,
+        Yes = 1,
+        Auto = 2,
+    }
+}
+
+/// Integer constants matching `blaze_query.Attribute.Discriminator` in `proto/build.proto`.
+pub mod attribute_discriminator {
+    use super::attribute::Discriminator;
+
+    pub const INTEGER: i32 = Discriminator::Integer as i32;
+    pub const STRING: i32 = Discriminator::String as i32;
+    pub const LABEL: i32 = Discriminator::Label as i32;
+    pub const OUTPUT: i32 = Discriminator::Output as i32;
+    pub const STRING_LIST: i32 = Discriminator::StringList as i32;
+    pub const LABEL_LIST: i32 = Discriminator::LabelList as i32;
+    pub const OUTPUT_LIST: i32 = Discriminator::OutputList as i32;
+    pub const DISTRIBUTION_SET: i32 = Discriminator::DistributionSet as i32;
+    pub const LICENSE: i32 = Discriminator::License as i32;
+    pub const STRING_DICT: i32 = Discriminator::StringDict as i32;
+    pub const FILESET_ENTRY_LIST: i32 = Discriminator::FilesetEntryList as i32;
+    pub const LABEL_LIST_DICT: i32 = Discriminator::LabelListDict as i32;
+    pub const STRING_LIST_DICT: i32 = Discriminator::StringListDict as i32;
+    pub const BOOLEAN: i32 = Discriminator::Boolean as i32;
+    pub const TRISTATE: i32 = Discriminator::Tristate as i32;
+    pub const INTEGER_LIST: i32 = Discriminator::IntegerList as i32;
+    pub const DEPRECATED_STRING_DICT_UNARY: i32 = Discriminator::DeprecatedStringDictUnary as i32;
+    pub const UNKNOWN: i32 = Discriminator::Unknown as i32;
+    pub const LABEL_DICT_UNARY: i32 = Discriminator::LabelDictUnary as i32;
+    pub const SELECTOR_LIST: i32 = Discriminator::SelectorList as i32;
+    pub const LABEL_KEYED_STRING_DICT: i32 = Discriminator::LabelKeyedStringDict as i32;
+}
+
+/// Typed enums matching `blaze_query.FilesetEntry` in `proto/build.proto`.
+pub mod fileset_entry {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+    #[repr(i32)]
+    pub enum SymlinkBehavior {
+        Copy = 1,
+        Dereference = 2,
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -110,6 +200,15 @@ pub struct Attribute {
     pub label_keyed_string_dict_value: Vec<LabelKeyedStringDictEntry>,
     #[prost(bool, optional, tag = "20")]
     pub nodep: Option<bool>,
+}
+
+impl Attribute {
+    /// Returns the typed `blaze_query.Attribute.Discriminator` variant when `self.r#type`
+    /// matches a known `proto/build.proto` discriminator.
+    pub fn discriminator(&self) -> Option<attribute::Discriminator> {
+        self.r#type
+            .and_then(|raw| attribute::Discriminator::try_from(raw).ok())
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -295,19 +394,12 @@ pub struct ConfiguredTarget {
     #[prost(message, optional, tag = "1")]
     pub target: Option<Target>,
     #[prost(message, optional, tag = "2")]
-    pub configuration: Option<TargetConfiguration>,
+    pub configuration: Option<Configuration>,
     #[prost(uint32, optional, tag = "3")]
     pub configuration_id: Option<u32>,
 }
 
-/// Legacy inline `analysis.Configuration` on `ConfiguredTarget.configuration`.
-#[derive(Clone, PartialEq, Message)]
-pub struct TargetConfiguration {
-    #[prost(string, optional, tag = "1")]
-    pub checksum: Option<String>,
-}
-
-/// `analysis.Configuration` in `CqueryResult.configurations`.
+/// `analysis.Configuration` in `CqueryResult.configurations` (and deprecated inline `ConfiguredTarget.configuration`).
 #[derive(Clone, PartialEq, Message)]
 pub struct Configuration {
     #[prost(uint32, optional, tag = "1")]

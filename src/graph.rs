@@ -19,7 +19,7 @@ use crate::intern::{StringInterner, Sym};
 use crate::label::{normalize_label, parse_label, path_from_location};
 use crate::proto::{
     Attribute, Configuration, CqueryResult, Rule, StreamedCqueryReader, StreamedProtoReader,
-    Target, target_type,
+    Target, attribute::Discriminator as AttributeDiscriminator, target_type,
 };
 
 /// Compact 32-bit node index into `BuildGraph::nodes`.
@@ -184,14 +184,15 @@ impl BuildGraph {
         // Resolve all configuration references AFTER ingesting every Configuration frame so
         // forward-referenced `configuration_id`s are never dropped.
         for ct in pending_targets {
-            let cfg_ref = ct.configuration_id.and_then(|id| configs.get(&id));
-            let fallback_checksum =
-                ct.configuration.as_ref().and_then(|c| c.checksum.as_deref());
+            let cfg_ref = ct
+                .configuration_id
+                .and_then(|id| configs.get(&id))
+                .or(ct.configuration.as_ref());
             if let Some(target) = ct.target {
                 graph.ingest_configured_target_with_configs(
                     target,
                     cfg_ref,
-                    fallback_checksum,
+                    None,
                     Some(&configs),
                     workspace_root,
                 );
@@ -633,27 +634,35 @@ impl BuildGraph {
                 }
             }
             for attr in &rule.attribute {
-                match attr.r#type.unwrap_or(0) {
-                    // Official Bazel `build.proto` Attribute.Discriminator enum values:
-                    // LABEL = 3, LABEL_LIST = 6, LABEL_LIST_DICT = 12,
-                    // LABEL_DICT_UNARY = 19, LABEL_KEYED_STRING_DICT = 21
-                    3 => {
-                        if let Some(lbl) = attr.string_value.as_deref() {
-                            if lbl.starts_with("//") || lbl.starts_with('@') {
-                                let dep_id = self.get_or_create_node(lbl);
-                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
-                                cfg_edges.push((norm_lbl, String::new()));
-                                if dep_id != id {
-                                    dep_ids.push(dep_id);
-                                }
+                let Some(disc) = attr.discriminator() else {
+                    continue;
+                };
+                // Exhaustive match over `blaze_query.Attribute.Discriminator` from
+                // `proto/build.proto` so no label-bearing attribute type can be missed.
+                match disc {
+                    AttributeDiscriminator::Label => {
+                        if let Some(lbl) = attr.string_value.as_deref()
+                            && (lbl.starts_with("//") || lbl.starts_with('@'))
+                        {
+                            let dep_id = self.get_or_create_node(lbl);
+                            let norm_lbl = self
+                                .interner
+                                .resolve(self.nodes[dep_id.0 as usize].label)
+                                .to_owned();
+                            cfg_edges.push((norm_lbl, String::new()));
+                            if dep_id != id {
+                                dep_ids.push(dep_id);
                             }
                         }
                     }
-                    6 => {
+                    AttributeDiscriminator::LabelList => {
                         for lbl in &attr.string_list_value {
                             if lbl.starts_with("//") || lbl.starts_with('@') {
                                 let dep_id = self.get_or_create_node(lbl);
-                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                let norm_lbl = self
+                                    .interner
+                                    .resolve(self.nodes[dep_id.0 as usize].label)
+                                    .to_owned();
                                 cfg_edges.push((norm_lbl, String::new()));
                                 if dep_id != id {
                                     dep_ids.push(dep_id);
@@ -661,12 +670,15 @@ impl BuildGraph {
                             }
                         }
                     }
-                    12 => {
+                    AttributeDiscriminator::LabelListDict => {
                         for e in &attr.label_list_dict_value {
                             for lbl in &e.value {
                                 if lbl.starts_with("//") || lbl.starts_with('@') {
                                     let dep_id = self.get_or_create_node(lbl);
-                                    let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                    let norm_lbl = self
+                                        .interner
+                                        .resolve(self.nodes[dep_id.0 as usize].label)
+                                        .to_owned();
                                     cfg_edges.push((norm_lbl, String::new()));
                                     if dep_id != id {
                                         dep_ids.push(dep_id);
@@ -675,13 +687,16 @@ impl BuildGraph {
                             }
                         }
                     }
-                    19 => {
+                    AttributeDiscriminator::LabelDictUnary => {
                         for e in &attr.label_dict_unary_value {
                             if let Some(lbl) = e.value.as_deref()
                                 && (lbl.starts_with("//") || lbl.starts_with('@'))
                             {
                                 let dep_id = self.get_or_create_node(lbl);
-                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                let norm_lbl = self
+                                    .interner
+                                    .resolve(self.nodes[dep_id.0 as usize].label)
+                                    .to_owned();
                                 cfg_edges.push((norm_lbl, String::new()));
                                 if dep_id != id {
                                     dep_ids.push(dep_id);
@@ -689,13 +704,16 @@ impl BuildGraph {
                             }
                         }
                     }
-                    21 => {
+                    AttributeDiscriminator::LabelKeyedStringDict => {
                         for e in &attr.label_keyed_string_dict_value {
                             if let Some(lbl) = e.key.as_deref()
                                 && (lbl.starts_with("//") || lbl.starts_with('@'))
                             {
                                 let dep_id = self.get_or_create_node(lbl);
-                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                let norm_lbl = self
+                                    .interner
+                                    .resolve(self.nodes[dep_id.0 as usize].label)
+                                    .to_owned();
                                 cfg_edges.push((norm_lbl, String::new()));
                                 if dep_id != id {
                                     dep_ids.push(dep_id);
@@ -703,7 +721,51 @@ impl BuildGraph {
                             }
                         }
                     }
-                    _ => {}
+                    AttributeDiscriminator::FilesetEntryList => {
+                        for e in &attr.fileset_list_value {
+                            if let Some(lbl) = e.source.as_deref()
+                                && (lbl.starts_with("//") || lbl.starts_with('@'))
+                            {
+                                let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self
+                                    .interner
+                                    .resolve(self.nodes[dep_id.0 as usize].label)
+                                    .to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
+                                if dep_id != id {
+                                    dep_ids.push(dep_id);
+                                }
+                            }
+                            for lbl in &e.file {
+                                if lbl.starts_with("//") || lbl.starts_with('@') {
+                                    let dep_id = self.get_or_create_node(lbl);
+                                    let norm_lbl = self
+                                        .interner
+                                        .resolve(self.nodes[dep_id.0 as usize].label)
+                                        .to_owned();
+                                    cfg_edges.push((norm_lbl, String::new()));
+                                    if dep_id != id {
+                                        dep_ids.push(dep_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AttributeDiscriminator::Integer
+                    | AttributeDiscriminator::String
+                    | AttributeDiscriminator::Output
+                    | AttributeDiscriminator::StringList
+                    | AttributeDiscriminator::OutputList
+                    | AttributeDiscriminator::DistributionSet
+                    | AttributeDiscriminator::License
+                    | AttributeDiscriminator::StringDict
+                    | AttributeDiscriminator::StringListDict
+                    | AttributeDiscriminator::Boolean
+                    | AttributeDiscriminator::Tristate
+                    | AttributeDiscriminator::IntegerList
+                    | AttributeDiscriminator::DeprecatedStringDictUnary
+                    | AttributeDiscriminator::Unknown
+                    | AttributeDiscriminator::SelectorList => {}
                 }
             }
         } else {

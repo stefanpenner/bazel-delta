@@ -64,6 +64,21 @@ rust_test(
     deps = [":bazel_delta"] + all_crate_deps(normal = True, normal_dev = True),
 )
 
+rust_test(
+    name = "proto_schema_lock_test",
+    srcs = ["tests/proto_schema_lock.rs"],
+    data = [
+        "proto/analysis_v2.proto",
+        "proto/build.proto",
+        "src/aquery.rs",
+        "src/graph.rs",
+        "src/proto.rs",
+    ],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [":bazel_delta"] + all_crate_deps(normal = True, normal_dev = True),
+)
+
 # Target platforms for Linux, macOS, and Windows release builds
 platform(
     name = "linux_x86_64",
