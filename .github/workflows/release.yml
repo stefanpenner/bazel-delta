@@ -18,22 +18,27 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             bazel_platform: //:linux_x86_64
+            bazel_startup: ""
             ext: ""
           - os: ubuntu-24.04-arm
             target: linux-arm64
             bazel_platform: //:linux_arm64
+            bazel_startup: ""
             ext: ""
-          - os: macos-14
+          - os: macos-15
             target: macos-arm64
             bazel_platform: //:macos_arm64
+            bazel_startup: ""
             ext: ""
-          - os: macos-13
+          - os: macos-15-intel
             target: macos-x86_64
             bazel_platform: //:macos_x86_64
+            bazel_startup: ""
             ext: ""
           - os: windows-latest
             target: windows-x86_64
             bazel_platform: //:windows_x86_64
+            bazel_startup: "--output_user_root=C:/b"
             ext: ".exe"
 
     runs-on: ${{ matrix.os }}
@@ -43,7 +48,7 @@ jobs:
       - name: Build hermetic release binary with Bazel
         shell: bash
         run: |
-          bazel build --config=release --platforms=${{ matrix.bazel_platform }} //:bazel-delta
+          bazel ${{ matrix.bazel_startup }} build --config=release --platforms=${{ matrix.bazel_platform }} //:bazel-delta
           cp "bazel-bin/bazel-delta${{ matrix.ext }}" "bazel-delta-${{ matrix.target }}${{ matrix.ext }}"
 
       - name: Upload artifact
