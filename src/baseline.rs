@@ -218,15 +218,25 @@ pub fn publish_baseline_tgr1(
     fs::create_dir_all(&latest_dir)?;
     fs::create_dir_all(&tmp_dir)?;
 
-    let safe_flags = if index.flags_hash().is_empty() {
+    let fh = index.flags_hash();
+    let safe_flags = if fh.is_empty() {
         "default".to_string()
     } else {
-        index
-            .flags_hash()
+        let needs_digest = fh.len() > 16
+            || fh
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let prefix: String = fh
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(16)
-            .collect()
+            .collect();
+        if needs_digest {
+            let digest = blake3::hash(fh.as_bytes()).to_hex();
+            format!("{prefix}-{}", &digest.as_str()[..12])
+        } else {
+            prefix
+        }
     };
     let short_sha: String = index.baseline_sha().chars().take(12).collect();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);

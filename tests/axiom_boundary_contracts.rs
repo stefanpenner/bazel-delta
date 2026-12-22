@@ -489,6 +489,483 @@ fn ax_git_07_checkout_head_and_req_base_sha_mismatch_fails_closed() {
     }
 }
 
+#[test]
+fn ax_git_08_object_existence_and_canonical_stored_oid_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+
+    write_rel(repo, "pkg/a.rs", b"v1\n");
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-m", "c1"]);
+    let c1 = git_run(repo, &["rev-parse", "HEAD"]);
+    let t1 = git_run(repo, &["rev-parse", "HEAD^{tree}"]);
+    let short_c1 = &c1[..12];
+
+    // Astra #3: `git rev-parse --verify <nonexistent-40-hex>` succeeds in Git without proving
+    // object existence; `git_rev_parse` & `resolve_git_object` MUST reject nonexistent 40-hex OIDs.
+    let nonexistent = "1111111111111111111111111111111111111111";
+    assert_eq!(
+        bazel_delta::git::git_rev_parse(repo, nonexistent),
+        None,
+        "git_rev_parse must reject nonexistent 40-hex OID"
+    );
+    assert_eq!(bazel_delta::git::resolve_git_object(repo, nonexistent), None);
+    assert_eq!(
+        bazel_delta::git::resolve_stored_git_object(repo, nonexistent),
+        None
+    );
+
+    // Astra #4: stored identities MUST be canonical full hex OIDs; reject symbolic/short/flag refs.
+    for bad in ["", "HEAD", "main", "HEAD~1", short_c1, "--all", "-n"] {
+        assert_eq!(
+            bazel_delta::git::resolve_stored_git_object(repo, bad),
+            None,
+            "resolve_stored_git_object must reject non-canonical stored id `{bad}`"
+        );
+        assert!(
+            matches!(
+                bazel_delta::policy::resolve_baseline_match(repo, bad, &c1),
+                bazel_delta::policy::BaselineMatch::Unavailable(_)
+            ),
+            "resolve_baseline_match must fail closed on non-canonical stored id `{bad}`"
+        );
+    }
+
+    // Valid commit & tree OIDs resolve with exact typed kinds.
+    let obj_c = bazel_delta::git::resolve_stored_git_object(repo, &c1).unwrap();
+    assert_eq!(obj_c.kind, bazel_delta::git::GitObjectKind::Commit);
+    assert_eq!(obj_c.tree_oid, t1);
+    let obj_t = bazel_delta::git::resolve_stored_git_object(repo, &t1).unwrap();
+    assert_eq!(obj_t.kind, bazel_delta::git::GitObjectKind::Tree);
+    assert_eq!(obj_t.oid, t1);
+
+    // Astra #7 & P1-11/P1-12: Empty or option-shaped refs MUST be rejected everywhere.
+    assert!(
+        git_name_status(repo, "", "HEAD").is_err(),
+        "git_name_status must fail closed on empty base ref"
+    );
+    assert!(
+        bazel_delta::git::git_name_status_with_gitlinks(repo, &c1, Some("")).is_err(),
+        "explicit empty head must fail closed"
+    );
+    assert!(
+        bazel_delta::git::git_name_status_with_gitlinks(repo, &c1, Some("--diff-filter=A")).is_err(),
+        "option-shaped head must fail closed"
+    );
+    assert!(
+        bazel_delta::git::changed_files(repo, "", Some("HEAD")).is_err(),
+        "changed_files must fail closed on empty base ref"
+    );
+    assert!(
+        bazel_delta::git::read_file_at_ref(repo, "", "pkg/a.rs").is_err(),
+        "read_file_at_ref must reject empty ref (never read index `:./path`)"
+    );
+
+    // P1-10: Replacement objects (`refs/replace/*`) must be ignored (`--no-replace-objects`).
+    write_rel(repo, "pkg/a.rs", b"v2\n");
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-m", "c2"]);
+    let c2 = git_run(repo, &["rev-parse", "HEAD"]);
+    let t2 = git_run(repo, &["rev-parse", "HEAD^{tree}"]);
+    assert_ne!(t1, t2);
+    git_run(repo, &["replace", &c1, &c2]);
+    assert_eq!(
+        bazel_delta::git::git_tree_sha(repo, &c1).as_deref(),
+        Some(t1.as_str()),
+        "--no-replace-objects must resolve original c1 tree t1, not replacement t2"
+    );
+
+    // P1-09: SHA-256 repository accepts full 64-hex stored OID and REJECTS 40-hex abbreviation!
+    let sha256_tmp = TempDir::new().unwrap();
+    let sha256_repo = sha256_tmp.path();
+    if Command::new("git")
+        .args(["init", "--object-format=sha256"])
+        .current_dir(sha256_repo)
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        git_run(sha256_repo, &["config", "user.email", "test@example.com"]);
+        git_run(sha256_repo, &["config", "user.name", "Test"]);
+        write_rel(sha256_repo, "x.txt", b"sha256\n");
+        git_run(sha256_repo, &["add", "."]);
+        git_run(sha256_repo, &["commit", "-m", "init"]);
+        let full64 = git_run(sha256_repo, &["rev-parse", "HEAD"]);
+        assert_eq!(full64.len(), 64);
+        assert!(bazel_delta::git::resolve_stored_git_object(sha256_repo, &full64).is_some());
+        assert_eq!(
+            bazel_delta::git::resolve_stored_git_object(sha256_repo, &full64[..40]),
+            None,
+            "40-char abbreviation in a 64-char SHA-256 repo must be rejected"
+        );
+    }
+}
+
+#[test]
+fn ax_git_09_opt_in_tree_sha_equivalence_and_ephemeral_commit_eviction() {
+    use bazel_delta::policy::{
+        BaselineMatch, SnapshotAdmission, admit_base_snapshot, observe_git_revision_state,
+        resolve_baseline_match,
+    };
+    use bazel_delta::snapshot::{Snapshot, SnapshotProvenance};
+
+    let origin_tmp = TempDir::new().unwrap();
+    let origin = origin_tmp.path();
+    init_git_repo(origin);
+
+    write_rel(origin, "pkg/a.rs", b"v1\n");
+    git_run(origin, &["add", "."]);
+    git_run(origin, &["commit", "-m", "c0"]);
+    let c0 = git_run(origin, &["rev-parse", "HEAD"]);
+    let t0 = git_run(origin, &["rev-parse", "HEAD^{tree}"]);
+
+    // Ephemeral PR/merge-queue commit `c_ephem` producing tree `t1`.
+    git_run(origin, &["checkout", "-b", "ephem"]);
+    write_rel(origin, "pkg/a.rs", b"v2\n");
+    git_run(origin, &["add", "."]);
+    git_run(origin, &["commit", "-m", "ephemeral merge-queue commit"]);
+    let c_ephem = git_run(origin, &["rev-parse", "HEAD"]);
+    let t1 = git_run(origin, &["rev-parse", "HEAD^{tree}"]);
+
+    // Main receives a squash-merge commit `c_squash` with a DIFFERENT commit SHA but IDENTICAL tree `t1`!
+    git_run(origin, &["checkout", &c0]);
+    git_run(origin, &["checkout", "-B", "main"]);
+    write_rel(origin, "pkg/a.rs", b"v2\n");
+    git_run(origin, &["add", "."]);
+    git_run(origin, &["commit", "-m", "squash commit on main"]);
+    let c_squash = git_run(origin, &["rev-parse", "HEAD"]);
+    assert_ne!(c_ephem, c_squash);
+    assert_eq!(git_run(origin, &["rev-parse", "HEAD^{tree}"]), t1);
+
+    // 1. In `origin` (both `c_ephem` and `c_squash` exist):
+    //    - Opt-in tree-addressed baseline `t1` matches `c_squash` as Exact!
+    assert_eq!(
+        resolve_baseline_match(origin, &t1, &c_squash),
+        BaselineMatch::Exact {
+            eval_base_sha: t1.clone()
+        }
+    );
+    //    - Commit-addressed baseline `c_ephem` does NOT silently auto-peel (Astra #11): Stale, not Exact!
+    assert_eq!(
+        resolve_baseline_match(origin, &c_ephem, &c_squash),
+        BaselineMatch::Stale {
+            stored_oid: c_ephem.clone(),
+            target_oid: c_squash.clone(),
+        }
+    );
+    //    - AX-GIT-07 stays independent: checked out at `c_squash`, commit-valued `c_ephem` is mismatched!
+    let rev_mismatch = observe_git_revision_state(origin, Some(&c_ephem), None);
+    assert!(
+        !rev_mismatch.base_matches_checkout,
+        "distinct same-tree commits must NOT satisfy commit-valued AX-GIT-07 checkout alignment"
+    );
+    //    - Explicit tree-valued request `t1` aligns with checkout `c_squash` (whose tree is `t1`).
+    let rev_tree = observe_git_revision_state(origin, Some(&t1), None);
+    assert!(rev_tree.base_matches_checkout);
+
+    // 2. Shallow depth-1 clone of `main`: `c_ephem` is ABSENT from the clone ODB, while tree `t1` IS present!
+    let clone_tmp = TempDir::new().unwrap();
+    let clone_dir = clone_tmp.path().join("clone");
+    let clone_url = format!("file://{}", origin.display());
+    let clone_status = Command::new("git")
+        .args([
+            "clone",
+            "--depth=1",
+            "--branch",
+            "main",
+            &clone_url,
+            clone_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("git clone --depth=1");
+    assert!(
+        clone_status.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&clone_status.stderr)
+    );
+
+    // Tree-addressed baseline `t1` hits Exact even though `c_ephem` was never fetched!
+    assert_eq!(
+        resolve_baseline_match(&clone_dir, &t1, &c_squash),
+        BaselineMatch::Exact {
+            eval_base_sha: t1.clone()
+        }
+    );
+    // Commit-addressed baseline `c_ephem` fails closed (Unavailable) when absent from clone!
+    assert!(matches!(
+        resolve_baseline_match(&clone_dir, &c_ephem, &c_squash),
+        BaselineMatch::Unavailable(_)
+    ));
+    // Stale tree `t0` absent from depth-1 clone also fails closed (Unavailable)!
+    assert!(matches!(
+        resolve_baseline_match(&clone_dir, &t0, &c_squash),
+        BaselineMatch::Unavailable(_)
+    ));
+
+    // 3. Snapshot admission: tree-addressed BDLT v4 snapshot matches `c_squash` as TrustedExact;
+    //    wrong-tree/missing-commit snapshots are Rejected!
+    let make_snap = |sha: &str| Snapshot {
+        entries: vec![],
+        has_metadata: true,
+        provenance: Some(SnapshotProvenance {
+            base_sha: sha.to_string(),
+            query_expr: "//...:*".into(),
+            flags_hash: "query:default".into(),
+            workspace_clean: true,
+            partial_keep_going: false,
+        }),
+    };
+    assert_eq!(
+        admit_base_snapshot(&clone_dir, &make_snap(&t1), &c_squash, "//...:*", "query:default"),
+        SnapshotAdmission::TrustedExact
+    );
+    assert!(matches!(
+        admit_base_snapshot(&clone_dir, &make_snap(&c_ephem), &c_squash, "//...:*", "query:default"),
+        SnapshotAdmission::Rejected(_)
+    ));
+    assert!(matches!(
+        admit_base_snapshot(&origin, &make_snap(&t0), &c_squash, "//...:*", "query:default"),
+        SnapshotAdmission::Rejected(_)
+    ));
+
+    // P0-01: Non-Git directory must NEVER bypass `admit_base_snapshot` into `TrustedExact`!
+    let non_git = TempDir::new().unwrap();
+    assert!(matches!(
+        admit_base_snapshot(non_git.path(), &make_snap("main"), "main", "//...:*", "query:default"),
+        SnapshotAdmission::Rejected(_)
+    ));
+}
+
+#[test]
+fn ax_git_10_gitlink_type_changed_and_sparse_checkout_not_clean() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+
+    // Submodule repo whose commit advances between c1 and c2.
+    let sub_tmp = TempDir::new().unwrap();
+    let sub = sub_tmp.path();
+    init_git_repo(sub);
+    write_rel(sub, "lib.h", b"v1\n");
+    git_run(sub, &["add", "."]);
+    git_run(sub, &["commit", "-m", "sub1"]);
+    let sub_c1 = git_run(sub, &["rev-parse", "HEAD"]);
+    write_rel(sub, "lib.h", b"v2\n");
+    git_run(sub, &["add", "."]);
+    git_run(sub, &["commit", "-m", "sub2"]);
+    let sub_c2 = git_run(sub, &["rev-parse", "HEAD"]);
+
+    write_rel(repo, "app/main.cc", b"int main() {}\n");
+    git_run(repo, &["add", "."]);
+    git_run(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_c1},vendor/lib"),
+        ],
+    );
+    git_run(repo, &["commit", "-m", "c1"]);
+    let c1 = git_run(repo, &["rev-parse", "HEAD"]);
+
+    git_run(
+        repo,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{sub_c2},vendor/lib"),
+        ],
+    );
+    git_run(repo, &["commit", "-m", "c2"]);
+    let c2 = git_run(repo, &["rev-parse", "HEAD"]);
+
+    // Even when user config sets diff.ignoreSubmodules=all, gitlink bump MUST surface as TypeChanged!
+    git_run(repo, &["config", "diff.ignoreSubmodules", "all"]);
+    let changes = git_name_status(repo, &c1, &c2).unwrap();
+    assert_eq!(changes.len(), 1, "expected gitlink change, got {changes:?}");
+    assert_eq!(changes[0].path, "vendor/lib");
+    assert_eq!(
+        changes[0].kind,
+        FileChangeKind::TypeChanged,
+        "gitlink 160000->160000 must upgrade to TypeChanged so stale drift fails closed"
+    );
+
+    // Astra #15: `status.showUntrackedFiles=no` must NOT hide untracked files from `git_workspace_is_clean`.
+    let clean_repo = TempDir::new().unwrap();
+    init_git_repo(clean_repo.path());
+    write_rel(clean_repo.path(), "a.txt", b"ok\n");
+    git_run(clean_repo.path(), &["add", "."]);
+    git_run(clean_repo.path(), &["commit", "-m", "init"]);
+    assert!(bazel_delta::git::git_workspace_is_clean(clean_repo.path()));
+
+    git_run(clean_repo.path(), &["config", "status.showUntrackedFiles", "no"]);
+    write_rel(clean_repo.path(), "sneaky_untracked.txt", b"dirty\n");
+    assert!(
+        !bazel_delta::git::git_workspace_is_clean(clean_repo.path()),
+        "untracked file must mark workspace dirty even with status.showUntrackedFiles=no"
+    );
+    fs::remove_file(clean_repo.path().join("sneaky_untracked.txt")).unwrap();
+    assert!(bazel_delta::git::git_workspace_is_clean(clean_repo.path()));
+
+    // Astra #9: sparse checkout MUST NOT be reported clean for trusted workspace-complete attribution.
+    git_run(clean_repo.path(), &["config", "core.sparseCheckout", "true"]);
+    assert!(
+        !bazel_delta::git::git_workspace_is_clean(clean_repo.path()),
+        "sparse checkout must not be treated as clean full workspace"
+    );
+    git_run(clean_repo.path(), &["config", "--unset", "core.sparseCheckout"]);
+    assert!(bazel_delta::git::git_workspace_is_clean(clean_repo.path()));
+
+    // Skip-worktree bit (`S` in `git ls-files -v -z`) must also reject clean attribution.
+    git_run(clean_repo.path(), &["update-index", "--skip-worktree", "a.txt"]);
+    assert!(
+        !bazel_delta::git::git_workspace_is_clean(clean_repo.path()),
+        "skip-worktree entry must not be treated as clean full workspace"
+    );
+    git_run(clean_repo.path(), &["update-index", "--no-skip-worktree", "a.txt"]);
+    assert!(bazel_delta::git::git_workspace_is_clean(clean_repo.path()));
+
+    // P0-03: Assume-unchanged (`h` lowercase) and combined skip-worktree+assume-unchanged (`s`)
+    // MUST also reject clean attribution!
+    git_run(clean_repo.path(), &["update-index", "--assume-unchanged", "a.txt"]);
+    assert!(
+        !bazel_delta::git::git_workspace_is_clean(clean_repo.path()),
+        "assume-unchanged (`h`) entry must not be treated as clean"
+    );
+    git_run(clean_repo.path(), &["update-index", "--skip-worktree", "a.txt"]);
+    assert!(
+        !bazel_delta::git::git_workspace_is_clean(clean_repo.path()),
+        "combined assume-unchanged + skip-worktree (`s`) must not be treated as clean"
+    );
+}
+
+#[test]
+fn ax_git_11_nested_workspace_scope_isolates_tree_keys_and_fingerprints() {
+    use bazel_delta::policy::{
+        SnapshotAdmission, admit_base_snapshot, index_flags_fingerprint_for_workspace,
+        snapshot_flags_fingerprint_for_workspace,
+    };
+    use bazel_delta::snapshot::{Snapshot, SnapshotProvenance};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_git_repo(repo);
+
+    write_rel(repo, "mobile/MODULE.bazel", b"module(name = \"mobile\")\n");
+    write_rel(repo, "backend/MODULE.bazel", b"module(name = \"backend\")\n");
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-m", "dual nested workspaces"]);
+    let head_sha = git_run(repo, &["rev-parse", "HEAD"]);
+    let tree_sha = git_run(repo, &["rev-parse", "HEAD^{tree}"]);
+
+    let mobile = repo.join("mobile");
+    let backend = repo.join("backend");
+
+    assert_eq!(bazel_delta::git::git_workspace_prefix(repo).as_deref(), Some(""));
+    assert_eq!(
+        bazel_delta::git::git_workspace_prefix(&mobile).as_deref(),
+        Some("mobile")
+    );
+    assert_eq!(
+        bazel_delta::git::git_workspace_prefix(&backend).as_deref(),
+        Some("backend")
+    );
+
+    // 1. Fingerprints for `mobile/` and `backend/` MUST differ (while root stays unsuffixed).
+    let root_fp = snapshot_flags_fingerprint_for_workspace(repo, true, Some("//:linux"));
+    let mob_fp = snapshot_flags_fingerprint_for_workspace(&mobile, true, Some("//:linux"));
+    let back_fp = snapshot_flags_fingerprint_for_workspace(&backend, true, Some("//:linux"));
+    assert_eq!(root_fp, "cquery://:linux");
+    assert_ne!(mob_fp, back_fp);
+    assert_ne!(mob_fp, root_fp);
+
+    let mob_idx_fp = index_flags_fingerprint_for_workspace(&mobile, "default", &[]);
+    let back_idx_fp = index_flags_fingerprint_for_workspace(&backend, "default", &[]);
+    assert_ne!(mob_idx_fp, back_idx_fp);
+
+    // 2. A tree-addressed snapshot produced in `mobile/` MUST be Rejected when read in `backend/`!
+    let mob_snap = Snapshot {
+        entries: vec![],
+        has_metadata: true,
+        provenance: Some(SnapshotProvenance {
+            base_sha: tree_sha.clone(),
+            query_expr: "//...:*".into(),
+            flags_hash: mob_fp.clone(),
+            workspace_clean: true,
+            partial_keep_going: false,
+        }),
+    };
+    assert_eq!(
+        admit_base_snapshot(&mobile, &mob_snap, &head_sha, "//...:*", &mob_fp),
+        SnapshotAdmission::TrustedExact
+    );
+    assert!(matches!(
+        admit_base_snapshot(&backend, &mob_snap, &head_sha, "//...:*", &back_fp),
+        SnapshotAdmission::Rejected(_)
+    ));
+
+    // 3. `bazel-delta cache-key --kind tgr1 --tree` emits distinct keys for `mobile/` vs `backend/`!
+    let key_for = |ws: &Path| {
+        let out = Command::new(bazel_delta_bin())
+            .args([
+                "cache-key",
+                "--kind",
+                "tgr1",
+                "--tree",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--ref",
+                &head_sha,
+                "--platform",
+                "//:linux_x86_64",
+            ])
+            .output()
+            .expect("run cache-key");
+        assert!(
+            out.status.success(),
+            "cache-key failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mob_key = key_for(&mobile);
+    let back_key = key_for(&backend);
+    assert!(mob_key.ends_with(&format!("-tree-{tree_sha}")), "got {mob_key}");
+    assert!(back_key.ends_with(&format!("-tree-{tree_sha}")), "got {back_key}");
+    assert_ne!(
+        mob_key, back_key,
+        "sibling nested workspaces sharing HEAD^{{tree}} must produce distinct cache keys"
+    );
+
+    // P1-20: Sanitizer-colliding config strings (`linux/foo`, `linux:foo`, `linux-foo`) get distinct keys!
+    let cfg_key = |cfg: &str| {
+        let out = Command::new(bazel_delta_bin())
+            .args([
+                "cache-key",
+                "--kind",
+                "tgr1",
+                "--tree",
+                "--workspacePath",
+                repo.to_str().unwrap(),
+                "--flags-hash",
+                cfg,
+            ])
+            .output()
+            .expect("run cache-key");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let k1 = cfg_key("linux/foo");
+    let k2 = cfg_key("linux:foo");
+    let k3 = cfg_key("linux-foo");
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+    assert_ne!(k2, k3);
+    // P1-19: Default omitted `--ref` with `--tree` resolves uppercase `HEAD^{tree}` cleanly!
+    assert!(k1.ends_with(&format!("-tree-{tree_sha}")), "got {k1}");
+}
+
 // ===========================================================================
 // 2. Bazel `query` / `cquery` Boundary Axiom Contracts (AX-QUERY-01 .. AX-QUERY-05)
 // ===========================================================================

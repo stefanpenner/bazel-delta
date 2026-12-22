@@ -1786,6 +1786,9 @@ fn real_bazel_kitchen_sink_differential_oracle() {
         );
 
         let mq_req = build_mq_request_from_git(&ws, &c_drift, &c_head, name);
+        // AX-GIT-07: `mq-impact` evaluates at `base_sha` (`c_drift`), so checkout `c_drift`.
+        ws.git(&["checkout", "-f", &c_drift]);
+        ws.git(&["clean", "-fd"]);
         let mq_out = run_delta_stdin_ok(
             &ws,
             &[

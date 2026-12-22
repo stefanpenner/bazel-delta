@@ -224,55 +224,226 @@ fn collect_imported_bazelrc_inner(
 /// Unified observation of a Git workspace's revision and checkout state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRevisionState {
-    /// Resolved commit SHA of `base` (when `base` was provided and resolvable).
+    /// Resolved verified OID of `base` (when `base` was provided and resolvable).
     pub base_sha: Option<String>,
-    /// Resolved commit SHA of `head` (when `head` was provided and resolvable).
+    /// Resolved verified OID of `head` (when `head` was provided and resolvable).
     pub head_sha: Option<String>,
-    /// Resolved commit SHA of checked-out `HEAD` (`None` in non-Git directories).
+    /// Resolved verified commit OID of checked-out `HEAD` (`None` in non-Git directories).
     pub checkout_head_sha: Option<String>,
+    /// Resolved verified root tree OID of checked-out `HEAD` (`None` in non-Git directories).
+    pub checkout_tree_sha: Option<String>,
     /// True iff checked-out `HEAD` exists and matches `head` (or `head` is `None`, i.e., working tree).
     pub head_matches_checkout: bool,
-    /// True iff checked-out `HEAD` exists and matches `base` (fail-closed `mq-impact` guard).
+    /// True iff checked-out `HEAD` exists and aligns with `base` (`Commit == Commit` or explicit
+    /// `Tree == checkout_tree`; distinct same-tree commits remain mismatched under `AX-GIT-07`).
     pub base_matches_checkout: bool,
-    /// True iff working tree has no uncommitted edits (ignoring root `bazel-*` convenience symlinks).
+    /// True iff working tree is complete (non-sparse) and has no uncommitted edits (ignoring root
+    /// `bazel-*` convenience symlinks).
     pub workspace_clean: bool,
 }
 
-pub use crate::git::{git_common_dir, git_rev_parse, git_workspace_is_clean};
+pub use crate::git::{
+    GitObjectKind, VerifiedGitObject, WorkspaceGitState, WorkspaceScope, detect_git_workspace,
+    git_common_dir, git_rev_parse, git_tree_sha, git_workspace_is_clean, git_workspace_prefix,
+    git_workspace_scope, is_canonical_hex_oid, resolve_git_object, resolve_stored_git_object,
+};
 
-/// Observes `HEAD`, optional `base`/`head` commit SHAs, checkout alignment, and tree cleanliness.
+/// Result of matching a stored baseline/snapshot OID against a requested target revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineMatch {
+    /// Verified exact match (commit==commit, or opt-in tree-addressed baseline == target tree).
+    Exact { eval_base_sha: String },
+    /// Both stored and target objects exist in Git ODB, but differ (drift diff required).
+    Stale { stored_oid: String, target_oid: String },
+    /// Stored or target identity is non-canonical, missing, or incompatible — must fail closed.
+    Unavailable(String),
+}
+
+/// Single shared policy matching a stored artifact identity (`TGR1` `baseline_sha` or `BDLT` v4
+/// `provenance.base_sha`) against a target Git revision.
+///
+/// - Rejects non-canonical/symbolic stored IDs (`"HEAD"`, `"main"`, short hashes) and missing OIDs.
+/// - Opt-in tree-addressed baselines (stored Git object kind == `Tree`, written by `--tree-sha`)
+///   match any target revision whose verified root tree equals `stored.oid` (even when the
+///   producing ephemeral commit was evicted or squashed).
+/// - Commit-addressed baselines (stored Git object kind == `Commit`) require exact commit equality
+///   for `Exact` (preserving strict commit-sensitive semantics for repositories that didn't opt in).
+pub fn resolve_baseline_match(
+    workspace: &Path,
+    stored_oid: &str,
+    target_rev: &str,
+) -> BaselineMatch {
+    let Some(stored) = resolve_stored_git_object(workspace, stored_oid) else {
+        return BaselineMatch::Unavailable(format!(
+            "stored baseline OID `{stored_oid}` is non-canonical or absent from Git ODB"
+        ));
+    };
+    let Some(target) = resolve_git_object(workspace, target_rev) else {
+        return BaselineMatch::Unavailable(format!(
+            "target revision `{target_rev}` could not be resolved in Git ODB"
+        ));
+    };
+    match (stored.kind, target.kind) {
+        (GitObjectKind::Tree, _) => {
+            if stored.oid == target.tree_oid {
+                BaselineMatch::Exact {
+                    eval_base_sha: stored.oid,
+                }
+            } else {
+                BaselineMatch::Stale {
+                    stored_oid: stored.oid,
+                    target_oid: target.tree_oid,
+                }
+            }
+        }
+        (GitObjectKind::Commit, GitObjectKind::Commit) => {
+            if stored.oid == target.oid {
+                BaselineMatch::Exact {
+                    eval_base_sha: stored.oid,
+                }
+            } else {
+                BaselineMatch::Stale {
+                    stored_oid: stored.oid,
+                    target_oid: target.oid,
+                }
+            }
+        }
+        (GitObjectKind::Commit, GitObjectKind::Tree) => BaselineMatch::Unavailable(
+            "commit-addressed baseline cannot match tree-only target revision".to_string(),
+        ),
+    }
+}
+
+/// Unified base-snapshot admission decision (single policy for both rejection and
+/// deleted-glob fallback suppression).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotAdmission {
+    /// Complete, clean, non-partial provenance matching exact verified identity, query, and flags.
+    TrustedExact,
+    /// Legacy snapshot without provenance (`BDLT` v3 / JSON): usable for diff, NEVER suppresses
+    /// conservative deleted-glob fallback.
+    UnauthenticatedLegacy,
+    /// Authenticated provenance failed identity, cleanliness, completeness, query, or flags checks.
+    Rejected(String),
+}
+
+/// Evaluates whether a loaded base snapshot may be admitted for `base_ref`, `query_expr`, and
+/// `flags_hash`. Rejects mismatched, dirty, partial, or stale authenticated snapshots.
+pub fn admit_base_snapshot(
+    workspace: &Path,
+    snap: &crate::snapshot::Snapshot,
+    base_ref: &str,
+    query_expr: &str,
+    flags_hash: &str,
+) -> SnapshotAdmission {
+    let Some(p) = snap.provenance.as_ref() else {
+        return SnapshotAdmission::UnauthenticatedLegacy;
+    };
+    if p.partial_keep_going {
+        return SnapshotAdmission::Rejected("snapshot was built with partial --keep_going".into());
+    }
+    if !p.workspace_clean {
+        return SnapshotAdmission::Rejected("snapshot was built from a dirty/sparse workspace".into());
+    }
+    if query_expr.is_empty() || p.query_expr != query_expr {
+        return SnapshotAdmission::Rejected(format!(
+            "snapshot query `{}` != `{query_expr}`",
+            p.query_expr
+        ));
+    }
+    if flags_hash.is_empty() || p.flags_hash != flags_hash {
+        return SnapshotAdmission::Rejected(format!(
+            "snapshot flags `{}` != `{flags_hash}`",
+            p.flags_hash
+        ));
+    }
+    if p.base_sha.is_empty() || p.base_sha == "HEAD" {
+        return SnapshotAdmission::Rejected("snapshot has unauthenticated base_sha".into());
+    }
+    match resolve_baseline_match(workspace, &p.base_sha, base_ref) {
+        BaselineMatch::Exact { .. } => SnapshotAdmission::TrustedExact,
+        BaselineMatch::Stale {
+            stored_oid,
+            target_oid,
+        } => SnapshotAdmission::Rejected(format!(
+            "snapshot revision `{stored_oid}` != base `{target_oid}`"
+        )),
+        BaselineMatch::Unavailable(reason) => SnapshotAdmission::Rejected(reason),
+    }
+}
+
+/// Captures pre-query clean Git attribution OID (commit OID by default, or root tree OID when
+/// `use_tree_sha` is true). Returns `None` if workspace is dirty, sparse, or non-Git.
+pub fn capture_clean_attribution(workspace: &Path, use_tree_sha: bool) -> Option<String> {
+    let head = resolve_git_object(workspace, "HEAD")?;
+    if !git_workspace_is_clean(workspace) {
+        return None;
+    }
+    Some(if use_tree_sha { head.tree_oid } else { head.oid })
+}
+
+/// Verifies after Bazel finishes that `HEAD` (and cleanliness/non-sparseness) stayed unchanged
+/// from `pre_oid`, returning the authenticated OID or empty string (fail closed) on drift.
+/// Note: detects persistent edits and HEAD moves; for authoritative shared CI publication, run in
+/// an isolated clean checkout so concurrent ABA edits cannot occur.
+pub fn verify_clean_attribution_stable(
+    workspace: &Path,
+    pre_oid: Option<&str>,
+    use_tree_sha: bool,
+) -> String {
+    let Some(before) = pre_oid else {
+        return String::new();
+    };
+    match capture_clean_attribution(workspace, use_tree_sha) {
+        Some(after) if after == before => after,
+        _ => String::new(),
+    }
+}
+
+/// Observes `HEAD`, optional `base`/`head` verified OIDs, checkout alignment, and cleanliness.
 pub fn observe_git_revision_state(
     workspace: &Path,
     base: Option<&str>,
     head: Option<&str>,
 ) -> GitRevisionState {
-    let checkout_head_sha = git_rev_parse(workspace, "HEAD");
-    let resolve_opt = |r: Option<&str>| -> Option<String> {
+    let checkout_obj = resolve_git_object(workspace, "HEAD");
+    let checkout_head_sha = checkout_obj.as_ref().map(|o| o.oid.clone());
+    let checkout_tree_sha = checkout_obj.as_ref().map(|o| o.tree_oid.clone());
+    let resolve_opt = |r: Option<&str>| -> Option<VerifiedGitObject> {
         let rev = r?.trim();
         if rev.is_empty() {
             return None;
         }
         if rev == "HEAD" {
-            return checkout_head_sha.clone();
+            return checkout_obj.clone();
         }
-        git_rev_parse(workspace, rev)
+        resolve_git_object(workspace, rev)
     };
-    let base_sha = resolve_opt(base);
-    let head_sha = resolve_opt(head);
-    let head_matches_checkout = match (&checkout_head_sha, head) {
-        (Some(_), None) => true,
-        (Some(ch), Some(_)) => head_sha.as_deref() == Some(ch.as_str()),
-        (None, _) => false,
+    let base_obj = resolve_opt(base);
+    let head_obj = resolve_opt(head);
+    let head_matches_checkout = match (&checkout_obj, head, &head_obj) {
+        (Some(_), None, _) => true,
+        (Some(ch), Some(_), Some(ho)) => match ho.kind {
+            GitObjectKind::Commit => ch.oid == ho.oid,
+            GitObjectKind::Tree => ch.tree_oid == ho.oid,
+        },
+        _ => false,
     };
-    let base_matches_checkout = match (&checkout_head_sha, &base_sha) {
-        (Some(ch), Some(bs)) => ch == bs,
+    // AX-GIT-07: commit-valued base requests require exact commit alignment (distinct commits
+    // sharing a tree remain mismatched); explicit tree-valued requests match checkout tree.
+    let base_matches_checkout = match (&checkout_obj, &base_obj) {
+        (Some(ch), Some(bo)) => match bo.kind {
+            GitObjectKind::Commit => ch.oid == bo.oid,
+            GitObjectKind::Tree => ch.tree_oid == bo.oid,
+        },
         _ => false,
     };
     let workspace_clean = checkout_head_sha.is_some() && git_workspace_is_clean(workspace);
     GitRevisionState {
-        base_sha,
-        head_sha,
+        base_sha: base_obj.map(|o| o.oid),
+        head_sha: head_obj.map(|o| o.oid),
         checkout_head_sha,
+        checkout_tree_sha,
         head_matches_checkout,
         base_matches_checkout,
         workspace_clean,
@@ -286,6 +457,115 @@ pub fn snapshot_flags_fingerprint(cquery: bool, platforms: Option<&str>) -> Stri
         (true, None) => "cquery:default".to_string(),
         (false, _) => "query:default".to_string(),
     }
+}
+
+/// Optional extra analysis parameters that alter a `generate-hashes` / `diff` snapshot graph.
+#[derive(Debug, Default)]
+pub struct SnapshotAnalysisOptions<'a> {
+    pub universe_scope: Option<&'a str>,
+    pub startup_flags: &'a [String],
+    pub command_flags: &'a [String],
+    pub noimplicit_deps: bool,
+    pub no_default_seeds: bool,
+    pub include_all_targets: bool,
+    pub extra_seed_paths: &'a [PathBuf],
+}
+
+fn append_workspace_scope(base: String, workspace: &Path) -> String {
+    match git_workspace_scope(workspace) {
+        WorkspaceScope::Root | WorkspaceScope::NotGit => base,
+        WorkspaceScope::Nested(prefix) => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"WS_SCOPE_V1\0");
+            h.update(&(prefix.len() as u64).to_le_bytes());
+            h.update(prefix.as_bytes());
+            let hex = h.finalize().to_hex();
+            format!("{base}|ws:{}", &hex.as_str()[..16])
+        }
+        WorkspaceScope::Invalid(reason) => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"WS_INVALID_V1\0");
+            h.update(&(reason.len() as u64).to_le_bytes());
+            h.update(reason.as_bytes());
+            let hex = h.finalize().to_hex();
+            format!("{base}|ws_invalid:{}", &hex.as_str()[..16])
+        }
+    }
+}
+
+/// Workspace-scoped snapshot flags fingerprint: binds non-default query/hash options and nested
+/// Git workspace scope into a structured BLAKE3 tag (while keeping default root-workspace
+/// fingerprints identical to `snapshot_flags_fingerprint`).
+pub fn snapshot_flags_fingerprint_full(
+    workspace: &Path,
+    cquery: bool,
+    platforms: Option<&str>,
+    extra: &SnapshotAnalysisOptions<'_>,
+) -> String {
+    let mut fp = snapshot_flags_fingerprint(cquery, platforms);
+    let semantic_cmd_flags: Vec<&String> = extra
+        .command_flags
+        .iter()
+        .filter(|f| {
+            !f.starts_with("--lockfile_mode")
+                && !f.starts_with("--noshow_progress")
+                && !f.starts_with("--show_progress")
+                && !f.starts_with("--curses")
+                && !f.starts_with("--color")
+        })
+        .collect();
+    let has_extra = extra.universe_scope.is_some()
+        || !extra.startup_flags.is_empty()
+        || !semantic_cmd_flags.is_empty()
+        || extra.noimplicit_deps
+        || extra.no_default_seeds
+        || extra.include_all_targets
+        || !extra.extra_seed_paths.is_empty();
+    if has_extra {
+        let mut h = blake3::Hasher::new();
+        h.update(b"SNAP_OPTS_V1\0");
+        let u = extra.universe_scope.unwrap_or("");
+        h.update(&(u.len() as u64).to_le_bytes());
+        h.update(u.as_bytes());
+        h.update(&(extra.startup_flags.len() as u64).to_le_bytes());
+        for f in extra.startup_flags {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f.as_bytes());
+        }
+        h.update(&(semantic_cmd_flags.len() as u64).to_le_bytes());
+        for f in semantic_cmd_flags {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f.as_bytes());
+        }
+        h.update(&[
+            u8::from(extra.noimplicit_deps),
+            u8::from(extra.no_default_seeds),
+            u8::from(extra.include_all_targets),
+        ]);
+        h.update(&(extra.extra_seed_paths.len() as u64).to_le_bytes());
+        for p in extra.extra_seed_paths {
+            let s = p.to_string_lossy();
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        let hex = h.finalize().to_hex();
+        fp = format!("{fp}|opts:{}", &hex.as_str()[..16]);
+    }
+    append_workspace_scope(fp, workspace)
+}
+
+/// Workspace-scoped snapshot flags fingerprint for default options (`diff`).
+pub fn snapshot_flags_fingerprint_for_workspace(
+    workspace: &Path,
+    cquery: bool,
+    platforms: Option<&str>,
+) -> String {
+    snapshot_flags_fingerprint_full(
+        workspace,
+        cquery,
+        platforms,
+        &SnapshotAnalysisOptions::default(),
+    )
 }
 
 /// Deterministic `index-skr1` flags fingerprint: preserves explicit `--flags-hash`, or derives
@@ -312,6 +592,45 @@ pub fn index_flags_fingerprint(flags_hash: &str, bazel_args: &[String]) -> Strin
         format!("args:{}", &hex.as_str()[..16])
     } else {
         flags_hash.to_string()
+    }
+}
+
+/// Workspace-scoped `index-skr1` flags fingerprint: binds nested Git workspace scope via a
+/// structured BLAKE3 tag (leaving root workspaces identical to `index_flags_fingerprint`).
+pub fn index_flags_fingerprint_for_workspace(
+    workspace: &Path,
+    flags_hash: &str,
+    bazel_args: &[String],
+) -> String {
+    let base = index_flags_fingerprint(flags_hash, bazel_args);
+    append_workspace_scope(base, workspace)
+}
+
+/// Single shared consumer policy for deriving the expected `TGR1` `flags_hash` in `diff` and
+/// `mq-impact`, avoiding duplicated scoping branches across CLI subcommands.
+pub fn resolve_expected_index_flags(
+    workspace: &Path,
+    cli_flags_hash: Option<String>,
+    env_flags_hash: Option<String>,
+    platforms: Option<&str>,
+) -> Option<String> {
+    let raw = cli_flags_hash
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env_flags_hash.filter(|s| !s.trim().is_empty()))
+        .or_else(|| platforms.map(str::to_string));
+    let needs_scope = matches!(
+        git_workspace_scope(workspace),
+        WorkspaceScope::Nested(_) | WorkspaceScope::Invalid(_)
+    );
+    match raw {
+        Some(f) if f.contains("|ws:") || f.contains("|ws_invalid:") => Some(f),
+        Some(f) => Some(index_flags_fingerprint_for_workspace(workspace, &f, &[])),
+        None if needs_scope => Some(index_flags_fingerprint_for_workspace(
+            workspace,
+            "default",
+            &[],
+        )),
+        None => None,
     }
 }
 

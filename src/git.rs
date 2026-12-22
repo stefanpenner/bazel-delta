@@ -9,23 +9,46 @@ use anyhow::{Context, Result, bail};
 use crate::bzlmod::BzlmodDigests;
 use crate::tcb::{self, CanonicalChange, CanonicalPath, ChangeKind, LockChange};
 
-/// Returns workspace-relative paths changed between `base` and `head` (or working tree if `head` is None).
-/// Uses two-dot `base..head` with `-z` and `core.quotePath=false` so special characters and
-/// whitespace are preserved losslessly.
-pub fn changed_files(workspace: &Path, base: &str, head: Option<&str>) -> Result<Vec<String>> {
+/// Creates a `git` command anchored at `workspace` with replacement objects disabled
+/// (`--no-replace-objects`) so local `refs/replace/*` can never spoof immutable OIDs.
+fn git_cmd(workspace: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(workspace)
-        .arg("-c")
+    cmd.current_dir(workspace).arg("--no-replace-objects");
+    cmd
+}
+
+/// Validates a non-empty, non-option-shaped Git revision argument before passing it to `git`.
+fn validate_git_rev_arg(rev: &str, label: &str) -> Result<()> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        bail!("git {label} revision must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("git {label} revision `{trimmed}` must not start with `-`");
+    }
+    Ok(())
+}
+
+/// Returns workspace-relative paths changed between `base` and `head` (or working tree if `head` is None).
+/// Uses `--no-renames`, `--ignore-submodules=none`, `-z`, and `core.quotePath=false` with
+/// separate revision endpoints followed by `--` so special characters and whitespace are preserved.
+pub fn changed_files(workspace: &Path, base: &str, head: Option<&str>) -> Result<Vec<String>> {
+    validate_git_rev_arg(base, "base")?;
+    let mut cmd = git_cmd(workspace);
+    cmd.arg("-c")
         .arg("core.quotePath=false")
         .arg("diff")
         .arg("--name-only")
+        .arg("--no-renames")
         .arg("--relative")
+        .arg("--ignore-submodules=none")
         .arg("-z");
 
     if let Some(h) = head {
-        cmd.arg(format!("{base}..{h}"));
+        validate_git_rev_arg(h, "head")?;
+        cmd.arg(base).arg(h).arg("--");
     } else {
-        cmd.arg(base);
+        cmd.arg(base).arg("--");
     }
 
     let output = cmd.output().context("failed to run `git diff`")?;
@@ -40,19 +63,20 @@ pub fn changed_files(workspace: &Path, base: &str, head: Option<&str>) -> Result
             continue;
         }
         let s = std::str::from_utf8(raw).context("non-UTF8 path in git diff --name-only -z")?;
-        files.push(s.replace('\\', "/"));
+        files.push(s.to_owned());
     }
     Ok(files)
 }
 
 /// Reads `rel_path` at `git_ref` via `git show <ref>:<path>`.
 /// Returns `Ok(None)` ONLY when `git_ref` is valid and the path genuinely does not exist at it;
-/// returns `Err` on invalid refs, corrupt repositories, or other git failures so callers fail closed.
+/// returns `Err` on empty/option-shaped/invalid refs, corrupt repos, or other git failures.
 pub fn read_file_at_ref(
     workspace: &Path,
     git_ref: &str,
     rel_path: &str,
 ) -> Result<Option<Vec<u8>>> {
+    validate_git_rev_arg(git_ref, "show")?;
     // Prefix with `./` so Git resolves `rel_path` relative to `workspace` even when the Bazel
     // workspace lives in a subdirectory of the Git repository!
     let rel_spec = if rel_path.starts_with("./") {
@@ -61,8 +85,7 @@ pub fn read_file_at_ref(
         format!("./{rel_path}")
     };
     let spec = format!("{git_ref}:{rel_spec}");
-    let output = Command::new("git")
-        .current_dir(workspace)
+    let output = git_cmd(workspace)
         .args(["show", &spec])
         .output()
         .with_context(|| format!("failed to run `git show {spec}`"))?;
@@ -73,8 +96,7 @@ pub fn read_file_at_ref(
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Verify whether the commit/ref itself is valid FIRST: Git emits "does not exist in" /
     // "exists on disk, but not in" even for nonexistent 40-hex SHAs!
-    let ref_ok = Command::new("git")
-        .current_dir(workspace)
+    let ref_ok = git_cmd(workspace)
         .args(["cat-file", "-e", &format!("{git_ref}^{{tree}}")])
         .output()
         .map(|o| o.status.success())
@@ -187,24 +209,29 @@ pub fn canonicalize_file_changes(changes: &[FileChange]) -> Result<Vec<Canonical
     Ok(out)
 }
 
-/// Resolves all candidate `.tgr1`/`.skr1` files under `path` in priority order (newest first).
-/// For a unified `.git/mq/cache` directory, returns EVERY baseline under `baselines/latest/*`
-/// so callers can skip mismatched `flags_hash` or corrupt candidates instead of stopping at one.
-
-pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<FileChange>> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(workspace)
-        .arg("-c")
+/// Strict `git diff --raw --no-renames --relative --ignore-submodules=none -z` reader returning
+/// both canonical change records AND every changed/added/deleted submodule gitlink (`160000`) path
+/// so callers can fail closed on submodule structural changes.
+pub fn git_name_status_with_gitlinks(
+    workspace: &Path,
+    base: &str,
+    head: Option<&str>,
+) -> Result<(Vec<FileChange>, Vec<String>)> {
+    validate_git_rev_arg(base, "base")?;
+    let mut cmd = git_cmd(workspace);
+    cmd.arg("-c")
         .arg("core.quotePath=false")
         .arg("diff")
         .arg("--raw")
         .arg("--no-renames")
         .arg("--relative")
+        .arg("--ignore-submodules=none")
         .arg("-z");
-    if head.is_empty() {
-        cmd.arg(base);
+    if let Some(h) = head {
+        validate_git_rev_arg(h, "head")?;
+        cmd.arg(base).arg(h).arg("--");
     } else {
-        cmd.arg(format!("{base}..{head}"));
+        cmd.arg(base).arg("--");
     }
     let out = cmd.output().context("failed to run git diff --raw")?;
     if !out.status.success() {
@@ -214,6 +241,7 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
         );
     }
     let mut changes = Vec::new();
+    let mut gitlinks = Vec::new();
     let mut parts = out.stdout.split(|&b| b == 0);
     while let Some(meta_bytes) = parts.next() {
         if meta_bytes.is_empty() {
@@ -226,7 +254,10 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
         };
         let fields: Vec<&str> = rest.split_whitespace().collect();
         if fields.len() != 5 {
-            bail!("unexpected git diff --raw field count ({}): {meta_str:?}", fields.len());
+            bail!(
+                "unexpected git diff --raw field count ({}): {meta_str:?}",
+                fields.len()
+            );
         }
         let (old_mode, new_mode, status_str) = (fields[0], fields[1], fields[4]);
         let [status_byte] = status_str.as_bytes() else {
@@ -244,22 +275,29 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
             ChangeKind::Deleted => FileChangeKind::Deleted,
             ChangeKind::TypeChanged => FileChangeKind::TypeChanged,
         };
-        // P0.6: Retargeting a symlink (120000 -> 120000) alters referent topology even when Git
-        // reports `M`; upgrade to TypeChanged so stale drift fails closed to Bazel!
-        if kind == FileChangeKind::Modified && (old_mode == "120000" || new_mode == "120000") {
+        let is_gitlink = old_mode == "160000" || new_mode == "160000";
+        // Retargeting a symlink (`120000`) or updating a submodule gitlink (`160000`)
+        // alters referent/package topology even when Git reports `M`; upgrade to
+        // `TypeChanged` so stale drift and `mq-impact` fail closed as structural.
+        if kind == FileChangeKind::Modified
+            && (matches!(old_mode, "120000" | "160000")
+                || matches!(new_mode, "120000" | "160000"))
+        {
             kind = FileChangeKind::TypeChanged;
         }
         let path = std::str::from_utf8(path_bytes)
             .context("non-UTF8 path in git diff --raw")?
             .to_owned();
+        if is_gitlink {
+            gitlinks.push(path.clone());
+        }
         changes.push(FileChange { kind, path });
     }
 
-    // In working-tree mode (`head` empty), also include untracked files so newly created
+    // In working-tree mode (`head` is None), also include untracked files so newly created
     // `glob()` sources, headers, and `BUILD.bazel` files are never missed!
-    if head.is_empty() {
-        let untracked = std::process::Command::new("git")
-            .current_dir(workspace)
+    if head.is_none() {
+        let untracked = git_cmd(workspace)
             .args([
                 "-c",
                 "core.quotePath=false",
@@ -291,7 +329,13 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
             }
         }
     }
-    Ok(changes)
+    Ok((changes, gitlinks))
+}
+
+/// Strict `git diff --raw` reader (`head == ""` selects working-tree mode).
+pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<FileChange>> {
+    let head_opt = (!head.is_empty()).then_some(head);
+    git_name_status_with_gitlinks(workspace, base, head_opt).map(|(changes, _)| changes)
 }
 
 /// Computes changed external repo names between `base` and `head` from `MODULE.bazel.lock`.
@@ -310,29 +354,255 @@ pub fn changed_bzlmod_repos_between_strict(
     }
 }
 
-/// Backwards-compatible wrapper returning empty `Vec` on failure (prefer `_strict`).
+/// Distinguishes a live Git worktree from a genuine non-Git directory or a broken/bare/unavailable
+/// Git repository so callers fail closed on broken Git states instead of treating them as non-Git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceGitState {
+    InsideWorkTree,
+    NotGit,
+    Unavailable(String),
+}
 
-/// Resolves a Git ref to its full 40-hex commit SHA.
-pub fn git_rev_parse(workspace: &Path, rev: &str) -> Option<String> {
-    if rev.is_empty() {
+/// Detects whether `workspace` is inside a Git worktree, genuinely outside Git, or in a broken/bare
+/// Git state.
+pub fn detect_git_workspace(workspace: &Path) -> WorkspaceGitState {
+    let out = match git_cmd(workspace)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => return WorkspaceGitState::Unavailable(format!("failed to invoke git: {e}")),
+    };
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return if s.trim() == "true" {
+            WorkspaceGitState::InsideWorkTree
+        } else {
+            WorkspaceGitState::Unavailable("workspace is not inside a Git work tree (e.g. bare repo)".into())
+        };
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("not a git repository") {
+        WorkspaceGitState::NotGit
+    } else {
+        WorkspaceGitState::Unavailable(stderr.trim().to_string())
+    }
+}
+
+/// Structured Git-relative workspace scope preventing root/nested/invalid prefix collapse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceScope {
+    Root,
+    Nested(String),
+    NotGit,
+    Invalid(String),
+}
+
+/// Kind of verified Git object accepted for revision/baseline identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitObjectKind {
+    Commit,
+    Tree,
+}
+
+/// A verified, existing Git commit or tree object in the local object database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedGitObject {
+    /// Canonical lowercase full hex OID (40-hex SHA-1 or 64-hex SHA-256).
+    pub oid: String,
+    pub kind: GitObjectKind,
+    /// Canonical lowercase full hex OID of the root tree (`== oid` when `kind == Tree`).
+    pub tree_oid: String,
+}
+
+/// Returns true iff `s` is a canonical lowercase full Git hex OID (40-hex SHA-1 or 64-hex SHA-256).
+/// Rejects empty strings, symbolic refs (`HEAD`, `main`), abbreviated hashes, and uppercase hex.
+#[inline]
+pub fn is_canonical_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64)
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn git_rev_parse_peeled(workspace: &Path, spec: &str) -> Option<String> {
+    if spec.is_empty() || spec.starts_with('-') {
         return None;
     }
-    let out = Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--verify", rev])
+    let out = git_cmd(workspace)
+        .args(["rev-parse", "--verify", "--end-of-options", spec])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    is_canonical_hex_oid(&s).then_some(s)
+}
+
+fn git_object_type(workspace: &Path, oid: &str) -> Option<String> {
+    if !is_canonical_hex_oid(oid) {
+        return None;
+    }
+    let out = git_cmd(workspace)
+        .args(["cat-file", "-t", oid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Resolves any user-supplied Git ref/OID (`HEAD`, branch, tag, commit SHA, or tree SHA) to a
+/// **verified existing** commit or tree object in the local Git ODB.
+/// Rejects nonexistent 40-hex OIDs (which bare `git rev-parse --verify` accepts!).
+pub fn resolve_git_object(workspace: &Path, rev: &str) -> Option<VerifiedGitObject> {
+    let rev = rev.trim();
+    if rev.is_empty() || rev.starts_with('-') {
+        return None;
+    }
+    let raw_oid = git_rev_parse_peeled(workspace, &format!("{rev}^{{object}}"))?;
+    match git_object_type(workspace, &raw_oid)?.as_str() {
+        "commit" => {
+            let tree_oid = git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{tree}}"))?;
+            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
+                return None;
+            }
+            Some(VerifiedGitObject {
+                oid: raw_oid,
+                kind: GitObjectKind::Commit,
+                tree_oid,
+            })
+        }
+        "tree" => Some(VerifiedGitObject {
+            oid: raw_oid.clone(),
+            kind: GitObjectKind::Tree,
+            tree_oid: raw_oid,
+        }),
+        "tag" => {
+            if let Some(commit_oid) =
+                git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{commit}}"))
+                && git_object_type(workspace, &commit_oid).as_deref() == Some("commit")
+            {
+                let tree_oid =
+                    git_rev_parse_peeled(workspace, &format!("{commit_oid}^{{tree}}"))?;
+                if git_object_type(workspace, &tree_oid).as_deref() == Some("tree") {
+                    return Some(VerifiedGitObject {
+                        oid: commit_oid,
+                        kind: GitObjectKind::Commit,
+                        tree_oid,
+                    });
+                }
+            }
+            let tree_oid = git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{tree}}"))?;
+            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
+                return None;
+            }
+            Some(VerifiedGitObject {
+                oid: tree_oid.clone(),
+                kind: GitObjectKind::Tree,
+                tree_oid,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a **stored** artifact identity (`TGR1` `baseline_sha` or `BDLT` `provenance.base_sha`).
+/// Strictly requires a canonical immutable full hex OID matching the repository's object format
+/// byte-for-byte (rejecting symbolic names like `"HEAD"`, `"main"`, 40-char abbreviations inside
+/// SHA-256 repositories, or missing objects), and proves existence.
+pub fn resolve_stored_git_object(workspace: &Path, stored_oid: &str) -> Option<VerifiedGitObject> {
+    if !is_canonical_hex_oid(stored_oid) {
+        return None;
+    }
+    // Verify exact full-OID equality against the repository's object format (rejects 40-char
+    // abbreviations inside 64-char SHA-256 repositories!).
+    let resolved_full = git_rev_parse_peeled(workspace, &format!("{stored_oid}^{{object}}"))?;
+    if resolved_full != stored_oid {
+        return None;
+    }
+    match git_object_type(workspace, stored_oid)?.as_str() {
+        "commit" => {
+            let tree_oid = git_rev_parse_peeled(workspace, &format!("{stored_oid}^{{tree}}"))?;
+            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
+                return None;
+            }
+            Some(VerifiedGitObject {
+                oid: stored_oid.to_string(),
+                kind: GitObjectKind::Commit,
+                tree_oid,
+            })
+        }
+        "tree" => Some(VerifiedGitObject {
+            oid: stored_oid.to_string(),
+            kind: GitObjectKind::Tree,
+            tree_oid: stored_oid.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Resolves a Git ref to its verified full hex OID (commit or tree; rejects nonexistent OIDs).
+pub fn git_rev_parse(workspace: &Path, rev: &str) -> Option<String> {
+    resolve_git_object(workspace, rev).map(|o| o.oid)
+}
+
+/// Resolves a Git ref to its verified root tree OID (`<rev>^{tree}`).
+pub fn git_tree_sha(workspace: &Path, rev: &str) -> Option<String> {
+    resolve_git_object(workspace, rev).map(|o| o.tree_oid)
+}
+
+/// Returns the structured Git-relative workspace root scope without trimming spaces or rewriting
+/// literal POSIX backslashes, distinguishing `Root`, `Nested`, `NotGit`, and `Invalid`.
+pub fn git_workspace_scope(workspace: &Path) -> WorkspaceScope {
+    match detect_git_workspace(workspace) {
+        WorkspaceGitState::NotGit => return WorkspaceScope::NotGit,
+        WorkspaceGitState::Unavailable(reason) => return WorkspaceScope::Invalid(reason),
+        WorkspaceGitState::InsideWorkTree => {}
+    }
+    let out = match git_cmd(workspace)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => return WorkspaceScope::Invalid(format!("failed to run git --show-prefix: {e}")),
+    };
+    if !out.status.success() {
+        return WorkspaceScope::Invalid(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        );
+    }
+    let Ok(raw) = String::from_utf8(out.stdout) else {
+        return WorkspaceScope::Invalid("non-UTF8 workspace prefix".into());
+    };
+    // Strip ONLY Git's trailing newline (`\r\n` or `\n`) and trailing directory slash `/` —
+    // never trim leading/trailing spaces or collapse POSIX backslashes!
+    let no_nl = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(&raw);
+    let prefix = no_nl.strip_suffix('/').unwrap_or(no_nl);
+    if prefix.is_empty() {
+        WorkspaceScope::Root
+    } else {
+        WorkspaceScope::Nested(prefix.to_string())
+    }
+}
+
+/// Returns the normalized Git-relative workspace root prefix (`""` at repo root, `"mobile"` in
+/// `<repo>/mobile`), or `None` outside a Git repository / on invalid UTF-8 prefix.
+pub fn git_workspace_prefix(workspace: &Path) -> Option<String> {
+    match git_workspace_scope(workspace) {
+        WorkspaceScope::Root => Some(String::new()),
+        WorkspaceScope::Nested(p) => Some(p),
+        WorkspaceScope::NotGit | WorkspaceScope::Invalid(_) => None,
+    }
 }
 
 /// Resolves `<git-common-dir>` as an absolute (or workspace-joined) path for worktrees and primary checkouts.
 pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .current_dir(workspace)
+    let out = git_cmd(workspace)
         .args(["rev-parse", "--git-common-dir"])
         .output()
         .ok()?;
@@ -347,13 +617,80 @@ pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p } else { workspace.join(p) })
 }
 
-/// Returns true iff `workspace` is a clean Git working tree (ignoring Bazel's own root
-/// convenience symlinks like `bazel-bin`/`bazel-out`/`bazel-testlogs`/`bazel-<ws>`).
-/// Returns false on non-Git dirs or Git errors (fail closed for provenance attribution).
+fn git_toplevel(workspace: &Path) -> Option<PathBuf> {
+    let out = git_cmd(workspace)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let no_nl = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(&raw);
+    (!no_nl.is_empty()).then(|| PathBuf::from(no_nl))
+}
+
+/// Returns true iff `workspace` is inside a complete, non-sparse, clean Git worktree with zero
+/// skip-worktree or assume-unchanged index entries, zero dirty/untracked submodules, and zero
+/// untracked files (ignoring only Bazel's exact root convenience symlinks `bazel-bin`, `bazel-out`,
+/// `bazel-testlogs`, and `bazel-<ws_dirname>`).
+/// Note: `.gitignore`d files are not checked by Git status — authoritative shared baselines should
+/// be built from an isolated clean checkout (see `spec/AXIOMS.md` `AX-GIT-10`).
 pub fn git_workspace_is_clean(workspace: &Path) -> bool {
-    let Ok(out) = Command::new("git")
-        .current_dir(workspace)
-        .args(["status", "--porcelain"])
+    if detect_git_workspace(workspace) != WorkspaceGitState::InsideWorkTree {
+        return false;
+    }
+    let Some(toplevel) = git_toplevel(workspace) else {
+        return false;
+    };
+    let ws_prefix = match git_workspace_scope(workspace) {
+        WorkspaceScope::Root => String::new(),
+        WorkspaceScope::Nested(p) => p,
+        WorkspaceScope::NotGit | WorkspaceScope::Invalid(_) => return false,
+    };
+
+    // 1. Reject sparse checkouts (`core.sparseCheckout=true`), which omit tracked packages cleanly.
+    if let Ok(sparse_out) = git_cmd(&toplevel)
+        .args(["config", "--bool", "core.sparseCheckout"])
+        .output()
+        && sparse_out.status.success()
+        && String::from_utf8_lossy(&sparse_out.stdout).trim() == "true"
+    {
+        return false;
+    }
+
+    // 2. Scan the ENTIRE repository index with NUL-delimited `git ls-files -v -z`:
+    //    only ordinary uppercase `H ` records are clean; reject skip-worktree (`S`/`s`),
+    //    assume-unchanged (any lowercase flag `h`/`s`/`r`/`c`/`k`/`m`), and any unexpected tag!
+    let Ok(ls_out) = git_cmd(&toplevel).args(["ls-files", "-v", "-z"]).output() else {
+        return false;
+    };
+    if !ls_out.status.success() {
+        return false;
+    }
+    for rec in ls_out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        if rec.len() < 3 || rec[0] != b'H' || rec[1] != b' ' {
+            return false;
+        }
+    }
+
+    // 3. Check working tree + untracked + submodules with NUL-delimited porcelain output.
+    let Ok(out) = git_cmd(&toplevel)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ])
         .output()
     else {
         return false;
@@ -361,17 +698,46 @@ pub fn git_workspace_is_clean(workspace: &Path) -> bool {
     if !out.status.success() {
         return false;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().all(|line| {
-        if let Some(rel) = line.strip_prefix("?? ") {
-            let trimmed = rel.trim();
-            if !trimmed.contains('/') && trimmed.starts_with("bazel-") {
-                let p = workspace.join(trimmed);
-                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    return true;
-                }
-            }
+    let ws_basename = workspace
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| workspace.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let ws_convenience_link = ws_basename.map(|b| format!("bazel-{b}"));
+
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
         }
-        false
-    })
+        let Ok(line) = std::str::from_utf8(rec) else {
+            return false;
+        };
+        let Some(rel_from_top) = line.strip_prefix("?? ") else {
+            return false;
+        };
+        // Strip nested workspace prefix (if any) so we only consider direct workspace-root links.
+        let rel_in_ws = if ws_prefix.is_empty() {
+            rel_from_top
+        } else {
+            match rel_from_top.strip_prefix(&format!("{ws_prefix}/")) {
+                Some(r) => r,
+                None => return false,
+            }
+        };
+        let is_known_bazel_link = matches!(
+            rel_in_ws,
+            "bazel-bin" | "bazel-out" | "bazel-testlogs"
+        ) || ws_convenience_link.as_deref() == Some(rel_in_ws);
+        if !is_known_bazel_link {
+            return false;
+        }
+        let link_path = toplevel.join(rel_from_top);
+        if !link_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return false;
+        }
+    }
+    true
 }

@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 env:
-  # Bump when upgrading bazel-delta or changing snapshot semantics to cleanly rotate caches.
-  BAZEL_DELTA_VERSION: "0.1.0"
-  BDLT_SCHEMA: "bdlt1"
-  BDLC_SCHEMA: "bdlc2"
+  BAZEL_DELTA_VERSION: "0.2.0"
+  # Prevent Git Bash on Windows from rewriting Bazel labels like `//:windows_x86_64` or `//...`.
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
 
 jobs:
   bazel-ci:
@@ -19,84 +21,185 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: //:linux_x86_64
-            platform_slug: linux-x86_64
-          - os: macos-14
+            flags_hash: linux-x86_64
+            asset: bazel-delta-linux-x86_64.tar.gz
+          - os: macos-15
             platform: //:macos_arm64
-            platform_slug: macos-arm64
+            flags_hash: macos-arm64
+            asset: bazel-delta-macos-arm64.tar.gz
           - os: windows-latest
             platform: //:windows_x86_64
-            platform_slug: windows-x86_64
+            flags_hash: windows-x86_64
+            asset: bazel-delta-windows-x86_64.zip
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # Shallow checkout containing HEAD and PR base.sha (no full history needed).
+          # Full history ensures both event endpoints and stale TGR1 baseline trees are reachable
+          # for strict drift diffs (shallow depth-1 clones lack the PR base commit).
           fetch-depth: 0
 
-      - name: Restore file stat cache
+      - name: Install pinned bazel-delta (verified against SHA256SUMS.txt)
+        shell: bash
+        run: |
+          BIN_DIR="$RUNNER_TEMP/bazel-delta-bin"
+          mkdir -p "$BIN_DIR"
+          BASE_URL="https://github.com/stefanpenner/bazel-delta/releases/download/v${BAZEL_DELTA_VERSION}"
+          curl -fsSL "$BASE_URL/${{ matrix.asset }}" -o "$BIN_DIR/${{ matrix.asset }}"
+          curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$BIN_DIR/SHA256SUMS.txt"
+          (
+            cd "$BIN_DIR"
+            EXPECTED=$(grep "  ${{ matrix.asset }}$" SHA256SUMS.txt | awk '{print $1}')
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACTUAL=$(sha256sum "${{ matrix.asset }}" | awk '{print $1}')
+            else
+              ACTUAL=$(shasum -a 256 "${{ matrix.asset }}" | awk '{print $1}')
+            fi
+            [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]
+            case "${{ matrix.asset }}" in
+              *.tar.gz) tar -xzf "${{ matrix.asset }}" ;;
+              *.zip)    unzip -qo "${{ matrix.asset }}" ;;
+            esac
+          )
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/bazel-delta" --version
+
+      # Store all cache artifacts under $RUNNER_TEMP so they never dirty the Git working tree.
+      - name: Compute tree-addressed cache keys
+        id: keys
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bazel-delta"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            BASE_REF="${{ github.event.merge_group.base_sha }}"
+          else
+            BASE_REF="${{ github.sha }}"
+          fi
+
+          # Tree-addressed keys (`<ref>^{tree}`) deduplicate squash-merges & identical trees.
+          # Note: GitHub Actions scopes `actions/cache` by ref — only `push` to the default branch
+          # (`main`) publishes baselines visible to all PRs and `merge_group` runs. For cross-PR or
+          # merge-group-to-main promotion, back storage with a trusted external CAS (S3/GCS/R2).
+          TGR1_KEY=$(bazel-delta cache-key --kind tgr1 --tree --ref "$BASE_REF" --flags-hash "${{ matrix.flags_hash }}")
+          SNAP_KEY=$(bazel-delta cache-key --kind snapshot --tree --ref "$BASE_REF" --platform "${{ matrix.platform }}")
+          STAT_KEY=$(bazel-delta cache-key --kind stat --gha --platform "${{ matrix.platform }}")
+          TGR1_PREFIX="${TGR1_KEY%-tree-*}-tree-"
+          STAT_PREFIX="${STAT_KEY%-${{ github.sha }}}"
+
+          {
+            echo "base_ref=$BASE_REF"
+            echo "tgr1_key=$TGR1_KEY"
+            echo "tgr1_prefix=$TGR1_PREFIX"
+            echo "snap_key=$SNAP_KEY"
+            echo "stat_key=$STAT_KEY"
+            echo "stat_prefix=$STAT_PREFIX"
+          } >> "$GITHUB_OUTPUT"
+
+      # Stat cache speeds up `generate-hashes` on `push` (not consumed by `diff` on PRs).
+      - name: Restore file stat cache (push publisher only)
+        if: github.event_name == 'push'
         uses: actions/cache@v4
         with:
-          path: .bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc
-          key: bazel-delta-stat-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.sha }}
+          path: ${{ runner.temp }}/bazel-delta/stat.bdlc
+          key: ${{ steps.keys.outputs.stat_key }}
           restore-keys: |
-            bazel-delta-stat-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}-
+            ${{ steps.keys.outputs.stat_prefix }}
 
-      # On push to main: publish versioned base snapshot for PRs to restore in ~100ms.
-      - name: Generate main snapshot
+      # Authoritative publisher on `push` to `main`: fail closed if workspace becomes dirty/partial.
+      # Note: Replace `//:linux_x86_64` etc. with your repository's real platform labels, and add
+      # your main-branch `bazel test //...` step if this workflow also validates pushes to `main`.
+      - name: Publish main TGR1 reverse index and BDLT v4 snapshot
         if: github.event_name == 'push'
         shell: bash
         run: |
-          mkdir -p .bazel-delta/snapshots .bazel-delta/cache
+          bazel-delta index-skr1 \
+            --tree-sha \
+            --require-clean-attribution \
+            --compress \
+            --flags-hash "${{ matrix.flags_hash }}" \
+            --bazel-arg="--platforms=${{ matrix.platform }}" \
+            --output "$RUNNER_TEMP/bazel-delta/rdeps.tgr1.zst"
+
           bazel-delta generate-hashes \
-            ".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt" \
+            "$RUNNER_TEMP/bazel-delta/base.bdlt" \
+            --tree-sha \
+            --require-clean-attribution \
             --cquery \
             --platforms="${{ matrix.platform }}" \
-            --universe-scope="//..." \
-            --cache ".bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc"
+            --cache "$RUNNER_TEMP/bazel-delta/stat.bdlc"
 
-      - name: Save main snapshot to GitHub Actions cache
+      - name: Save main TGR1 baseline to GitHub Actions cache
         if: github.event_name == 'push'
         uses: actions/cache/save@v4
         with:
-          path: .bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt
-          key: bazel-delta-snap-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.sha }}
+          path: ${{ runner.temp }}/bazel-delta/rdeps.tgr1.zst
+          key: ${{ steps.keys.outputs.tgr1_key }}
 
-      # On pull_request: restore exact base.sha snapshot (cache hit = 1x cquery + <1ms diff).
-      - id: base-snap
-        if: github.event_name == 'pull_request'
+      - name: Save main BDLT v4 snapshot to GitHub Actions cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bazel-delta/base.bdlt
+          key: ${{ steps.keys.outputs.snap_key }}
+
+      # On pull_request and merge_group:
+      # 1. Restore TGR1 (exact tree hit -> 0-Bazel diff; prefix hit -> validated stale-drift widening).
+      - id: restore-tgr1
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         uses: actions/cache/restore@v4
         with:
-          path: .bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt
-          key: bazel-delta-snap-${{ env.BAZEL_DELTA_VERSION }}-${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-${{ github.event.pull_request.base.sha }}
+          path: ${{ runner.temp }}/bazel-delta/rdeps.tgr1.zst
+          key: ${{ steps.keys.outputs.tgr1_key }}
+          restore-keys: |
+            ${{ steps.keys.outputs.tgr1_prefix }}
 
-      - name: Compute impacted tests and run Bazel
-        if: github.event_name == 'pull_request'
+      # 2. Restore exact-tree BDLT v4 fallback snapshot (NO prefix restore; provenance is verified
+      #    independently inside `bazel-delta diff` via `admit_base_snapshot`).
+      - id: restore-snap
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bazel-delta/base.bdlt
+          key: ${{ steps.keys.outputs.snap_key }}
+
+      - name: Compute impacted targets and run Bazel
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
         run: |
-          mkdir -p .bazel-delta/snapshots .bazel-delta/cache
-          BASE_SNAP=".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-main.bdlt"
-          HEAD_SNAP=".bazel-delta/snapshots/${{ env.BDLT_SCHEMA }}-${{ matrix.platform_slug }}-head.bdlt"
-          STAT_CACHE=".bazel-delta/cache/${{ env.BDLC_SCHEMA }}-${{ matrix.platform_slug }}.bdlc"
+          IMPACTED="$RUNNER_TEMP/bazel-delta/impacted.txt"
+          rm -f "$IMPACTED"
 
-          if [ "${{ steps.base-snap.outputs.cache-hit }}" == "true" ]; then
-            bazel-delta diff \
-              --base "${{ github.event.pull_request.base.sha }}" \
-              --head HEAD \
-              --cquery \
-              --platforms="${{ matrix.platform }}" \
-              --base-snapshot "$BASE_SNAP" > impacted.txt
-          else
-            # Cache miss fallback: still 1x Bazel invocation, zero git checkout.
-            bazel-delta diff \
-              --base "${{ github.event.pull_request.base.sha }}" \
-              --head HEAD \
-              --cquery \
-              --platforms="${{ matrix.platform }}" > impacted.txt
+          DIFF_ARGS=(
+            diff
+            --base "${{ steps.keys.outputs.base_ref }}"
+            --head HEAD
+            --cquery
+            --platforms="${{ matrix.platform }}"
+            --flags-hash "${{ matrix.flags_hash }}"
+            --target-pattern-file "$IMPACTED"
+          )
+          if [ -f "$RUNNER_TEMP/bazel-delta/rdeps.tgr1.zst" ]; then
+            DIFF_ARGS+=(--skr1 "$RUNNER_TEMP/bazel-delta/rdeps.tgr1.zst")
+          fi
+          if [ "${{ steps.restore-snap.outputs.cache-hit }}" = "true" ] && [ -f "$RUNNER_TEMP/bazel-delta/base.bdlt" ]; then
+            DIFF_ARGS+=(--base-snapshot "$RUNNER_TEMP/bazel-delta/base.bdlt")
           fi
 
-          if [ -s impacted.txt ]; then
-            xargs bazel test --build_tests_only=false --platforms="${{ matrix.platform }}" < impacted.txt
+          bazel-delta "${DIFF_ARGS[@]}"
+
+          if [ ! -f "$IMPACTED" ]; then
+            echo "::error::bazel-delta did not produce $IMPACTED"
+            exit 1
+          fi
+
+          if [ -s "$IMPACTED" ]; then
+            bazel test \
+              --build_tests_only=false \
+              --platforms="${{ matrix.platform }}" \
+              --target_pattern_file="$IMPACTED"
           else
-            echo "No impacted targets for ${{ matrix.platform_slug }}."
+            echo "No impacted targets for ${{ matrix.flags_hash }}."
           fi

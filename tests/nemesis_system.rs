@@ -105,16 +105,18 @@ fn n03_wrong_valid_base_snapshot_does_not_suppress_deleted_glob() {
         rule_target("//p:files", "filegroup", &["//p:a.txt"], &[]),
     ]);
 
-    // 1. Generate a valid BDLT v4 snapshot at HEAD (`sha_b`) via scripted Bazel.
+    // 1. Generate a valid, clean BDLT v4 snapshot at HEAD (`sha_b`) via scripted Bazel
+    //    (keep fake binary and output snapshot outside `ws.path()` so the checkout stays clean!).
+    let fake_gen_dir = TempDir::new().unwrap();
     let fake_gen = ScriptedBazel::create(
-        ws.path(),
+        fake_gen_dir.path(),
         &[FakeBazelResponse {
             exit_code: 0,
             stdout_bytes: head_wire.clone(),
             stderr_bytes: vec![],
         }],
     );
-    let wrong_snap = ws.path().join("head_as_base.bdlt");
+    let wrong_snap = fake_gen_dir.path().join("head_as_base.bdlt");
     let gen_out = ws.run_delta(&[
         "generate-hashes",
         wrong_snap.to_str().unwrap(),

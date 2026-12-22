@@ -1905,3 +1905,382 @@ genrule(
         );
     }
 }
+
+/// Real-Bazel + real-Git boundary witness for opt-in `--tree-sha` baselines across a squash-merge
+/// and depth-1 clone where the producing ephemeral commit is absent from the local Git ODB:
+/// - `index-skr1 --tree-sha` hits `diff --skr1` and `mq-impact --skr1` with 0 Bazel calls
+/// - Default commit-addressed `index-skr1` fails closed when the ephemeral commit is absent
+/// - `generate-hashes --tree-sha` hits `diff --base-snapshot` (`base_snapshot_hit == true`)
+/// - `mq-impact --skr1` enforces `AX-GIT-07` (`ErrorOrTimeout`) when checkout HEAD != `req.base_sha`
+#[test]
+fn real_bazel_tree_sha_squash_merge_depth1_clone_and_ax_git_07_e2e() {
+    if !has_bazel() {
+        return;
+    }
+
+    let origin_dir = TempDir::new().unwrap();
+    let origin = origin_dir.path();
+    let _origin_guard = common::BazelShutdownGuard::new(origin);
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(origin, &["init", "-b", "main"]);
+    run_git(origin, &["config", "user.email", "test@example.com"]);
+    run_git(origin, &["config", "user.name", "Test"]);
+
+    write_file(origin, "MODULE.bazel", "module(name = \"tree_e2e\")\n");
+    write_file(origin, "lib/data.txt", "v0\n");
+    write_file(
+        origin,
+        "lib/BUILD.bazel",
+        r#"
+exports_files(["data.txt"])
+filegroup(
+    name = "data",
+    srcs = ["data.txt"],
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        origin,
+        "app/BUILD.bazel",
+        r#"
+genrule(
+    name = "app_gen",
+    srcs = ["//lib:data"],
+    outs = ["out.txt"],
+    cmd = "cp $(location //lib:data) $@",
+)
+"#,
+    );
+    run_git(origin, &["add", "."]);
+    run_git(origin, &["commit", "-m", "c0"]);
+    let c0 = run_git(origin, &["rev-parse", "HEAD"]);
+
+    // Ephemeral branch commit `c_ephem` producing tree `t1`.
+    run_git(origin, &["checkout", "-b", "ephem"]);
+    write_file(origin, "lib/data.txt", "v1\n");
+    run_git(origin, &["add", "."]);
+    run_git(origin, &["commit", "-m", "ephemeral merge-queue commit"]);
+    let c_ephem = run_git(origin, &["rev-parse", "HEAD"]);
+    let t1 = run_git(origin, &["rev-parse", "HEAD^{tree}"]);
+
+    let artifacts = TempDir::new().unwrap();
+    let tgr1_tree = artifacts.path().join("rdeps_tree.tgr1.zst");
+    let tgr1_commit = artifacts.path().join("rdeps_commit.tgr1.zst");
+    let snap_tree = artifacts.path().join("snap_tree.bdlt");
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+
+    for (args, label) in [
+        (
+            vec![
+                "index-skr1",
+                "-w",
+                origin.to_str().unwrap(),
+                "--tree-sha",
+                "--compress",
+                "--bazel-arg=--lockfile_mode=off",
+                "-o",
+                tgr1_tree.to_str().unwrap(),
+            ],
+            "index-skr1 --tree-sha",
+        ),
+        (
+            vec![
+                "index-skr1",
+                "-w",
+                origin.to_str().unwrap(),
+                "--compress",
+                "--bazel-arg=--lockfile_mode=off",
+                "-o",
+                tgr1_commit.to_str().unwrap(),
+            ],
+            "index-skr1 commit",
+        ),
+        (
+            vec![
+                "generate-hashes",
+                snap_tree.to_str().unwrap(),
+                "-w",
+                origin.to_str().unwrap(),
+                "--tree-sha",
+                "--bazelCommandOptions=--lockfile_mode=off",
+            ],
+            "generate-hashes --tree-sha",
+        ),
+    ] {
+        let out = Command::new(bin).args(&args).output().expect(label);
+        assert!(
+            out.status.success(),
+            "{label} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert_eq!(
+        bazel_delta::baseline::ReverseIndex::read_from_path(&tgr1_tree)
+            .unwrap()
+            .baseline_sha(),
+        t1
+    );
+    assert_eq!(
+        bazel_delta::baseline::ReverseIndex::read_from_path(&tgr1_commit)
+            .unwrap()
+            .baseline_sha(),
+        c_ephem
+    );
+    let loaded_snap = bazel_delta::snapshot::Snapshot::read_from_path(&snap_tree).unwrap();
+    assert_eq!(
+        loaded_snap.provenance.as_ref().unwrap().base_sha,
+        t1
+    );
+
+    // Squash-merge into `main` as `c_squash` (distinct commit SHA, identical tree `t1`).
+    run_git(origin, &["checkout", &c0]);
+    run_git(origin, &["checkout", "-B", "main"]);
+    write_file(origin, "lib/data.txt", "v1\n");
+    run_git(origin, &["add", "."]);
+    run_git(origin, &["commit", "-m", "squash commit on main"]);
+    let c_squash = run_git(origin, &["rev-parse", "HEAD"]);
+    assert_ne!(c_squash, c_ephem);
+    assert_eq!(run_git(origin, &["rev-parse", "HEAD^{tree}"]), t1);
+
+    // Depth-1 clone of `main` (`--no-local` works portably on all OSes and truly omits `c_ephem`).
+    let clone_parent = TempDir::new().unwrap();
+    let clone_ws = clone_parent.path().join("ws");
+    let clone_out = Command::new("git")
+        .args([
+            "clone",
+            "--no-local",
+            "--depth=1",
+            "--branch",
+            "main",
+            origin.to_str().unwrap(),
+            clone_ws.to_str().unwrap(),
+        ])
+        .output()
+        .expect("git clone --no-local --depth=1");
+    assert!(
+        clone_out.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    // Directly confirm `c_ephem` is absent from the clone ODB while `t1` IS present!
+    assert_eq!(bazel_delta::git::resolve_stored_git_object(&clone_ws, &c_ephem), None);
+    assert!(bazel_delta::git::resolve_stored_git_object(&clone_ws, &t1).is_some());
+    let _clone_guard = common::BazelShutdownGuard::new(&clone_ws);
+    run_git(&clone_ws, &["config", "user.email", "test@example.com"]);
+    run_git(&clone_ws, &["config", "user.name", "Test"]);
+
+    // Make a PR commit `c_pr` editing `lib/data.txt`.
+    write_file(&clone_ws, "lib/data.txt", "v2\n");
+    run_git(&clone_ws, &["add", "."]);
+    run_git(&clone_ws, &["commit", "-m", "pr edit"]);
+    let c_pr = run_git(&clone_ws, &["rev-parse", "HEAD"]);
+
+    // 1. Tree-addressed TGR1 resolves `c_squash..c_pr` with 0 Bazel calls!
+    let diff_tree = Command::new(bin)
+        .args([
+            "diff",
+            "-w",
+            clone_ws.to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--base",
+            &c_squash,
+            "--head",
+            &c_pr,
+            "--skr1",
+            tgr1_tree.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("diff tree tgr1");
+    assert!(
+        diff_tree.status.success(),
+        "tree-addressed TGR1 diff failed:\n{}",
+        String::from_utf8_lossy(&diff_tree.stderr)
+    );
+    let diff_tree_json: serde_json::Value = serde_json::from_slice(&diff_tree.stdout).unwrap();
+    assert_eq!(diff_tree_json["skr1_fast_path"], serde_json::Value::Bool(true));
+    let targets: Vec<&str> = diff_tree_json["impacted_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        targets.contains(&"//app:app_gen"),
+        "expected //app:app_gen from tree-addressed TGR1, got {targets:?}"
+    );
+
+    // 2. Commit-addressed TGR1 (`c_ephem` missing from clone) MUST fail closed (falls back to
+    //    `/nonexistent/bazel` instead of fabricating tree equivalence).
+    let diff_commit = Command::new(bin)
+        .args([
+            "diff",
+            "-w",
+            clone_ws.to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--base",
+            &c_squash,
+            "--head",
+            &c_pr,
+            "--skr1",
+            tgr1_commit.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("diff commit tgr1");
+    assert!(
+        !diff_commit.status.success(),
+        "commit-addressed TGR1 with evicted ephemeral commit must fail closed to Bazel"
+    );
+
+    // 3. Tree-addressed BDLT v4 snapshot matches `c_squash` (`base_snapshot_hit == true`)!
+    let diff_snap = Command::new(bin)
+        .args([
+            "diff",
+            "-w",
+            clone_ws.to_str().unwrap(),
+            "--base",
+            &c_squash,
+            "--head",
+            &c_pr,
+            "--base-snapshot",
+            snap_tree.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("diff tree snapshot");
+    assert!(
+        diff_snap.status.success(),
+        "tree-addressed BDLT diff failed:\n{}",
+        String::from_utf8_lossy(&diff_snap.stderr)
+    );
+    let diff_snap_json: serde_json::Value = serde_json::from_slice(&diff_snap.stdout).unwrap();
+    assert_eq!(
+        diff_snap_json["base_snapshot_hit"],
+        serde_json::Value::Bool(true),
+        "tree-addressed BDLT v4 snapshot must be admitted for squash commit sharing tree"
+    );
+
+    // 4. AX-GIT-07 on `mq-impact --skr1`: while checked out at `c_pr`, requesting `base_sha = c_squash`
+    //    MUST fail closed (`BarrierClass::ErrorOrTimeout`), NOT run TGR1 against `c_pr`'s filesystem!
+    let mq_req = serde_json::json!({
+        "schema_version": 1,
+        "base_sha": c_squash,
+        "changes": [{ "id": "item-1", "paths": ["lib/data.txt"] }]
+    });
+    let run_mq = |ws_path: &Path| -> serde_json::Value {
+        use std::io::Write;
+        let mut child = Command::new(bin)
+            .args([
+                "mq-impact",
+                "-w",
+                ws_path.to_str().unwrap(),
+                "--bazelPath",
+                "/nonexistent/bazel",
+                "--skr1",
+                tgr1_tree.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(mq_req.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "mq-impact failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let mismatch_resp = run_mq(&clone_ws);
+    assert_eq!(mismatch_resp["results"]["item-1"]["mode"], "barrier");
+    assert_eq!(
+        mismatch_resp["results"]["item-1"]["barrier_class"],
+        "error_or_timeout"
+    );
+
+    // 5. After checking out `c_squash` (and cleaning Bazel-generated untracked `MODULE.bazel.lock`
+    //    from step 3), `mq-impact --skr1` with tree-addressed TGR1 succeeds with 0 Bazel calls!
+    run_git(&clone_ws, &["checkout", "-f", &c_squash]);
+    run_git(&clone_ws, &["clean", "-fd"]);
+    let aligned_resp = run_mq(&clone_ws);
+    assert_eq!(aligned_resp["results"]["item-1"]["mode"], "scoped");
+    let affected: Vec<&str> = aligned_resp["results"]["item-1"]["affected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        affected.contains(&"//app:app_gen"),
+        "expected //app:app_gen from tree-addressed mq-impact, got {affected:?}"
+    );
+
+    // 6. AX-GIT-07 same-tree commit witness (in `origin` where BOTH `c_ephem` and `c_squash`
+    //    exist with IDENTICAL tree `t1`): checked out at `c_squash`, requesting commit-valued
+    //    `base_sha = c_ephem` MUST STILL fail closed (`ErrorOrTimeout`) even with tree-addressed TGR1!
+    run_git(origin, &["checkout", "-f", &c_squash]);
+    let same_tree_req = serde_json::json!({
+        "schema_version": 1,
+        "base_sha": c_ephem,
+        "changes": [{ "id": "same-tree", "paths": ["lib/data.txt"] }]
+    });
+    let mut child = Command::new(bin)
+        .args([
+            "mq-impact",
+            "-w",
+            origin.to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--skr1",
+            tgr1_tree.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(same_tree_req.to_string().as_bytes())
+            .unwrap();
+    }
+    let st_out = child.wait_with_output().unwrap();
+    assert!(st_out.status.success(), "{}", String::from_utf8_lossy(&st_out.stderr));
+    let st_resp: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_resp["results"]["same-tree"]["mode"], "barrier");
+    assert_eq!(
+        st_resp["results"]["same-tree"]["barrier_class"],
+        "error_or_timeout"
+    );
+}

@@ -11,7 +11,7 @@ use bazel_delta::baseline::{
     IndexWireFormat, ReverseIndex, publish_baseline_tgr1, resolve_all_skr1_paths, write_tgr1_atomic,
 };
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
-use bazel_delta::git::{canonicalize_file_changes, git_name_status};
+use bazel_delta::git::{canonicalize_file_changes, git_name_status_with_gitlinks};
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::mq_impact::{
@@ -19,8 +19,10 @@ use bazel_delta::mq_impact::{
     run_mq_impact as query_mq_impact,
 };
 use bazel_delta::policy::{
-    discover_global_seeds, index_flags_fingerprint, is_workspace_complete_query,
-    observe_git_revision_state, snapshot_flags_fingerprint,
+    SnapshotAnalysisOptions, WorkspaceScope, capture_clean_attribution, discover_global_seeds,
+    git_tree_sha, git_workspace_scope, index_flags_fingerprint_for_workspace,
+    is_workspace_complete_query, observe_git_revision_state, resolve_expected_index_flags,
+    resolve_git_object, snapshot_flags_fingerprint_full, verify_clean_attribution_stable,
 };
 use bazel_delta::skr1::{FEAT_WORKSPACE_COMPLETE, Skr1Index};
 use bazel_delta::snapshot::{
@@ -71,6 +73,7 @@ enum IndexFormatArg {
 enum CacheKeyKind {
     Snapshot,
     Stat,
+    Tgr1,
 }
 
 #[derive(Subcommand, Debug)]
@@ -174,6 +177,16 @@ struct GenerateHashesArgs {
     /// Extra Bazel query command flags.
     #[arg(long = "bazelCommandOptions", value_delimiter = ' ')]
     command_flags: Vec<String>,
+
+    /// Opt into content-addressed Git tree SHA (`HEAD^{tree}`) provenance attribution so
+    /// squash-merged commits sharing the same tree reuse this snapshot without re-hashing.
+    #[arg(long = "tree-sha")]
+    tree_sha: bool,
+
+    /// Fail with a non-zero exit code if clean, complete, non-partial Git attribution cannot be
+    /// verified before and after hashing (recommended for authoritative CI baseline publishing).
+    #[arg(long = "require-clean-attribution")]
+    require_clean_attribution: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -335,17 +348,36 @@ struct IndexSkr1Args {
     /// Zstd-compress the output (`rdeps.skr1.zst`).
     #[arg(long)]
     compress: bool,
+
+    /// Opt into content-addressed Git tree SHA (`HEAD^{tree}`) baseline attribution so
+    /// squash-merged commits sharing the same tree get an exact zero-drift hit even if the
+    /// producing ephemeral commit is no longer in the clone.
+    #[arg(long = "tree-sha")]
+    tree_sha: bool,
+
+    /// Fail with a non-zero exit code if clean, complete Git attribution cannot be verified
+    /// before and after indexing (recommended for authoritative CI baseline publishing).
+    #[arg(long = "require-clean-attribution")]
+    require_clean_attribution: bool,
 }
 
 #[derive(clap::Args, Debug)]
 struct CacheKeyArgs {
-    /// Cache kind (`snapshot` or `stat`).
+    /// Cache kind (`snapshot`, `stat`, or `tgr1`).
     #[arg(long, value_enum, default_value_t = CacheKeyKind::Snapshot)]
     kind: CacheKeyKind,
+
+    /// Path to the Bazel workspace root (used to resolve `--tree` and nested workspace scope).
+    #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+    workspace_path: PathBuf,
 
     /// Platform label or slug (e.g. `//:linux_x86_64` or `linux-x86_64`).
     #[arg(long, default_value = "default")]
     platform: String,
+
+    /// Optional explicit flags/config hash (preferred for `tgr1` cache keys).
+    #[arg(long = "flags-hash")]
+    flags_hash: Option<String>,
 
     /// Git commit SHA or ref to embed in the key (auto-inferred from `GITHUB_SHA` when `--gha` is set).
     #[arg(long = "ref")]
@@ -354,6 +386,10 @@ struct CacheKeyArgs {
     /// GitHub Actions mode: auto-infer `--ref` from `GITHUB_SHA`.
     #[arg(long)]
     gha: bool,
+
+    /// Resolve `--ref` to its verified Git root tree OID (`<ref>^{tree}`) and emit a `-tree-<oid>` key.
+    #[arg(long)]
+    tree: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -417,15 +453,35 @@ fn run_generate_hashes(args: GenerateHashesArgs) -> Result<()> {
         no_upload,
         startup_flags,
         command_flags,
+        tree_sha,
+        require_clean_attribution,
     } = args;
     let t0 = Instant::now();
+    let extra_seed_paths = seed_filepaths.clone();
     if !no_default_seeds {
         seed_filepaths.extend(discover_global_seeds(&workspace_path).paths);
     }
-    let rev = observe_git_revision_state(&workspace_path, None, None);
-    let base_sha = rev.checkout_head_sha.unwrap_or_default();
-    let workspace_clean = rev.workspace_clean;
-    let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
+    let pre_attr = capture_clean_attribution(&workspace_path, tree_sha);
+    if require_clean_attribution && pre_attr.is_none() {
+        anyhow::bail!(
+            "--require-clean-attribution failed before hashing: workspace `{}` is dirty, sparse, or non-Git",
+            workspace_path.display()
+        );
+    }
+    let snap_flags_hash = snapshot_flags_fingerprint_full(
+        &workspace_path,
+        cquery,
+        platforms.as_deref(),
+        &SnapshotAnalysisOptions {
+            universe_scope: universe_scope.as_deref(),
+            startup_flags: &startup_flags,
+            command_flags: &command_flags,
+            noimplicit_deps,
+            no_default_seeds,
+            include_all_targets,
+            extra_seed_paths: &extra_seed_paths,
+        },
+    );
     let query_for_prov = query.clone();
     let opts = BazelQueryOptions {
         bazel_bin: bazel_path,
@@ -448,11 +504,19 @@ fn run_generate_hashes(args: GenerateHashesArgs) -> Result<()> {
         &graph,
         &HashConfig {
             seed_filepaths,
-            workspace_root: Some(workspace_path),
+            workspace_root: Some(workspace_path.clone()),
             bzlmod_digests: None,
             cache_path: cache,
         },
     )?;
+    let base_sha = verify_clean_attribution_stable(&workspace_path, pre_attr.as_deref(), tree_sha);
+    let workspace_clean = !base_sha.is_empty();
+    if require_clean_attribution && (!workspace_clean || graph.partial_keep_going) {
+        anyhow::bail!(
+            "--require-clean-attribution failed after hashing: workspace_clean={workspace_clean}, partial_keep_going={}",
+            graph.partial_keep_going
+        );
+    }
     let mut snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
     snapshot.provenance = Some(SnapshotProvenance {
         base_sha,
@@ -561,10 +625,26 @@ fn run_rdeps(args: RdepsArgs) -> Result<()> {
     let seeds = discover_global_seeds(&workspace_path);
     let mut full_rebuild = false;
     if let Some(base) = git_base {
-        let rev = observe_git_revision_state(&workspace_path, Some(&base), git_head.as_deref());
-        let raw = git_name_status(&workspace_path, &base, git_head.as_deref().unwrap_or(""))?;
+        let frozen_base = resolve_git_object(&workspace_path, &base)
+            .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git base revision `{base}`"))?
+            .oid;
+        let frozen_head = match git_head.as_deref() {
+            Some(h) if h.trim().is_empty() => anyhow::bail!("explicit --git-head must not be empty"),
+            Some(h) => Some(
+                resolve_git_object(&workspace_path, h)
+                    .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git head revision `{h}`"))?
+                    .oid,
+            ),
+            None => None,
+        };
+        let rev =
+            observe_git_revision_state(&workspace_path, Some(&frozen_base), frozen_head.as_deref());
+        let (raw, gitlinks) =
+            git_name_status_with_gitlinks(&workspace_path, &frozen_base, frozen_head.as_deref())?;
         let canon = canonicalize_file_changes(&raw)?;
-        if git_head.is_some() && !rev.head_matches_checkout && !canon.is_empty() {
+        if !gitlinks.is_empty()
+            || (frozen_head.is_some() && !rev.head_matches_checkout && !canon.is_empty())
+        {
             full_rebuild = true;
         }
         changed_files.extend(canon.into_iter().map(|c| c.path.as_str().to_owned()));
@@ -675,8 +755,12 @@ fn run_mq_impact(args: MqImpactArgs) -> Result<()> {
     } else {
         cli_diff::discover_mq_skr1_candidates(&workspace_path)
     };
-    let effective_flags_hash = flags_hash
-        .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()));
+    let effective_flags_hash = resolve_expected_index_flags(
+        &workspace_path,
+        flags_hash,
+        std::env::var("MQ_SKR1_FLAGS_HASH").ok(),
+        None,
+    );
     let mut skr1_resp = None;
     for p in &skr1_candidates {
         let Ok(idx) = ReverseIndex::read_from_path(p) else {
@@ -743,21 +827,33 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         bazel_args,
         format,
         compress,
+        tree_sha,
+        require_clean_attribution,
     } = args;
     let t0 = Instant::now();
-    let rev = observe_git_revision_state(&workspace_path, None, None);
-    let baseline_sha = if rev.workspace_clean {
-        rev.checkout_head_sha.unwrap_or_else(|| "HEAD".to_string())
+    if flags_hash.trim().is_empty() {
+        anyhow::bail!("--flags-hash must not be empty");
+    }
+    let pre_attr = capture_clean_attribution(&workspace_path, tree_sha);
+    if require_clean_attribution && pre_attr.is_none() {
+        anyhow::bail!(
+            "--require-clean-attribution failed before indexing: workspace `{}` is dirty, sparse, or non-Git",
+            workspace_path.display()
+        );
+    }
+    let baseline_sha = if let Some(ref oid) = pre_attr {
+        oid.clone()
     } else {
         tracing::warn!(
             workspace = %workspace_path.display(),
-            "workspace has uncommitted edits during index-skr1; refusing clean HEAD SHA attribution"
+            "workspace is dirty, sparse, or non-Git during index-skr1; refusing clean SHA attribution"
         );
         String::new()
     };
     // Derive deterministic fingerprint from config-affecting `--bazel-arg` flags
-    // when `--flags-hash` was left at `"default"`.
-    let effective_flags_hash = index_flags_fingerprint(&flags_hash, &bazel_args);
+    // (and nested Git workspace prefix, if any) when `--flags-hash` was left at `"default"`.
+    let effective_flags_hash =
+        index_flags_fingerprint_for_workspace(&workspace_path, &flags_hash, &bazel_args);
     // Include transitive external action intermediaries (`deps(query)`) so
     // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
     let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
@@ -821,6 +917,18 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         Some(query_build_graph(&qopts)?)
     };
     let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+    // Re-verify HEAD and cleanliness/non-sparseness AFTER Bazel finishes so persistent mid-build
+    // edits or checkout moves refuse clean attribution.
+    skr1.baseline_sha =
+        verify_clean_attribution_stable(&workspace_path, pre_attr.as_deref(), tree_sha);
+    if require_clean_attribution
+        && (skr1.baseline_sha.is_empty()
+            || query_graph.as_ref().is_some_and(|g| g.partial_keep_going))
+    {
+        anyhow::bail!(
+            "--require-clean-attribution failed after indexing: workspace became dirty, moved HEAD, or query was partial"
+        );
+    }
     if is_workspace_complete_query(&query) {
         skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
     }
@@ -857,34 +965,82 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
 fn run_cache_key(args: CacheKeyArgs) -> Result<()> {
     let CacheKeyArgs {
         kind,
+        workspace_path,
         platform,
+        flags_hash,
         git_ref,
         gha,
+        tree,
     } = args;
     let ver = env!("CARGO_PKG_VERSION");
     let resolved_ref = match git_ref {
         Some(r) => r,
         None if gha => std::env::var("GITHUB_SHA")
             .context("--gha requires --ref or GITHUB_SHA")?,
+        // Portable uppercase `HEAD` for `--tree` (case-sensitive filesystems reject `head`);
+        // preserve legacy literal `"head"` suffix for non-tree string formatting.
+        None if tree => "HEAD".to_string(),
         None => "head".to_string(),
     };
-    let slug: String = platform
-        .trim_start_matches("//")
-        .trim_start_matches(':')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let sanitize = |raw: &str| -> String {
+        raw.trim_start_matches("//")
+            .trim_start_matches(':')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let raw_cfg = flags_hash.as_deref().unwrap_or(&platform);
+    let mut h = blake3::Hasher::new();
+    h.update(b"CACHE_KEY_V1\0");
+    h.update(&(raw_cfg.len() as u64).to_le_bytes());
+    h.update(raw_cfg.as_bytes());
+    let scope_tag = match git_workspace_scope(&workspace_path) {
+        WorkspaceScope::Root | WorkspaceScope::NotGit => None,
+        WorkspaceScope::Nested(prefix) => {
+            h.update(b"NESTED\0");
+            h.update(&(prefix.len() as u64).to_le_bytes());
+            h.update(prefix.as_bytes());
+            Some(prefix)
+        }
+        WorkspaceScope::Invalid(reason) => {
+            anyhow::bail!("cannot compute cache key for invalid Git workspace scope: {reason}");
+        }
+    };
+    let cfg_digest = h.finalize().to_hex();
+    let base_slug = sanitize(raw_cfg);
+    let cfg_slug = if scope_tag.is_some()
+        || raw_cfg
+            .trim_start_matches("//")
+            .trim_start_matches(':')
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        format!("{base_slug}-{}", &cfg_digest.as_str()[..12])
+    } else {
+        base_slug
+    };
     let (prefix, schema) = match kind {
         CacheKeyKind::Snapshot => ("snap", "bdlt4"),
         CacheKeyKind::Stat => ("stat", "bdlc3"),
+        CacheKeyKind::Tgr1 => ("tgr1", "tgr1v1"),
     };
-    println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
+    if tree {
+        let tree_oid = git_tree_sha(&workspace_path, &resolved_ref).with_context(|| {
+            format!(
+                "failed to resolve verified Git tree OID for `{resolved_ref}` in `{}`",
+                workspace_path.display()
+            )
+        })?;
+        println!("bazel-delta-{prefix}-{ver}-{schema}-{cfg_slug}-tree-{tree_oid}");
+    } else {
+        println!("bazel-delta-{prefix}-{ver}-{schema}-{cfg_slug}-{resolved_ref}");
+    }
     Ok(())
 }
 

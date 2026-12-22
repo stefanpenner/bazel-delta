@@ -134,33 +134,62 @@ pub fn run_mq_impact(
         });
     }
 
-    // When falling back to live Bazel query in a Git workspace, verify checked-out `HEAD`
-    // matches `req.base_sha` (failing closed if `req.base_sha` is empty, resolves differently, OR
-    // cannot be resolved at all) so we never silently analyze the wrong revision's target graph.
-    let rev = observe_git_revision_state(
-        workspace,
-        (!req.base_sha.is_empty()).then_some(req.base_sha.as_str()),
-        None,
-    );
-    if let Some(head_sha) = rev.checkout_head_sha.as_deref()
-        && !rev.base_matches_checkout
-    {
-        for change in needs_graph {
-            results.insert(
-                change.id.clone(),
-                ItemImpact::barrier_with(
-                    BarrierClass::ErrorOrTimeout,
-                    format!(
-                        "workspace HEAD ({head_sha}) does not match requested base_sha ({})",
-                        rev.base_sha.as_deref().unwrap_or(&req.base_sha)
+    // When falling back to live Bazel query in a Git workspace, verify:
+    // 1. Git state is not broken/unborn/bare (`Unavailable` -> fail closed!)
+    // 2. Checked-out `HEAD` aligns with `req.base_sha` (`AX-GIT-07`)
+    // 3. Working tree is clean and non-sparse (P0-07: live graph matches `base_sha`).
+    match crate::policy::detect_git_workspace(workspace) {
+        crate::policy::WorkspaceGitState::NotGit => {}
+        crate::policy::WorkspaceGitState::Unavailable(reason) => {
+            for change in needs_graph {
+                results.insert(
+                    change.id.clone(),
+                    ItemImpact::barrier_with(
+                        BarrierClass::ErrorOrTimeout,
+                        format!("Git workspace unavailable: {reason}"),
                     ),
-                ),
-            );
+                );
+            }
+            return Ok(ImpactResponse {
+                schema_version: 1,
+                results,
+            });
         }
-        return Ok(ImpactResponse {
-            schema_version: 1,
-            results,
-        });
+        crate::policy::WorkspaceGitState::InsideWorkTree => {
+            let rev = observe_git_revision_state(
+                workspace,
+                (!req.base_sha.is_empty()).then_some(req.base_sha.as_str()),
+                None,
+            );
+            let fail_reason = if rev.checkout_head_sha.is_none() {
+                Some("workspace HEAD could not be resolved (unborn or corrupt Git HEAD)".to_string())
+            } else if !rev.base_matches_checkout {
+                Some(format!(
+                    "workspace HEAD ({}) does not match requested base_sha ({})",
+                    rev.checkout_head_sha.as_deref().unwrap_or(""),
+                    rev.base_sha.as_deref().unwrap_or(&req.base_sha)
+                ))
+            } else if !rev.workspace_clean {
+                Some(
+                    "workspace is dirty, sparse, or has skip-worktree/assume-unchanged entries"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = fail_reason {
+                for change in needs_graph {
+                    results.insert(
+                        change.id.clone(),
+                        ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, reason.clone()),
+                    );
+                }
+                return Ok(ImpactResponse {
+                    schema_version: 1,
+                    results,
+                });
+            }
+        }
     }
 
     let query_expr = if cfg.query_expression.trim().is_empty() {
@@ -546,16 +575,74 @@ pub fn evaluate_mq_batch_tgr1(
     {
         bail!("unauthenticated baseline_sha or base_sha for TGR1 mq-impact");
     }
-    let canon_drift = if idx.baseline_sha() != base_sha {
-        let raw_drift = crate::git::git_name_status(workspace, &idx.baseline_sha(), base_sha).with_context(|| {
-            format!(
-                "failed to compute drift {}..{base_sha}; refusing stale TGR1",
-                idx.baseline_sha()
-            )
-        })?;
-        crate::git::canonicalize_file_changes(&raw_drift)?
-    } else {
-        Vec::new()
+
+    // AX-GIT-07 & P0-06/P0-07: Distinguish genuine non-Git directories from broken/unborn Git
+    // repos; inside a Git worktree require verified HEAD alignment AND clean non-sparse tree
+    // BEFORE reading workspace seeds or `workspace.join(norm).exists()`.
+    let (eval_base_sha, canon_drift) = match crate::policy::detect_git_workspace(workspace) {
+        crate::policy::WorkspaceGitState::Unavailable(reason) => {
+            bail!("Git workspace unavailable for TGR1 mq-impact: {reason}");
+        }
+        crate::policy::WorkspaceGitState::InsideWorkTree => {
+            let rev = observe_git_revision_state(workspace, Some(base_sha), None);
+            let Some(head_sha) = rev.checkout_head_sha.as_deref() else {
+                bail!("workspace HEAD could not be resolved (unborn or corrupt Git HEAD)");
+            };
+            if !rev.base_matches_checkout {
+                bail!(
+                    "workspace HEAD ({head_sha}) does not match requested base_sha ({})",
+                    rev.base_sha.as_deref().unwrap_or(base_sha)
+                );
+            }
+            if !rev.workspace_clean {
+                bail!("workspace is dirty, sparse, or has skip-worktree/assume-unchanged entries");
+            }
+            // Use the ALREADY-VERIFIED frozen base OID observed above (P1-13: no second ref resolution!).
+            let frozen_base = rev
+                .base_sha
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("requested base_sha `{base_sha}` could not be resolved"))?;
+            match crate::policy::resolve_baseline_match(workspace, idx.baseline_sha(), frozen_base)
+            {
+                crate::policy::BaselineMatch::Exact { eval_base_sha } => {
+                    (eval_base_sha, Vec::new())
+                }
+                crate::policy::BaselineMatch::Stale {
+                    stored_oid,
+                    target_oid,
+                } => {
+                    let (raw_drift, gitlinks) = crate::git::git_name_status_with_gitlinks(
+                        workspace,
+                        &stored_oid,
+                        Some(&target_oid),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to compute drift {stored_oid}..{target_oid}; refusing stale TGR1"
+                        )
+                    })?;
+                    if !gitlinks.is_empty() {
+                        bail!(
+                            "submodule gitlink drift in {stored_oid}..{target_oid}: {:?}",
+                            gitlinks
+                        );
+                    }
+                    (target_oid, crate::git::canonicalize_file_changes(&raw_drift)?)
+                }
+                crate::policy::BaselineMatch::Unavailable(reason) => {
+                    bail!("TGR1 baseline identity unavailable: {reason}");
+                }
+            }
+        }
+        crate::policy::WorkspaceGitState::NotGit => {
+            if idx.baseline_sha() != base_sha {
+                bail!(
+                    "stale TGR1 ({} != {base_sha}) cannot compute Git drift outside a Git repository",
+                    idx.baseline_sha()
+                );
+            }
+            (base_sha.to_string(), Vec::new())
+        }
     };
 
     let explicit_suites = extract_explicit_universe_suites(&cfg.universe);
@@ -709,7 +796,7 @@ pub fn evaluate_mq_batch_tgr1(
         };
 
         let req = Tgr1EvalRequest {
-            base_sha,
+            base_sha: &eval_base_sha,
             pr_flags_hash: pr_flags,
             require_flags_match: expected_flags_hash.is_some(),
             allow_stale_drift_widening: true,

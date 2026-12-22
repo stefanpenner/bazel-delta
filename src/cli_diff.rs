@@ -11,13 +11,19 @@ use bazel_delta::baseline::{ReverseIndex, resolve_all_skr1_paths, resolve_skr1_p
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
 use bazel_delta::fs_atomic::write_atomic_bytes;
-use bazel_delta::git::{self, canonicalize_file_changes, git_common_dir, git_name_status, git_rev_parse};
+use bazel_delta::git::{
+    self, canonicalize_file_changes, git_common_dir, git_name_status_with_gitlinks,
+    resolve_git_object,
+};
 use bazel_delta::glob::matches_glob;
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
 use bazel_delta::policy::{
-    discover_global_seeds, observe_git_revision_state, snapshot_flags_fingerprint,
+    BaselineMatch, SnapshotAdmission, admit_base_snapshot, capture_clean_attribution,
+    discover_global_seeds, observe_git_revision_state, resolve_baseline_match,
+    resolve_expected_index_flags, snapshot_flags_fingerprint_for_workspace,
+    verify_clean_attribution_stable,
 };
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotFormat, SnapshotProvenance, try_diff_snapshots,
@@ -157,10 +163,27 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
     let mut extra_full_globs = args.full_if.clone();
     extra_full_globs.extend(ws_seeds.posix_paths);
 
+    // Resolve and freeze Git endpoints ONCE at command entry (P1-11/12/13):
+    // rejects empty, option-shaped, or unresolvable refs before any engine invokes `git diff`.
+    let frozen_base = resolve_git_object(&args.workspace_path, &resolved.base)
+        .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git base revision `{}`", resolved.base))?
+        .oid;
+    let frozen_head: Option<String> = match resolved.head.as_deref() {
+        Some(h) if h.trim().is_empty() => {
+            anyhow::bail!("explicit --head revision must not be empty");
+        }
+        Some(h) => Some(
+            resolve_git_object(&args.workspace_path, h)
+                .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git head revision `{h}`"))?
+                .oid,
+        ),
+        None => None,
+    };
+
     let out = if let Some(fast) = try_tgr1_fast_path(
         &args.workspace_path,
-        &resolved.base,
-        resolved.head.as_deref(),
+        &frozen_base,
+        frozen_head.as_deref(),
         args.git_mq,
         explicit_write_head_snapshot,
         &args.query,
@@ -180,8 +203,8 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
         diff_via_bazel(
             &args.workspace_path,
             &args.bazel_path,
-            &resolved.base,
-            resolved.head.as_deref(),
+            &frozen_base,
+            frozen_head.as_deref(),
             resolved.base_snapshot,
             resolved.write_head_snapshot,
             args.query,
@@ -205,8 +228,8 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn try_tgr1_fast_path(
     workspace_path: &Path,
-    base: &str,
-    head: Option<&str>,
+    frozen_base: &str,
+    frozen_head: Option<&str>,
     git_mq: bool,
     explicit_write_head_snapshot: bool,
     query: &str,
@@ -221,8 +244,6 @@ fn try_tgr1_fast_path(
     flags_hash: Option<String>,
     t0: Instant,
 ) -> Option<DiffOutput> {
-    let base_sha = git_rev_parse(workspace_path, base).unwrap_or_else(|| base.to_string());
-    let platforms = platforms.map(str::to_string);
     // Zero-Bazel TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
     // Legacy `.skr1` files auto-convert into `Tgr1Index` inside `ReverseIndex::read_from_path`.
     let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
@@ -233,9 +254,12 @@ fn try_tgr1_fast_path(
     } else {
         Vec::new()
     };
-    let effective_flags_hash = flags_hash
-        .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()))
-        .or_else(|| platforms.clone());
+    let effective_flags_hash = resolve_expected_index_flags(
+        workspace_path,
+        flags_hash,
+        std::env::var("MQ_SKR1_FLAGS_HASH").ok(),
+        platforms,
+    );
     let workspace_wide_query = matches!(query.trim(), "//..." | "//...:*");
     let needs_exact_patterns = !rule_classes.is_empty()
         || exclude_tags.iter().any(|t| t != "manual")
@@ -245,15 +269,25 @@ fn try_tgr1_fast_path(
     if !explicit_write_head_snapshot
         && workspace_wide_query
         && !auto_skr1_candidates.is_empty()
-        && let Ok(pr_changes) = git_name_status(workspace_path, base, head.unwrap_or(""))
+        && let Ok((pr_changes, gitlink_paths)) =
+            git_name_status_with_gitlinks(workspace_path, frozen_base, frozen_head)
         && let Ok(canon_pr) = canonicalize_file_changes(&pr_changes)
-        && let Ok(lock_change) = git::diff_bzlmod_lockfile_strict(workspace_path, base, head)
+        && let Ok(lock_change) =
+            git::diff_bzlmod_lockfile_strict(workspace_path, frozen_base, frozen_head)
     {
         let mut full_triggers = Vec::new();
         for ch in &canon_pr {
             if let Some(pat) = full_if.iter().find(|pat| matches_glob(pat, ch.path.as_str())) {
                 full_triggers.push(serde_json::json!({ "file": ch.path.as_str(), "pattern": pat }));
             }
+        }
+        // P0-02: Any added, deleted, modified, or replaced submodule gitlink (`160000`) can
+        // alter arbitrary files/headers/BUILD files beneath the submodule -> force full rebuild!
+        for gl in &gitlink_paths {
+            full_triggers.push(serde_json::json!({
+                "file": gl,
+                "pattern": "gitlink_submodule_change"
+            }));
         }
         let global_seed_triggers: Vec<String> = canon_pr
             .iter()
@@ -288,25 +322,46 @@ fn try_tgr1_fast_path(
                 continue;
             }
             let tgr1_idx = &rev_idx.index;
-            let drift_vec = if !tgr1_idx.baseline_sha().is_empty()
-                && tgr1_idx.baseline_sha() != base_sha
-            {
-                match git_name_status(workspace_path, &tgr1_idx.baseline_sha(), &base_sha)
-                    .and_then(|dc| canonicalize_file_changes(&dc))
+            let (eval_base_sha, drift_vec) =
+                match resolve_baseline_match(workspace_path, tgr1_idx.baseline_sha(), frozen_base)
                 {
-                    Ok(dc) => Some(dc),
-                    Err(err) => {
+                    BaselineMatch::Exact { eval_base_sha } => (eval_base_sha, Some(Vec::new())),
+                    BaselineMatch::Stale {
+                        stored_oid,
+                        target_oid,
+                    } => {
+                        let d = git_name_status_with_gitlinks(
+                            workspace_path,
+                            &stored_oid,
+                            Some(&target_oid),
+                        )
+                        .and_then(|(dc, gl)| {
+                            if !gl.is_empty() {
+                                anyhow::bail!("submodule gitlink drift: {gl:?}");
+                            }
+                            canonicalize_file_changes(&dc)
+                        });
+                        match d {
+                            Ok(dc) => (target_oid, Some(dc)),
+                            Err(err) => {
+                                info!(
+                                    skr1 = %skr1_path.display(),
+                                    error = %err,
+                                    "failed to compute reverse-index drift; refusing stale candidate"
+                                );
+                                (target_oid, None)
+                            }
+                        }
+                    }
+                    BaselineMatch::Unavailable(reason) => {
                         info!(
                             skr1 = %skr1_path.display(),
-                            error = %err,
-                            "failed to compute reverse-index drift; refusing stale candidate"
+                            reason = %reason,
+                            "reverse-index baseline identity unavailable; skipping candidate"
                         );
-                        None
+                        continue;
                     }
-                }
-            } else {
-                Some(Vec::new())
-            };
+                };
             let drift_input = match &drift_vec {
                 Some(v) => DriftInput::Available(v),
                 None => DriftInput::Unavailable,
@@ -325,7 +380,7 @@ fn try_tgr1_fast_path(
                 )
             } else {
                 let req = Tgr1EvalRequest {
-                    base_sha: &base_sha,
+                    base_sha: &eval_base_sha,
                     pr_flags_hash: pr_flags,
                     require_flags_match: effective_flags_hash.is_some(),
                     allow_stale_drift_widening: true,
@@ -461,13 +516,15 @@ fn diff_via_bazel(
         std::thread::spawn(move || load_snapshot_from_path_or_url(&src))
     });
     // Defer `git status` checkout/cleanliness inspection until TGR1 misses or is skipped.
+    // Endpoints are ALREADY resolved & frozen at command entry (P1-13).
     let rev_state =
         observe_git_revision_state(&workspace_path, Some(&base), head.as_deref());
-    let base_sha = rev_state.base_sha.clone().unwrap_or_else(|| base.clone());
+    let frozen_base = base;
+    let frozen_head = head;
 
     // Strict Git adapter (never fall back to lossy `git::changed_files` on parse failure).
-    let raw_git_changes =
-        git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
+    let (raw_git_changes, gitlink_paths) =
+        git_name_status_with_gitlinks(&workspace_path, &frozen_base, frozen_head.as_deref())
             .context("failed to read strict git diff --name-status -z")?;
     let canon_changes = canonicalize_file_changes(&raw_git_changes)
         .context("failed to canonicalize git diff paths")?;
@@ -476,7 +533,7 @@ fn diff_via_bazel(
         .map(|c| c.path.as_str().to_string())
         .collect();
     let lock_change =
-        git::diff_bzlmod_lockfile_strict(&workspace_path, &base, head.as_deref())?;
+        git::diff_bzlmod_lockfile_strict(&workspace_path, &frozen_base, frozen_head.as_deref())?;
     let (changed_repos, lock_global_changed) = match lock_change {
         LockChange::Unchanged => (Vec::new(), false),
         LockChange::ChangedExact(repos) => (repos, false),
@@ -492,6 +549,13 @@ fn diff_via_bazel(
                 .map(|pat| serde_json::json!({ "file": f, "pattern": pat }))
         })
         .collect();
+    // P0-02: Any submodule gitlink change forces full rebuild (descendants may hold headers/BUILD).
+    for gl in &gitlink_paths {
+        full_rebuild_triggers.push(serde_json::json!({
+            "file": gl,
+            "pattern": "gitlink_submodule_change"
+        }));
+    }
     if lock_global_changed {
         full_rebuild_triggers.push(serde_json::json!({
             "file": "MODULE.bazel.lock",
@@ -506,20 +570,20 @@ fn diff_via_bazel(
 
     // When live Bazel queries a checkout that differs from explicit `--head` and
     // changes exist, fail closed to full rebuild so targets added in `--head` aren't missed.
-    if head.is_some() && !rev_state.head_matches_checkout && !canon_changes.is_empty() {
+    if frozen_head.is_some() && !rev_state.head_matches_checkout && !canon_changes.is_empty() {
         full_rebuild_triggers.push(serde_json::json!({
-            "file": head.as_deref().unwrap_or(""),
+            "file": frozen_head.as_deref().unwrap_or(""),
             "pattern": "checkout_head_mismatch"
         }));
     }
     let full_rebuild = !full_rebuild_triggers.is_empty();
-    let head_sha = if rev_state.head_matches_checkout {
-        rev_state.checkout_head_sha.unwrap_or_default()
+    let pre_head_attr = if rev_state.head_matches_checkout {
+        capture_clean_attribution(&workspace_path, false)
     } else {
-        String::new()
+        None
     };
-    let workspace_clean = rev_state.head_matches_checkout && rev_state.workspace_clean;
-    let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
+    let snap_flags_hash =
+        snapshot_flags_fingerprint_for_workspace(&workspace_path, cquery, platforms.as_deref());
     let query_for_prov = query.clone();
 
     let mut target_tags: std::collections::BTreeMap<String, Vec<String>> =
@@ -550,12 +614,14 @@ fn diff_via_bazel(
                     cache_path: None,
                 },
             )?;
+            let post_head_sha =
+                verify_clean_attribution_stable(&workspace_path, pre_head_attr.as_deref(), false);
             let mut head_snap = Snapshot::from_graph(&graph, &hashes, true);
             head_snap.provenance = Some(SnapshotProvenance {
-                base_sha: head_sha.clone(),
+                workspace_clean: !post_head_sha.is_empty(),
+                base_sha: post_head_sha,
                 query_expr: query_for_prov.clone(),
                 flags_hash: snap_flags_hash.clone(),
-                workspace_clean,
                 partial_keep_going: graph.partial_keep_going,
             });
             head_snap
@@ -564,10 +630,9 @@ fn diff_via_bazel(
                     format!("failed to write head snapshot to {}", snap_path.display())
                 })?;
         }
-        let base_snapshot_hit = base_snap_handle
-            .and_then(|h| h.join().ok().flatten())
-            .is_some();
-        (full_rebuild_patterns(&include_suites), base_snapshot_hit)
+        // P2-22: Full-rebuild branch does not admit/use `base_snapshot`; report `false`.
+        let _ = base_snap_handle.and_then(|h| h.join().ok().flatten());
+        (full_rebuild_patterns(&include_suites), false)
     } else {
         let global_seed_changed = !global_seed_triggers.is_empty() || full_rebuild;
 
@@ -596,25 +661,25 @@ fn diff_via_bazel(
         };
         let graph = query_build_graph(&opts)?;
         let raw_base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
-        // Reject a snapshot whose authenticated provenance explicitly belongs to a
-        // different revision/query/config; only suppress conservative deletion seeding when
-        // provenance is authenticated and matches `(base_sha, query, flags)`.
-        let base_snap = raw_base_snap.filter(|s| {
-            match &s.provenance {
-                Some(p) => {
-                    !p.partial_keep_going
-                        && p.workspace_clean
-                        && (p.base_sha.is_empty() || p.base_sha == base_sha)
-                        && (p.query_expr.is_empty() || p.query_expr == query_for_prov)
-                        && (p.flags_hash.is_empty() || p.flags_hash == snap_flags_hash)
+        // Single admission gate for both snapshot usability and deleted-glob suppression.
+        let (base_snap, trusted_base_snapshot) = match raw_base_snap {
+            Some(s) => match admit_base_snapshot(
+                &opts.workspace_path,
+                &s,
+                &frozen_base,
+                &query_for_prov,
+                &snap_flags_hash,
+            ) {
+                SnapshotAdmission::TrustedExact => (Some(s), true),
+                SnapshotAdmission::UnauthenticatedLegacy => (Some(s), false),
+                SnapshotAdmission::Rejected(reason) => {
+                    info!(reason = %reason, "rejected base snapshot provenance");
+                    (None, false)
                 }
-                None => true,
-            }
-        });
+            },
+            None => (None, false),
+        };
         let base_snapshot_hit = base_snap.is_some();
-        let trusted_base_snapshot = base_snap
-            .as_ref()
-            .is_some_and(|s| s.provenance_matches(&base_sha, &query_for_prov, &snap_flags_hash));
 
         // Expand explicit `--include-suite` labels (e.g. `//rbe:verify_matrix`) so
         // their affected `manual` member targets pass through while unrelated `manual`
@@ -763,12 +828,17 @@ fn diff_via_bazel(
                     cache_path: None,
                 },
             )?;
+            let post_head_sha = verify_clean_attribution_stable(
+                &opts.workspace_path,
+                pre_head_attr.as_deref(),
+                false,
+            );
             let mut head_snap = Snapshot::from_graph(&graph, &hashes, true);
             head_snap.provenance = Some(SnapshotProvenance {
-                base_sha: head_sha.clone(),
+                workspace_clean: !post_head_sha.is_empty(),
+                base_sha: post_head_sha,
                 query_expr: query_for_prov.clone(),
                 flags_hash: snap_flags_hash.clone(),
-                workspace_clean,
                 partial_keep_going: graph.partial_keep_going,
             });
 
