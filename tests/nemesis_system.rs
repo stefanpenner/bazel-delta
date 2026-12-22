@@ -1364,3 +1364,101 @@ fn r4_symlinks_nested_lockfile_module_include_bazelrc_comments_args_and_relative
         );
     }
 }
+
+/// Boundary witness: `--git-mq` with `MQ_LOCAL_BLOB_DIR` set MUST still take the zero-Bazel TGR1
+/// fast path when a matching baseline exists in `.git/mq/cache` (only an explicit
+/// `--write-head-snapshot` CLI flag bypasses TGR1 to materialize a BDLT snapshot).
+#[cfg(unix)]
+#[test]
+fn git_mq_local_blob_dir_uses_tgr1_fast_path_unless_explicit_write_head_snapshot() {
+    let ws = TestWorkspace::new();
+    ws.write("MODULE.bazel", "module(name = \"mq_blob_fast\")\n");
+    ws.write("p/BUILD.bazel", "");
+    ws.write("p/a.rs", "v1\n");
+    let sha_a = ws.commit_all("base");
+    ws.write("p/a.rs", "v2\n");
+    let sha_b = ws.commit_all("edit a.rs");
+
+    let mut skr1 = Skr1Index {
+        feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+        baseline_sha: sha_a.clone(),
+        flags_hash: "default".into(),
+        packages: vec!["p".into()],
+        targets: vec![Skr1Target {
+            label: "//p:t".into(),
+            pkg_id: 0,
+            rule_class: "rust_test".into(),
+            flags: TARGET_IS_TEST,
+            tags: vec![],
+        }],
+        artifacts: vec![Skr1Artifact { path: "p/a.rs".into(), is_tree: false }],
+        dep_set_count: 1,
+        art_to_depsets: Csr::from_adj(&[vec![0]]),
+        depset_to_parents: Csr::empty(1),
+        depset_to_actions: Csr::from_adj(&[vec![0]]),
+        declared_depset_to_actions: Csr::empty(1),
+        actions: vec![Skr1Action {
+            target_id: 0,
+            mnemonic: "Rustc".into(),
+            discovers_inputs: false,
+            is_no_cache: false,
+        }],
+        action_outputs: Csr::empty(1),
+        ..Default::default()
+    };
+    skr1.rebuild_lookups();
+    let cache_dir = ws.path().join(".git/mq/cache");
+    publish_baseline_tgr1(&cache_dir, "main", &Tgr1Index::from_skr1(&skr1), false).unwrap();
+    let blob_dir = ws.path().join(".git/mq/local-blob");
+
+    // 1. Implicit MQ_LOCAL_BLOB_DIR under `--git-mq`: MUST hit TGR1 with 0 Bazel calls!
+    let out_fast = std::process::Command::new(env!("CARGO_BIN_EXE_bazel-delta"))
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--rule-class",
+            "*_test",
+            "--json",
+        ])
+        .env("MQ_BASE_SHA", &sha_a)
+        .env("MQ_HEAD_SHA", &sha_b)
+        .env("MQ_LOCAL_BLOB_DIR", &blob_dir)
+        .output()
+        .expect("run diff --git-mq");
+    assert!(
+        out_fast.status.success(),
+        "diff --git-mq with MQ_LOCAL_BLOB_DIR must hit TGR1 fast path: {}",
+        String::from_utf8_lossy(&out_fast.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out_fast.stdout).unwrap();
+    assert_eq!(j["skr1_fast_path"], true);
+    assert_eq!(j["impacted_targets"], serde_json::json!(["//p:t"]));
+
+    // 2. Explicit `--write-head-snapshot`: MUST bypass TGR1 (and fail here since bazelPath is bogus).
+    let explicit_snap = blob_dir.join("explicit.bdlt");
+    let out_explicit = std::process::Command::new(env!("CARGO_BIN_EXE_bazel-delta"))
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--write-head-snapshot",
+            explicit_snap.to_str().unwrap(),
+            "--json",
+        ])
+        .env("MQ_BASE_SHA", &sha_a)
+        .env("MQ_HEAD_SHA", &sha_b)
+        .env("MQ_LOCAL_BLOB_DIR", &blob_dir)
+        .output()
+        .expect("run diff --write-head-snapshot");
+    assert!(
+        !out_explicit.status.success(),
+        "explicit --write-head-snapshot must bypass TGR1 fast path so the snapshot is written"
+    );
+}

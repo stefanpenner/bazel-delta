@@ -17,8 +17,8 @@ use bazel_delta::mq_impact::{
     ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
 };
 use bazel_delta::policy::{
-    discover_global_seeds, git_common_dir, index_flags_fingerprint, is_workspace_complete_query,
-    observe_git_revision_state, snapshot_flags_fingerprint,
+    discover_global_seeds, git_common_dir, git_rev_parse, index_flags_fingerprint,
+    is_workspace_complete_query, observe_git_revision_state, snapshot_flags_fingerprint,
 };
 use bazel_delta::skr1::{
     FEAT_WORKSPACE_COMPLETE, IndexWireFormat, ReverseIndex, Skr1Index, canonicalize_file_changes,
@@ -715,6 +715,11 @@ fn main() -> Result<()> {
             if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
                 exclude_tags.push("manual".to_string());
             }
+            let explicit_write_head_snapshot = write_head_snapshot.is_some()
+                || (git_mq
+                    && std::env::var("MQ_HEAD_LOCAL_BLOB_DIR")
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty()));
             let resolved = resolve_diff_env_defaults(
                 base,
                 head,
@@ -728,19 +733,14 @@ fn main() -> Result<()> {
             let head = resolved.head;
             let base_snapshot = resolved.base_snapshot;
             let write_head_snapshot = resolved.write_head_snapshot;
-            let needs_head_snapshot = write_head_snapshot.is_some();
 
             let t0 = Instant::now();
             let ws_seeds = discover_global_seeds(&workspace_path);
             let default_seeds = ws_seeds.paths;
             let mut extra_full_globs: Vec<String> = full_if.clone();
             extra_full_globs.extend(ws_seeds.posix_paths);
-            let rev_state =
-                observe_git_revision_state(&workspace_path, Some(&base), head.as_deref());
-            let base_sha = rev_state
-                .base_sha
-                .clone()
-                .unwrap_or_else(|| base.clone());
+            let base_sha =
+                git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
 
             // Zero-Bazel TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
             // Legacy `.skr1` files auto-convert into `Tgr1Index` inside `ReverseIndex::read_from_path`.
@@ -759,7 +759,9 @@ fn main() -> Result<()> {
             let needs_exact_patterns = !rule_classes.is_empty()
                 || exclude_tags.iter().any(|t| t != "manual")
                 || include_manual;
-            if !needs_head_snapshot
+            // Only bypass TGR1 when the caller explicitly asked to write a head snapshot;
+            // implicit `--git-mq` `MQ_LOCAL_BLOB_DIR` / `MQ_SNAPSHOT_DIR` paths are fallback caches.
+            if !explicit_write_head_snapshot
                 && workspace_wide_query
                 && !auto_skr1_candidates.is_empty()
                 && let Ok(pr_changes) = git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
@@ -956,6 +958,9 @@ fn main() -> Result<()> {
             let base_snap_handle = base_snapshot.map(|src| {
                 std::thread::spawn(move || load_snapshot_from_path_or_url(&src))
             });
+            // Defer `git status` checkout/cleanliness inspection until TGR1 misses or is skipped.
+            let rev_state =
+                observe_git_revision_state(&workspace_path, Some(&base), head.as_deref());
 
             // R2-#10: Strict Git adapter (never fall back to lossy `git::changed_files` on parse failure).
             let raw_git_changes =
