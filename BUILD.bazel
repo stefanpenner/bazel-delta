@@ -27,6 +27,7 @@ rust_binary(
 
 rust_test(
     name = "bazel_delta_unit_tests",
+    size = "small",
     crate = ":bazel_delta",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
@@ -34,6 +35,7 @@ rust_test(
 
 rust_test(
     name = "nemesis_model_test",
+    size = "small",
     srcs = [
         "tests/nemesis_model.rs",
         "tests/common/mod.rs",
@@ -49,6 +51,7 @@ rust_test(
 
 rust_test(
     name = "tgr1_verifier_test",
+    size = "small",
     srcs = ["tests/tgr1_verifier.rs"],
     data = ["src/tgr1.rs"],
     edition = "2024",
@@ -58,6 +61,7 @@ rust_test(
 
 rust_test(
     name = "differential_and_bva_test",
+    size = "small",
     srcs = ["tests/differential_and_bva.rs"],
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
