@@ -117,11 +117,29 @@ pub fn extract_module_bazel_paths(workspace: &Path) -> HashSet<String> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let quote = bytes[i];
-        if quote == b'"' || quote == b'\'' {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
             let start = i + 1;
-            if let Some(rel_end) = raw[start..].find(quote as char) {
-                let lit = &raw[start..start + rel_end];
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote || bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == quote {
+                let lit = &raw[start..j];
                 if let Some(rest) = lit.strip_prefix("//") {
                     if let Some((pkg, target)) = rest.split_once(':') {
                         if !target.is_empty() && !pkg.contains('*') && !target.contains('*') {
@@ -134,7 +152,7 @@ pub fn extract_module_bazel_paths(workspace: &Path) -> HashSet<String> {
                         }
                     }
                 }
-                i = start + rel_end + 1;
+                i = j + 1;
                 continue;
             }
         }
@@ -202,6 +220,44 @@ pub fn run_mq_impact(
             schema_version: 1,
             results,
         });
+    }
+
+    // R4-#12: When falling back to live Bazel query in a Git workspace, verify checked-out `HEAD`
+    // matches `req.base_sha` (failing closed if `req.base_sha` is empty, resolves differently, OR
+    // cannot be resolved at all) so we never silently analyze the wrong revision's target graph.
+    let rev_parse = |r: &str| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(workspace)
+            .args(["rev-parse", "--verify", r])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(head_sha) = rev_parse("HEAD") {
+        let req_sha = (!req.base_sha.is_empty())
+            .then(|| rev_parse(&req.base_sha))
+            .flatten();
+        if req_sha.as_deref() != Some(head_sha.as_str()) {
+            for change in needs_graph {
+                results.insert(
+                    change.id.clone(),
+                    ItemImpact::barrier_with(
+                        BarrierClass::ErrorOrTimeout,
+                        format!(
+                            "workspace HEAD ({head_sha}) does not match requested base_sha ({})",
+                            req_sha.as_deref().unwrap_or(&req.base_sha)
+                        ),
+                    ),
+                );
+            }
+            return Ok(ImpactResponse {
+                schema_version: 1,
+                results,
+            });
+        }
     }
 
     let query_expr = if cfg.query_expression.trim().is_empty() {
@@ -445,13 +501,20 @@ fn analyze_single_change(
         }
 
         // Case 3: `.bzl` file not present in `path_to_source_node`:
-        // If it already exists on disk at `base_sha`, it may be loaded by `MODULE.bazel` or
-        // outside `//...:*`, so fail closed to Structural.
-        if rel.ends_with(".bzl") && workspace.join(rel).exists() {
-            return ItemImpact::barrier_with(
-                BarrierClass::Structural,
-                format!("untracked Starlark extension changed: {rel}"),
-            );
+        // Fail closed to Structural unless explicitly `Added` and absent from disk at `base_sha`
+        // (modified/deleted unindexed `.bzl` may be loaded by `MODULE.bazel` or outside `//...:*`).
+        if rel.ends_with(".bzl") {
+            let explicit_added_only = !canon_fcs.is_empty()
+                && canon_fcs
+                    .iter()
+                    .filter(|c| c.path.as_str() == rel)
+                    .all(|c| c.kind == tcb::ChangeKind::Added);
+            if !explicit_added_only || workspace.join(rel).exists() {
+                return ItemImpact::barrier_with(
+                    BarrierClass::Structural,
+                    format!("untracked Starlark extension changed: {rel}"),
+                );
+            }
         }
 
         // Case 4: Newly added or unreferenced file inside an existing non-root package.

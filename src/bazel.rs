@@ -116,7 +116,8 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
             cmd.arg("query")
                 .arg("--noshow_progress")
                 .arg("--output=streamed_proto")
-                .arg("--order_output=no");
+                .arg("--order_output=no")
+                .arg("--noproto:flatten_selects");
         }
         QueryMode::Cquery => {
             cmd.arg("cquery")
@@ -243,34 +244,165 @@ pub fn discover_default_seeds(workspace_path: &Path) -> Vec<PathBuf> {
         }
     }
     collect_imported_bazelrc(workspace_path, Path::new(".bazelrc"), &mut seeds);
+    collect_module_bazel_includes(workspace_path, Path::new("MODULE.bazel"), &mut seeds);
     seeds.sort();
     seeds.dedup();
     seeds
 }
 
+fn collect_module_bazel_includes(workspace_path: &Path, rel_mod: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(rel_mod.to_path_buf());
+    collect_module_bazel_includes_inner(workspace_path, rel_mod, &mut visited, out);
+}
+
+fn collect_module_bazel_includes_inner(
+    workspace_path: &Path,
+    rel_mod: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let full = workspace_path.join(rel_mod);
+    let Ok(raw) = std::fs::read_to_string(&full) else {
+        return;
+    };
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Skip Starlark `#` line comments so apostrophes (e.g. `# don't`) never swallow later strings.
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == quote {
+                let lit = &raw[start..j];
+                if let Some(rest) = lit.strip_prefix("//")
+                    && let Some((pkg, target)) = rest.split_once(':')
+                    && !target.is_empty()
+                    && !pkg.contains('*')
+                    && !target.contains('*')
+                {
+                    let file_path = if pkg.is_empty() {
+                        target.to_string()
+                    } else {
+                        format!("{pkg}/{target}")
+                    };
+                    let next_rel = PathBuf::from(file_path.replace('\\', "/"));
+                    if !next_rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir | std::path::Component::RootDir
+                        )
+                    }) {
+                        if !out.contains(&next_rel) {
+                            out.push(next_rel.clone());
+                        }
+                        if visited.insert(next_rel.clone())
+                            && next_rel.to_string_lossy().ends_with(".MODULE.bazel")
+                            && workspace_path.join(&next_rel).is_file()
+                        {
+                            collect_module_bazel_includes_inner(
+                                workspace_path,
+                                &next_rel,
+                                visited,
+                                out,
+                            );
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn strip_bazelrc_comment(s: &str) -> &str {
+    let mut in_quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match in_quote {
+            Some(q) if b == q => in_quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => in_quote = Some(b),
+            None if b == b'#' => return &s[..i],
+            None => {}
+        }
+    }
+    s
+}
+
 fn collect_imported_bazelrc(workspace_path: &Path, rel_rc: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(rel_rc.to_path_buf());
+    collect_imported_bazelrc_inner(workspace_path, rel_rc, &mut visited, out);
+}
+
+fn collect_imported_bazelrc_inner(
+    workspace_path: &Path,
+    rel_rc: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
     let full = workspace_path.join(rel_rc);
     let Ok(contents) = std::fs::read_to_string(&full) else {
         return;
     };
     for line in contents.lines() {
-        let trimmed = line.trim();
-        let imported = trimmed
-            .strip_prefix("import ")
-            .or_else(|| trimmed.strip_prefix("try-import "));
-        if let Some(raw_target) = imported {
-            let target = raw_target
-                .trim()
-                .trim_start_matches("%workspace%/")
-                .trim_start_matches("./");
-            if target.is_empty() || target.starts_with('/') {
-                continue;
-            }
-            let next_rel = PathBuf::from(target);
-            if !out.contains(&next_rel) && workspace_path.join(&next_rel).is_file() {
-                out.push(next_rel.clone());
-                collect_imported_bazelrc(workspace_path, &next_rel, out);
-            }
+        let trimmed = strip_bazelrc_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((directive, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if directive != "import" && directive != "try-import" {
+            continue;
+        }
+        let raw_target = rest.trim().trim_matches('"').trim_matches('\'');
+        let target = raw_target
+            .strip_prefix("%workspace%/")
+            .unwrap_or(raw_target)
+            .trim_start_matches("./");
+        if target.is_empty() || target.starts_with('/') || target.starts_with('\\') {
+            continue;
+        }
+        let next_rel = PathBuf::from(target.replace('\\', "/"));
+        if next_rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            continue;
+        }
+        // Always include referenced `import`/`try-import` paths in default seeds even when absent
+        // on disk at `base_sha` or `HEAD`, so adding/deleting a `try-import` `.bazelrc` always
+        // triggers root-global invalidation (N23).
+        if !out.contains(&next_rel) {
+            out.push(next_rel.clone());
+        }
+        if visited.insert(next_rel.clone()) && workspace_path.join(&next_rel).is_file() {
+            collect_imported_bazelrc_inner(workspace_path, &next_rel, visited, out);
         }
     }
 }

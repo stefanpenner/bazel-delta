@@ -53,7 +53,14 @@ pub fn read_file_at_ref(
     git_ref: &str,
     rel_path: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let spec = format!("{git_ref}:{rel_path}");
+    // Prefix with `./` so Git resolves `rel_path` relative to `workspace` even when the Bazel
+    // workspace lives in a subdirectory of the Git repository!
+    let rel_spec = if rel_path.starts_with("./") {
+        rel_path.to_string()
+    } else {
+        format!("./{rel_path}")
+    };
+    let spec = format!("{git_ref}:{rel_spec}");
     let output = Command::new("git")
         .current_dir(workspace)
         .args(["show", &spec])

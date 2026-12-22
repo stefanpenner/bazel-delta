@@ -208,5 +208,110 @@ fn codex_p1_symlink_referent_content_change_invalidates() {
         "editing the referent file of a symlink must invalidate the symlink hash"
     );
 }
+
+/// Real Bazel E2E verification for Astra #1, #2, and #20:
+/// 1. `attr.int_list()` and `attr.string_list_dict()` decode cleanly from live Bazel
+///    (wire tags 17 and 11, NOT swapped!) and invalidate on edits.
+/// 2. `--noproto:flatten_selects` preserves scalar `select()` values in `genrule.cmd`.
+/// 3. `cquery` traces `attr.label_keyed_string_dict()` (discriminator 21) source edges.
+#[test]
+fn real_bazel_proto_tags_flatten_selects_and_cquery_label_dict() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let _shutdown = common::BazelShutdownGuard::new(ws);
+
+    fs::write(ws.join("MODULE.bazel"), "module(name = \"r4_proto_test\")\n").unwrap();
+    fs::create_dir_all(ws.join("p")).unwrap();
+    fs::write(ws.join("p/data.txt"), "d1\n").unwrap();
+    fs::write(
+        ws.join("p/defs.bzl"),
+        r#"def _r_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.write(out, "ok\n")
+    return [DefaultInfo(files = depset([out]))]
+
+my_rule = rule(
+    implementation = _r_impl,
+    attrs = {
+        "nums": attr.int_list(),
+        "sdict": attr.string_list_dict(),
+        "ldict": attr.label_keyed_string_dict(allow_files = True),
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    let write_build = |num: i32, cmd_val: &str| {
+        fs::write(
+            ws.join("p/BUILD.bazel"),
+            format!(
+                r#"load(":defs.bzl", "my_rule")
+config_setting(name = "opt_flag", values = {{"compilation_mode": "opt"}})
+my_rule(
+    name = "attr_target",
+    nums = [1, {num}],
+    sdict = {{"k": ["a", "b"]}},
+    ldict = {{"//p:data.txt": "alias"}},
+)
+genrule(
+    name = "sel_gen",
+    outs = ["sel.txt"],
+    cmd = select({{
+        ":opt_flag": "echo {cmd_val} > $@",
+        "//conditions:default": "echo default > $@",
+    }}),
+)
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    write_build(2, "old_val");
+    let q_opts = bazel_delta::bazel::BazelQueryOptions {
+        workspace_path: ws.to_path_buf(),
+        query_expression: "//p:*".into(),
+        ..Default::default()
+    };
+    let g1 = bazel_delta::bazel::query_build_graph(&q_opts).expect("query 1 must decode int_list + string_list_dict cleanly");
+    let h1 = compute_graph_hashes(&g1, &HashConfig { workspace_root: Some(ws.to_path_buf()), ..Default::default() }).unwrap();
+    let s1 = bazel_delta::snapshot::Snapshot::from_graph(&g1, &h1, true);
+
+    // Change BOTH `nums` (attr.int_list) and scalar `select()` cmd branch!
+    write_build(3, "new_val");
+    let g2 = bazel_delta::bazel::query_build_graph(&q_opts).expect("query 2");
+    let h2 = compute_graph_hashes(&g2, &HashConfig { workspace_root: Some(ws.to_path_buf()), ..Default::default() }).unwrap();
+    let s2 = bazel_delta::snapshot::Snapshot::from_graph(&g2, &h2, true);
+
+    let diff = bazel_delta::snapshot::diff_snapshots(&s1, &s2, &bazel_delta::snapshot::DiffFilter::default());
+    let impacted: std::collections::BTreeSet<&str> = diff.impacted().into_iter().collect();
+    assert!(
+        impacted.contains("//p:attr_target"),
+        "R4-#20: attr.int_list() change must invalidate //p:attr_target, got {impacted:?}"
+    );
+    assert!(
+        impacted.contains("//p:sel_gen"),
+        "R4-#2: scalar select() branch change must invalidate //p:sel_gen with --noproto:flatten_selects, got {impacted:?}"
+    );
+
+    // R4-#1: cquery mode MUST trace `attr.label_keyed_string_dict` (discriminator 21) -> `//p:data.txt`!
+    let cq_opts = bazel_delta::bazel::BazelQueryOptions {
+        workspace_path: ws.to_path_buf(),
+        query_expression: "//p:attr_target".into(),
+        mode: bazel_delta::bazel::QueryMode::Cquery,
+        ..Default::default()
+    };
+    let cg = bazel_delta::bazel::query_build_graph(&cq_opts).expect("cquery");
+    let src_id = cg.node_by_label("//p:data.txt").expect("R4-#1: //p:data.txt must be wired in cquery");
+    let tgt_id = cg.node_by_label("//p:attr_target").unwrap();
+    assert!(
+        cg.reverse_deps(&[src_id]).contains(&tgt_id),
+        "R4-#1: cquery must trace reverse_deps from label_keyed_string_dict source //p:data.txt to //p:attr_target"
+    );
+}
 // `codex_p1_discovers_imported_bazelrc_seeds` collapsed into
 // `tests/tcb_verifier.rs::a05_a15_discover_default_seeds_includes_all_root_globals_and_bazelrc_imports`.

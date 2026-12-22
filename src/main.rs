@@ -334,7 +334,7 @@ enum Commands {
         #[arg(long = "always-verify")]
         always_verify: Vec<String>,
 
-        /// Repeatable target labels excluded from `affected` overlap checks.
+        /// Repeatable target labels ignored for scoped `affected`/`verify` (same semantics as `mq-ignore-affected` tag).
         #[arg(long = "exclude-affected")]
         exclude_affected: Vec<String>,
 
@@ -544,17 +544,23 @@ fn main() -> Result<()> {
             include_manual,
             json,
         } => {
-            if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
-                exclude_tags.push("manual".to_string());
-            }
             let t0 = Instant::now();
             let s1 = Snapshot::read_from_path(&starting_hashes)
                 .with_context(|| format!("failed to read {}", starting_hashes.display()))?;
             let s2 = Snapshot::read_from_path(&final_hashes)
                 .with_context(|| format!("failed to read {}", final_hashes.display()))?;
 
+            // Only apply the implicit default `manual` tag exclusion when both snapshots carry
+            // target metadata (so metadata-less `bazel-diff`-compatible JSON snapshots work out
+            // of the box, while explicit `--exclude-tag` / `--rule-class` / `--include-tag`
+            // flags still fail closed with `MissingSnapshotMetadata`).
+            let both_have_metadata = s1.has_metadata && s2.has_metadata;
+            if both_have_metadata && !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
+                exclude_tags.push("manual".to_string());
+            }
+
             let filter = DiffFilter {
-                target_kinds: if s1.has_metadata && s2.has_metadata {
+                target_kinds: if both_have_metadata {
                     vec![TargetKind::Rule]
                 } else {
                     Vec::new()
@@ -617,7 +623,11 @@ fn main() -> Result<()> {
             let mut seed_nodes = Vec::new();
             for f in &changed_files {
                 let norm = f.replace('\\', "/");
-                seed_nodes.extend(graph.source_nodes_for_path(&norm));
+                let norm = norm.trim_start_matches("./");
+                seed_nodes.extend(graph.source_nodes_for_path(norm));
+                if let Some(pkg) = build_file_package(norm) {
+                    seed_nodes.extend(graph.rules_in_package(pkg));
+                }
             }
             let impacted = graph.reverse_deps(&seed_nodes);
             let mut labels: Vec<&str> = impacted
@@ -988,7 +998,6 @@ fn main() -> Result<()> {
                     "pattern": "bzlmod_global_or_unparseable"
                 }));
             }
-            let full_rebuild = !full_rebuild_triggers.is_empty();
             let global_seed_triggers: Vec<String> = changed_files
                 .iter()
                 .filter(|f| tcb::is_root_global(f, &extra_full_globs))
@@ -1002,6 +1011,15 @@ fn main() -> Result<()> {
                 && head.as_deref().is_none_or(|h| {
                     git_rev_parse(&workspace_path, h).as_deref() == Some(checked_out_head.as_str())
                 });
+            // R4-#12: When live Bazel queries a checkout that differs from explicit `--head` and
+            // changes exist, fail closed to full rebuild so targets added in `--head` aren't missed.
+            if head.is_some() && !head_matches_checkout && !canon_changes.is_empty() {
+                full_rebuild_triggers.push(serde_json::json!({
+                    "file": head.as_deref().unwrap_or(""),
+                    "pattern": "checkout_head_mismatch"
+                }));
+            }
+            let full_rebuild = !full_rebuild_triggers.is_empty();
             let head_sha = if head_matches_checkout {
                 checked_out_head
             } else {
@@ -1262,16 +1280,43 @@ fn main() -> Result<()> {
                     });
 
                     if let Some(ref base_snap) = base_snap {
-                        let filter = DiffFilter {
-                            target_kinds: vec![TargetKind::Rule],
-                            rule_classes: rule_classes.clone(),
-                            include_tags: Vec::new(),
-                            exclude_tags: exclude_tags.clone(),
-                            allow_manual_labels: suite_member_labels,
+                        let filter = if base_snap.has_metadata {
+                            DiffFilter {
+                                target_kinds: vec![TargetKind::Rule],
+                                rule_classes: rule_classes.clone(),
+                                include_tags: Vec::new(),
+                                exclude_tags: exclude_tags.clone(),
+                                allow_manual_labels: suite_member_labels.clone(),
+                            }
+                        } else {
+                            // Metadata-less JSON base snapshot: diff raw label hashes here and
+                            // enforce exact `tcb_filter` against the live head `BuildGraph` below.
+                            DiffFilter::default()
                         };
                         let snap_diff = try_diff_snapshots(base_snap, &head_snap, &filter)
                             .context("snapshot merge-diff failed validation")?;
                         for lbl in snap_diff.impacted() {
+                            if !base_snap.has_metadata {
+                                let Some(id) = graph.node_by_label(lbl) else {
+                                    continue;
+                                };
+                                let node = &graph.nodes[id.0 as usize];
+                                if node.kind != TargetKind::Rule {
+                                    continue;
+                                }
+                                let rc = node
+                                    .rule_class
+                                    .map(|s| graph.interner.resolve(s))
+                                    .unwrap_or("");
+                                let tags: Vec<String> = node
+                                    .tags
+                                    .iter()
+                                    .map(|&t| graph.interner.resolve(t).to_owned())
+                                    .collect();
+                                if !target_matches_filter(lbl, rc, &tags, &tcb_filter) {
+                                    continue;
+                                }
+                            }
                             if !include_suites.is_empty()
                                 && rule_classes.is_empty()
                                 && graph
@@ -1471,12 +1516,38 @@ fn main() -> Result<()> {
                 );
                 String::new()
             };
-            // Include transitioned main-repo deps (e.g. `exec` host tools and `wasm32` transitions)
-            // unless the caller already supplied an explicit `deps(` or `filter(` expression.
+            // R4-#5: When config-affecting `--bazel-arg` flags customize the build configuration
+            // and `--flags-hash` was left at `"default"`, derive a deterministic fingerprint from
+            // the ordered flags so config-specific indexes are never silently reused under default.
+            let config_bazel_args: Vec<&String> = bazel_args
+                .iter()
+                .filter(|f| {
+                    !f.starts_with("--lockfile_mode")
+                        && !f.starts_with("--noshow_progress")
+                        && !f.starts_with("--show_progress")
+                        && !f.starts_with("--curses")
+                        && !f.starts_with("--color")
+                })
+                .collect();
+            let effective_flags_hash = if flags_hash == "default" && !config_bazel_args.is_empty() {
+                // Preserve exact flag order because later Bazel flags override earlier ones.
+                let mut h = blake3::Hasher::new();
+                h.update(b"BAZEL_ARGS\0");
+                for a in &config_bazel_args {
+                    h.update(&(a.len() as u64).to_le_bytes());
+                    h.update(a.as_bytes());
+                }
+                let hex = bazel_delta::hasher::hex_encode(h.finalize().as_bytes());
+                format!("args:{}", &hex[..16])
+            } else {
+                flags_hash
+            };
+            // R4-#6: Include transitive external action intermediaries (`deps(query)`) so
+            // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
             let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
                 query.clone()
             } else {
-                format!(r#"filter("^(@@)?//", deps({query}))"#)
+                format!("deps({query})")
             };
             // When `--with-declared-overlay` is NOT separating pruned vs declared inputs, pass
             // `--include_pruned_inputs` on the single `aquery` pass so `FEAT_DECLARED_OVERLAY`
@@ -1488,7 +1559,7 @@ fn main() -> Result<()> {
                 !with_declared_overlay,
                 &bazel_args,
                 &baseline_sha,
-                &flags_hash,
+                &effective_flags_hash,
             )?;
             if with_declared_overlay {
                 let declared = query_action_index(
@@ -1498,7 +1569,7 @@ fn main() -> Result<()> {
                     true,
                     &bazel_args,
                     &baseline_sha,
-                    &flags_hash,
+                    &effective_flags_hash,
                 )?;
                 aquery_idx.attach_declared_overlay(&declared);
             }
@@ -1691,6 +1762,8 @@ fn is_workspace_complete_query(q: &str) -> bool {
         if term.is_empty()
             || term.chars().any(char::is_whitespace)
             || term.starts_with('-')
+            || term.contains("-//")
+            || term.contains("-@")
             || term.contains('^')
             || term.contains('(')
             || term.contains(')')

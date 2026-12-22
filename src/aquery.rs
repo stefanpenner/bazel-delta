@@ -204,6 +204,12 @@ fn read_varint<R: BufRead>(reader: &mut R) -> io::Result<Option<u64>> {
             _ => {
                 first = false;
                 let b = byte[0];
+                if shift == 63 && b > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "varint overflow in aquery streamed_proto",
+                    ));
+                }
                 result |= ((b & 0x7f) as u64) << shift;
                 if b & 0x80 == 0 {
                     return Ok(Some(result));
@@ -387,7 +393,7 @@ impl InvertedActionIndex {
                 raw_artifacts.push(a);
             }
             for t in c.targets {
-                raw_targets.insert(t.id, t.label);
+                raw_targets.insert(t.id, crate::label::normalize_label(&t.label).into_owned());
             }
             for ds in c.dep_set_of_files {
                 stats.dep_set_direct_edges += ds.direct_artifact_ids.len();
@@ -520,17 +526,38 @@ impl InvertedActionIndex {
     /// pruned index so Stale-Drift Widening can widen dirty `discovers_inputs` actions
     /// back to their exact Bazel sandbox `DeclaredInputs(a)` without calling Bazel.
     pub fn attach_declared_overlay(&mut self, declared: &InvertedActionIndex) {
-        // Map primary_output_path -> (action_idx in `self`) for O(1) join.
-        let mut by_primary_output: FxHashMap<String, usize> =
+        // Map primary (or first output) path -> all matching action indices so multiple
+        // discovering actions sharing an output path never overwrite each other.
+        let mut by_primary_output: FxHashMap<String, Vec<usize>> =
             FxHashMap::with_capacity_and_hasher(self.actions.len(), Default::default());
         for (i, a) in self.actions.iter().enumerate() {
-            if a.discovers_inputs && !a.primary_output_path.is_empty() {
-                by_primary_output.insert(a.primary_output_path.clone(), i);
+            if !a.discovers_inputs {
+                continue;
             }
+            let key = if !a.primary_output_path.is_empty() {
+                a.primary_output_path.clone()
+            } else if let Some(first_out) = a
+                .output_artifact_ids
+                .first()
+                .and_then(|id| self.artifact_paths.get(id))
+                .filter(|p| !p.is_empty())
+            {
+                first_out.clone()
+            } else {
+                continue;
+            };
+            by_primary_output.entry(key).or_default().push(i);
         }
 
         // Build forward depset adjacency ONCE for `declared` instead of rebuilding per action!
         let (ds_children, ds_arts) = declared.build_forward_depset_maps();
+        let declared_trees: FxHashSet<&str> = declared
+            .tree_artifact_prefixes
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let mut existing_trees: FxHashSet<(String, u32)> =
+            self.tree_artifact_prefixes.iter().cloned().collect();
 
         // Collect all artifacts declared for each discovering action in `declared`,
         // and wire synthetic dep_set IDs (high bit set) into `declared_depset_to_actions`.
@@ -539,7 +566,19 @@ impl InvertedActionIndex {
             if !d_act.discovers_inputs {
                 continue;
             }
-            let Some(&self_idx) = by_primary_output.get(d_act.primary_output_path.as_str()) else {
+            let key = if !d_act.primary_output_path.is_empty() {
+                d_act.primary_output_path.as_str()
+            } else if let Some(first_out) = d_act
+                .output_artifact_ids
+                .first()
+                .and_then(|id| declared.artifact_paths.get(id))
+                .filter(|p| !p.is_empty())
+            {
+                first_out.as_str()
+            } else {
+                continue;
+            };
+            let Some(self_indices) = by_primary_output.get(key) else {
                 continue;
             };
             let declared_paths =
@@ -551,6 +590,11 @@ impl InvertedActionIndex {
             for p in declared_paths {
                 let art_ids = self.ensure_artifact_ids_for_path(&p);
                 for art_id in art_ids {
+                    if declared_trees.contains(p.as_str())
+                        && existing_trees.insert((p.clone(), art_id))
+                    {
+                        self.tree_artifact_prefixes.push((p.clone(), art_id));
+                    }
                     self.artifact_to_depsets
                         .entry(art_id)
                         .or_default()
@@ -559,11 +603,13 @@ impl InvertedActionIndex {
                 }
             }
             if attached_any {
-                self.actions[self_idx].declared_extra_dep_set_ids.push(ds_id);
-                self.declared_depset_to_actions
-                    .entry(ds_id)
-                    .or_default()
-                    .push(self_idx);
+                for &self_idx in self_indices {
+                    self.actions[self_idx].declared_extra_dep_set_ids.push(ds_id);
+                    self.declared_depset_to_actions
+                        .entry(ds_id)
+                        .or_default()
+                        .push(self_idx);
+                }
             }
         }
     }
@@ -597,6 +643,15 @@ impl InvertedActionIndex {
             + (self.depset_to_actions.len() as u32)
             + (self.declared_depset_to_actions.len() as u32);
 
+        // Preserve TreeArtifact prefixes introduced by patched actions.
+        let scoped_trees: FxHashSet<&str> = scoped
+            .tree_artifact_prefixes
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let mut existing_trees: FxHashSet<(String, u32)> =
+            self.tree_artifact_prefixes.iter().cloned().collect();
+
         for s_act in &scoped.actions {
             let input_paths = scoped.expand_action_input_paths(s_act);
             let output_paths: Vec<String> = s_act
@@ -613,6 +668,11 @@ impl InvertedActionIndex {
                     self.known_source_files.insert(p.clone());
                 }
                 for art_id in self.ensure_artifact_ids_for_path(p) {
+                    if scoped_trees.contains(p.as_str())
+                        && existing_trees.insert((p.clone(), art_id))
+                    {
+                        self.tree_artifact_prefixes.push((p.clone(), art_id));
+                    }
                     self.artifact_to_depsets
                         .entry(art_id)
                         .or_default()
@@ -622,7 +682,14 @@ impl InvertedActionIndex {
 
             let mut out_ids = Vec::with_capacity(output_paths.len());
             for p in &output_paths {
-                out_ids.extend(self.ensure_artifact_ids_for_path(p));
+                for art_id in self.ensure_artifact_ids_for_path(p) {
+                    if scoped_trees.contains(p.as_str())
+                        && existing_trees.insert((p.clone(), art_id))
+                    {
+                        self.tree_artifact_prefixes.push((p.clone(), art_id));
+                    }
+                    out_ids.push(art_id);
+                }
             }
 
             let action_idx = self.actions.len();
@@ -655,7 +722,10 @@ impl InvertedActionIndex {
         if let Some(existing) = self.path_to_artifacts.get(path) {
             return existing.clone();
         }
-        let new_id = (self.artifact_paths.len() as u32) + 0x2000_0000;
+        let mut new_id = (self.artifact_paths.len() as u32).saturating_add(0x2000_0000);
+        while self.artifact_paths.contains_key(&new_id) {
+            new_id = new_id.wrapping_add(1);
+        }
         self.artifact_paths.insert(new_id, path.to_string());
         self.path_to_artifacts.insert(path.to_string(), vec![new_id]);
         vec![new_id]
@@ -954,8 +1024,14 @@ pub fn query_action_index(
     index_sha: &str,
     flags_fingerprint: &str,
 ) -> Result<InvertedActionIndex> {
-    // R2-#5: Reject conflicting user flags and append the authoritative pruned-input flag LAST
-    // so Bazel can never silently disable declared inputs while `includes_declared_inputs = true`.
+    // R2-#5 & R4-#4: Reject flags that strip artifact/pruned-input edges and append authoritative
+    // flags LAST so Bazel can never silently emit an action graph missing input/output artifacts.
+    if extra_flags
+        .iter()
+        .any(|f| f == "--noinclude_artifacts" || f == "--include_artifacts=false")
+    {
+        bail!("conflicting --noinclude_artifacts flag: reverse index requires action artifacts");
+    }
     if include_pruned_inputs
         && extra_flags
             .iter()
@@ -972,6 +1048,7 @@ pub fn query_action_index(
     for f in extra_flags {
         cmd.arg(f);
     }
+    cmd.arg("--include_artifacts");
     cmd.arg(if include_pruned_inputs {
         "--include_pruned_inputs"
     } else {

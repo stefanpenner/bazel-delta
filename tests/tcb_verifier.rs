@@ -926,7 +926,9 @@ fn a05_a15_discover_default_seeds_includes_all_root_globals_and_bazelrc_imports(
     assert!(seeds.contains(".bazelrc"));
     assert!(seeds.contains("tools/ci.bazelrc"));
     assert!(seeds.contains("tools/ci.opts"));
-    assert!(!seeds.contains("tools/missing.bazelrc"));
+    // N23 / R3-1: Even an absent `try-import` path MUST remain a global seed so adding or
+    // deleting it in a PR always triggers root-global invalidation (and changes seed digest).
+    assert!(seeds.contains("tools/missing.bazelrc"));
 }
 
 #[test]

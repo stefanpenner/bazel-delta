@@ -62,10 +62,10 @@ impl StringInterner {
 
     #[inline]
     fn push_arena(&mut self, s: &str) -> Sym {
-        let start = self.arena.len() as u32;
+        let start = u32::try_from(self.arena.len()).expect("StringInterner arena exceeded 4 GiB");
         self.arena.push_str(s);
-        let end = self.arena.len() as u32;
-        let id = Sym(self.spans.len() as u32);
+        let end = u32::try_from(self.arena.len()).expect("StringInterner arena exceeded 4 GiB");
+        let id = Sym(u32::try_from(self.spans.len()).expect("StringInterner exceeded u32::MAX entries"));
         self.spans.push((start, end));
         id
     }

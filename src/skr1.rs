@@ -72,10 +72,18 @@ pub const TARGET_IS_MQ_BARRIER: u32 = 1 << 2;
 pub const TARGET_IS_MQ_ALWAYS_VERIFY: u32 = 1 << 3;
 pub const TARGET_IS_MQ_IGNORE_AFFECTED: u32 = 1 << 4;
 pub const TARGET_IS_TEST_SUITE: u32 = 1 << 5;
+const ALL_KNOWN_TARGET_FLAGS: u32 = TARGET_IS_TEST
+    | TARGET_IS_MANUAL
+    | TARGET_IS_MQ_BARRIER
+    | TARGET_IS_MQ_ALWAYS_VERIFY
+    | TARGET_IS_MQ_IGNORE_AFFECTED
+    | TARGET_IS_TEST_SUITE;
 
 pub const ART_IS_TREE: u8 = 1 << 0;
+const ALL_KNOWN_ART_FLAGS: u8 = ART_IS_TREE;
 pub const ACT_DISCOVERS_INPUTS: u8 = 1 << 0;
 pub const ACT_NO_CACHE: u8 = 1 << 1;
+const ALL_KNOWN_ACT_FLAGS: u8 = ACT_DISCOVERS_INPUTS | ACT_NO_CACHE;
 
 /// Compact flat CSR adjacency list (`offsets.len() == n + 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,11 +316,12 @@ impl Skr1Index {
             if act.target_label.is_empty() {
                 continue;
             }
-            if let Some(pkg) = pkg_from_label(&act.target_label) {
+            let norm_lbl = crate::label::normalize_label(&act.target_label).into_owned();
+            if let Some(pkg) = pkg_from_label(&norm_lbl) {
                 pkg_set.insert(pkg.to_string());
             }
             let entry = target_meta_map
-                .entry(act.target_label.clone())
+                .entry(norm_lbl)
                 .or_insert_with(|| (String::new(), 0, Vec::new()));
             if act.mnemonic == "TestRunner" {
                 entry.1 |= TARGET_IS_TEST;
@@ -527,7 +536,8 @@ impl Skr1Index {
             if act.target_label.is_empty() {
                 continue;
             }
-            let Some(&tid) = label_to_target.get(&act.target_label) else {
+            let norm_lbl = crate::label::normalize_label(&act.target_label);
+            let Some(&tid) = label_to_target.get(norm_lbl.as_ref()) else {
                 continue;
             };
             let new_idx = actions.len() as u32;
@@ -748,6 +758,88 @@ impl Skr1Index {
         }
         let n_ds = ds_parent_adj.len();
 
+        // 5c. P0.1: Propagate cross-package rule consumers of zero-action / empty-output rules
+        // (`filegroup`, `alias`, header-only `cc_library`) into `file_dep_targets_map["pkg/BUILD*"]`
+        // so `glob()` additions, `BUILD` edits, and `.bzl` edits never drop downstream consumers
+        // while keeping `Modified` C++ header pruning 100% intact.
+        if let Some(g) = query_graph {
+            let mut rev_rule_edges: Vec<Vec<u32>> = vec![Vec::new(); g.nodes.len()];
+            for (ni, node) in g.nodes.iter().enumerate() {
+                if node.kind != TargetKind::Rule && node.kind != TargetKind::GeneratedFile {
+                    continue;
+                }
+                for &dep in &node.deps {
+                    rev_rule_edges[dep.0 as usize].push(ni as u32);
+                }
+            }
+            for (ni, node) in g.nodes.iter().enumerate() {
+                if node.kind != TargetKind::Rule {
+                    continue;
+                }
+                let lbl = g.interner.resolve(node.label);
+                let Some(pkg) = pkg_from_label(lbl) else {
+                    continue;
+                };
+                let has_real_outputs = label_to_target
+                    .get(lbl)
+                    .and_then(|tid| target_outputs.get(tid))
+                    .is_some_and(|outs| !outs.is_empty());
+                if has_real_outputs {
+                    continue;
+                }
+                let b1 = if pkg.is_empty() {
+                    "BUILD".to_string()
+                } else {
+                    format!("{pkg}/BUILD")
+                };
+                let b2 = if pkg.is_empty() {
+                    "BUILD.bazel".to_string()
+                } else {
+                    format!("{pkg}/BUILD.bazel")
+                };
+                let mut seen: FxHashSet<u32> = FxHashSet::default();
+                let mut q: VecDeque<u32> = VecDeque::new();
+                seen.insert(ni as u32);
+                q.push_back(ni as u32);
+                while let Some(u) = q.pop_front() {
+                    for &v in &rev_rule_edges[u as usize] {
+                        if !seen.insert(v) {
+                            continue;
+                        }
+                        let vn = &g.nodes[v as usize];
+                        if vn.kind != TargetKind::Rule {
+                            q.push_back(v);
+                            continue;
+                        }
+                        let v_lbl = g.interner.resolve(vn.label);
+                        if !v_lbl.starts_with("//") {
+                            q.push_back(v);
+                            continue;
+                        }
+                        if pkg_from_label(v_lbl) != Some(pkg) {
+                            file_dep_targets_map
+                                .entry(b1.clone())
+                                .or_default()
+                                .insert(v_lbl.to_string());
+                            file_dep_targets_map
+                                .entry(b2.clone())
+                                .or_default()
+                                .insert(v_lbl.to_string());
+                        }
+                        // Stop descending once `v` owns real action outputs (BFS handles everything
+                        // downstream of `v`); keep walking through chained aliases/filegroups!
+                        let v_has_outputs = label_to_target
+                            .get(v_lbl)
+                            .and_then(|tid| target_outputs.get(tid))
+                            .is_some_and(|outs| !outs.is_empty());
+                        if !v_has_outputs {
+                            q.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Build Layer 2 FileDeps CSRs (and propagate transitive action consumers for BUILD/.bzl!).
         let mut file_dep_paths = Vec::with_capacity(file_dep_pkgs_map.len());
         let mut fd_pkg_adj = Vec::with_capacity(file_dep_pkgs_map.len());
@@ -949,18 +1041,27 @@ impl Skr1Index {
         idx.compact_external_leaves_and_derived_paths();
         idx.rebuild_lookups();
 
-        // R2-#9: Wire workspace symlink referents from `query_graph` as additional artifact aliases
-        // pointing to the symlink's depsets so modifying `data/value.txt` directly reaches
-        // consumers of `p/input.txt -> ../data/value.txt`!
+        // R2-#9 & R3-2: Wire workspace symlink referents from `query_graph` as additional artifact
+        // aliases AND `file_dep_paths` aliases (for symlinked `.bzl`/`BUILD` files!) so modifying
+        // `data/value.txt` or `shared/defs.bzl` directly reaches consumers of the symlink!
         if let Some(g) = query_graph
             && !g.symlink_referent_to_nodes.is_empty()
         {
             let mut art_adj: Vec<Vec<u32>> = (0..idx.artifacts.len())
                 .map(|i| idx.art_to_depsets.neighbors(i).to_vec())
                 .collect();
+            let mut fd_pkg_adj: Vec<Vec<u32>> = (0..idx.file_dep_paths.len())
+                .map(|i| idx.file_dep_pkgs.neighbors(i).to_vec())
+                .collect();
+            let mut fd_tgt_adj: Vec<Vec<u32>> = (0..idx.file_dep_paths.len())
+                .map(|i| idx.file_dep_targets.neighbors(i).to_vec())
+                .collect();
             let mut added_any = false;
+            let mut fd_changed = false;
             for (ref_path, sym_nodes) in &g.symlink_referent_to_nodes {
                 let mut ref_depsets: BTreeSet<u32> = BTreeSet::new();
+                let mut ref_fd_pkgs: BTreeSet<u32> = BTreeSet::new();
+                let mut ref_fd_tgts: BTreeSet<u32> = BTreeSet::new();
                 let mut is_dir = false;
                 for &nid in sym_nodes {
                     if let Some(sp) = g.nodes[nid.0 as usize].source_path.as_deref()
@@ -977,6 +1078,10 @@ impl Skr1Index {
                                 ref_depsets.extend(idx.art_to_depsets.neighbors(aid as usize));
                             }
                         }
+                        if let Some(&fi) = idx.file_dep_lookup.get(&sym_rel) {
+                            ref_fd_pkgs.extend(idx.file_dep_pkgs.neighbors(fi as usize));
+                            ref_fd_tgts.extend(idx.file_dep_targets.neighbors(fi as usize));
+                        }
                     }
                 }
                 if !ref_depsets.is_empty() {
@@ -987,9 +1092,34 @@ impl Skr1Index {
                     art_adj.push(ref_depsets.into_iter().collect());
                     added_any = true;
                 }
+                if !ref_fd_pkgs.is_empty() || !ref_fd_tgts.is_empty() {
+                    if let Some(&existing_fi) = idx.file_dep_lookup.get(ref_path) {
+                        let p_row = &mut fd_pkg_adj[existing_fi as usize];
+                        p_row.extend(ref_fd_pkgs);
+                        p_row.sort_unstable();
+                        p_row.dedup();
+                        let t_row = &mut fd_tgt_adj[existing_fi as usize];
+                        t_row.extend(ref_fd_tgts);
+                        t_row.sort_unstable();
+                        t_row.dedup();
+                    } else {
+                        let new_fi = idx.file_dep_paths.len();
+                        idx.file_dep_paths.push(ref_path.clone());
+                        idx.file_dep_lookup.insert(ref_path.clone(), new_fi);
+                        fd_pkg_adj.push(ref_fd_pkgs.into_iter().collect());
+                        fd_tgt_adj.push(ref_fd_tgts.into_iter().collect());
+                    }
+                    fd_changed = true;
+                }
             }
             if added_any {
                 idx.art_to_depsets = Csr::from_adj(&art_adj);
+            }
+            if fd_changed {
+                idx.file_dep_pkgs = Csr::from_adj(&fd_pkg_adj);
+                idx.file_dep_targets = Csr::from_adj(&fd_tgt_adj);
+            }
+            if added_any || fd_changed {
                 idx.rebuild_lookups();
             }
         }
@@ -1427,9 +1557,12 @@ impl Skr1Index {
         for &sid in &pkg_sids {
             bump(sid)?;
         }
-        for &(ls, pid, rcs, _) in &raw_tgts {
-            if n_pkg > 0 && (pid as usize) >= n_pkg {
+        for &(ls, pid, rcs, flags) in &raw_tgts {
+            if (pid as usize) >= n_pkg {
                 bail!("SKR1 target pkg_id {pid} out of bounds (packages={n_pkg})");
+            }
+            if (flags & !ALL_KNOWN_TARGET_FLAGS) != 0 {
+                bail!("SKR1 unknown target flag bits: {flags:#010x}");
             }
             bump(ls)?;
             bump(rcs)?;
@@ -1437,12 +1570,18 @@ impl Skr1Index {
         for &ts in &tgt_tags_csr.edges {
             bump(ts)?;
         }
-        for &(ps, _) in &raw_arts {
+        for &(ps, fl) in &raw_arts {
+            if (fl & !ALL_KNOWN_ART_FLAGS) != 0 {
+                bail!("SKR1 unknown artifact flag bits: {fl:#04x}");
+            }
             bump(ps)?;
         }
-        for &(tid, ms, _) in &raw_acts {
+        for &(tid, ms, fl) in &raw_acts {
             if (tid as usize) >= tgt_count {
                 bail!("SKR1 action target_id {tid} out of bounds (targets={tgt_count})");
+            }
+            if (fl & !ALL_KNOWN_ACT_FLAGS) != 0 {
+                bail!("SKR1 unknown action flag bits: {fl:#04x}");
             }
             bump(ms)?;
         }
@@ -1762,10 +1901,15 @@ impl Skr1Index {
         changed_ext_repos: &[String],
         opts: &Skr1EvalOptions,
     ) -> Skr1EvalOutcome {
-        // R2-#13: `evaluate_diff` relies on target tags/manual/barrier flags from Bazel query.
+        // R2-#13 & R4-#16: `evaluate_diff` requires complete target metadata AND workspace coverage.
         if (self.feature_flags & FEAT_TARGET_META) == 0 {
             return Skr1EvalOutcome::Fallback(
                 "SKR1 index lacks FEAT_TARGET_META; falling back to Bazel".into(),
+            );
+        }
+        if (self.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
+            return Skr1EvalOutcome::Fallback(
+                "SKR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel".into(),
             );
         }
         let Ok(canon_drift) = canonicalize_file_changes(drift_changes) else {
@@ -1984,12 +2128,23 @@ impl Skr1Index {
             };
 
             let known_pkg = |pkg: &str| self.pkg_to_id.contains_key(pkg);
+            let has_file_deps = (self.feature_flags & FEAT_FILE_DEPS) != 0;
             let mut precheck_hit = None;
             for &norm in &all_paths {
                 if let Some(hit) =
                     precheck_mq_path(norm, &extra_globals, &cfg.barrier_paths, &module_paths, known_pkg)
                 {
                     precheck_hit = Some(hit);
+                    break;
+                }
+                // P0-9: Barrier `.bzl` when FileDeps is absent or the `.bzl` isn't indexed.
+                if tcb::is_bzl_file(norm)
+                    && (!has_file_deps || !self.file_dep_lookup.contains_key(norm))
+                {
+                    precheck_hit = Some((
+                        BarrierClass::Structural,
+                        format!("unindexed or uncovered .bzl changed: {norm}"),
+                    ));
                     break;
                 }
                 if !tcb::is_build_file(norm)
@@ -2004,6 +2159,18 @@ impl Skr1Index {
                         precheck_hit = Some((
                             BarrierClass::Untracked,
                             format!("path outside Bazel targets: {norm}"),
+                        ));
+                        break;
+                    }
+                }
+            }
+            // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
+            if precheck_hit.is_none() {
+                for ch in &explicit_fcs {
+                    if tcb::is_build_file(ch.path.as_str()) && ch.kind != ChangeKind::Modified {
+                        precheck_hit = Some((
+                            BarrierClass::Structural,
+                            format!("package boundary BUILD {:?}: {}", ch.kind, ch.path.as_str()),
                         ));
                         break;
                     }
@@ -2107,17 +2274,21 @@ impl Skr1Index {
         Ok(results)
     }
 
-    /// R2-#2: Expands reached target IDs to include any `mq-barrier`-tagged `test_suite`
-    /// that transitively contains them (via `skr1:suite=` annotations).
+    /// R2-#2: Transitively expands reached target IDs to include any `mq-barrier`-tagged
+    /// `test_suite` that contains them (including nested suites via `skr1:suite=` chains).
     pub fn expand_barrier_suites(&self, raw_ids: &mut BTreeSet<u32>) {
-        let initial: Vec<u32> = raw_ids.iter().copied().collect();
-        for tid in initial {
+        let mut q: VecDeque<u32> = raw_ids.iter().copied().collect();
+        let mut seen: FxHashSet<u32> = raw_ids.iter().copied().collect();
+        while let Some(tid) = q.pop_front() {
             for tag in &self.targets[tid as usize].tags {
                 if let Some(suite) = tag.strip_prefix("skr1:suite=")
                     && let Some(&sid) = self.label_to_target.get(suite)
-                    && (self.targets[sid as usize].flags & TARGET_IS_MQ_BARRIER) != 0
+                    && seen.insert(sid)
                 {
-                    raw_ids.insert(sid);
+                    q.push_back(sid);
+                    if (self.targets[sid as usize].flags & TARGET_IS_MQ_BARRIER) != 0 {
+                        raw_ids.insert(sid);
+                    }
                 }
             }
         }
@@ -2152,16 +2323,37 @@ impl Skr1Index {
             .any(|t| t.tags.iter().any(|tag| tag == &needle))
     }
 
-    /// Returns all target IDs that are transitive members of any suite in `suites`.
+    /// Returns all non-suite target IDs that are transitive members of any suite in `suites`
+    /// (handles nested suites linked via `skr1:suite=` tags).
     pub fn suite_member_tids(&self, suites: &[String]) -> FxHashSet<u32> {
         let mut out = FxHashSet::default();
         if suites.is_empty() {
             return out;
         }
-        let needles: Vec<String> = suites.iter().map(|s| format!("skr1:suite={s}")).collect();
+        let mut suite_members: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
         for (tid, t) in self.targets.iter().enumerate() {
-            if t.tags.iter().any(|tag| needles.iter().any(|n| n == tag)) {
-                out.insert(tid as u32);
+            for tag in &t.tags {
+                if let Some(suite) = tag.strip_prefix("skr1:suite=") {
+                    suite_members.entry(suite).or_default().push(tid as u32);
+                }
+            }
+        }
+        let mut q: VecDeque<&str> = suites.iter().map(String::as_str).collect();
+        let mut visited: FxHashSet<&str> = suites.iter().map(String::as_str).collect();
+        while let Some(suite_lbl) = q.pop_front() {
+            if let Some(members) = suite_members.get(suite_lbl) {
+                for &mid in members {
+                    let mt = &self.targets[mid as usize];
+                    let is_suite = (mt.flags & TARGET_IS_TEST_SUITE) != 0
+                        || mt.rule_class == "test_suite";
+                    if is_suite {
+                        if visited.insert(mt.label.as_str()) {
+                            q.push_back(mt.label.as_str());
+                        }
+                    } else {
+                        out.insert(mid);
+                    }
+                }
             }
         }
         out
@@ -3098,9 +3290,14 @@ pub fn changed_bzlmod_repos_between(workspace: &Path, base: &str, head: &str) ->
 }
 
 fn git_show_file(workspace: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
+    let rel_spec = if path.starts_with("./") {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    };
     let out = std::process::Command::new("git")
         .current_dir(workspace)
-        .args(["show", &format!("{rev}:{path}")])
+        .args(["show", &format!("{rev}:{rel_spec}")])
         .output()
         .ok()?;
     out.status.success().then_some(out.stdout)

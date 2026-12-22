@@ -535,7 +535,7 @@ pub fn diff_snapshots(
     filter: &DiffFilter,
 ) -> DiffResult {
     try_diff_snapshots(starting, final_snap, filter)
-        .expect("Snapshot entries must be strictly sorted with unique labels")
+        .unwrap_or_else(|e| panic!("diff_snapshots failed: {e}"))
 }
 
 #[cfg(test)]

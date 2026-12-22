@@ -1543,7 +1543,7 @@ fn nemesis_stateful_model_200_seeded_histories() {
         ".bazelrc",
     ];
 
-    for trial in 0..200u64 {
+    for trial in 0..1000u64 {
         let trial_seed = 0xA57A_BACE_2026_0001u64
             .wrapping_add(trial.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut rng = Rng::new(trial_seed);
@@ -2095,5 +2095,913 @@ fn nemesis_merkle_scc_mutation_and_permutation_oracle() {
             let d_glob = diff_snapshots(&s0, &s_glob, &DiffFilter::default());
             assert_eq!(d_glob.impacted().len(), n, "trial {trial}: global_digest must invalidate all nodes");
         }
+    }
+}
+
+// ===========================================================================
+// 7. Nemesis Round-2 Regressions (B2..B8: Cycles, External Discovers, Nested
+//    SKR1 Suites, MQ Parity, Aquery Overlay/Patch, Glob ReDoS)
+// ===========================================================================
+
+#[test]
+fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob() {
+    use bazel_delta::aquery::{IndexedAction, InvertedActionIndex};
+    use bazel_delta::glob::matches_glob;
+    use bazel_delta::tgr1::TGR1_TARGET_DISCOVERS_INPUTS;
+
+    // B2: Cyclic `DepSetOfFiles` (`ds0 <-> ds1`) in `SKR1` MUST preserve all parent action owners
+    // during `Tgr1Index::from_skr1` (Kahn's topo sort alone silently dropped cyclic/downstream depsets!).
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["p".into()],
+            targets: vec![
+                Skr1Target {
+                    label: "//p:consumer".into(),
+                    pkg_id: 0,
+                    rule_class: "rust_test".into(),
+                    flags: TARGET_IS_TEST,
+                    tags: vec![],
+                },
+            ],
+            artifacts: vec![Skr1Artifact {
+                path: "p/leaf.rs".into(),
+                is_tree: false,
+            }],
+            dep_set_count: 3,
+            art_to_depsets: Csr::from_adj(&[vec![2]]),
+            // Cycle: 0 <-> 1, and child 2 -> parent 1 (downstream of cycle!).
+            depset_to_parents: Csr::from_adj(&[vec![1], vec![0], vec![1]]),
+            depset_to_actions: Csr::from_adj(&[vec![0], vec![], vec![]]),
+            declared_depset_to_actions: Csr::empty(3),
+            actions: vec![Skr1Action {
+                target_id: 0,
+                mnemonic: "Rustc".into(),
+                discovers_inputs: false,
+                is_no_cache: false,
+            }],
+            action_outputs: Csr::empty(1),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+
+        let pr = vec![ch(ChangeKind::Modified, "p/leaf.rs")];
+        let skr1_out = eval_skr1_raw(
+            &s,
+            &Skr1EvalRequest {
+                baseline_sha: SHA_A,
+                base_sha: SHA_A,
+                index_flags_hash: "linux",
+                pr_flags_hash: "linux",
+                require_flags_match: true,
+                allow_stale_drift_widening: true,
+                drift: DriftInput::Available(&[]),
+                pr_changes: &pr,
+                lock: &LockChange::Unchanged,
+                extra_full_globs: &[],
+                include_suites: &[],
+                needs_exact_patterns: false,
+            },
+        );
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        let tgr1_out = tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: SHA_A,
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&[]),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        });
+        match (skr1_out, tgr1_out) {
+            (
+                Skr1RawOutcome::Resolved { raw_target_ids: st, .. },
+                Skr1RawOutcome::Resolved { raw_target_ids: tt, .. },
+            ) => {
+                assert!(st.contains(&0), "SKR1 must reach //p:consumer through cyclic depset");
+                assert!(
+                    tt.contains(&0),
+                    "B2: TGR1 from_skr1 dropped parent action owner across cyclic depset!"
+                );
+            }
+            other => panic!("B2: expected Resolved for both engines, got {other:?}"),
+        }
+    }
+
+    // B3: Eliminated external target with `discovers_inputs = true` contracted into a retained
+    // main-repo target MUST propagate `TGR1_TARGET_DISCOVERS_INPUTS` and fall back on uncovered drift!
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE, // NO overlay!
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["app".into()],
+            targets: vec![
+                Skr1Target {
+                    label: "@@ext+//:cpp_lib".into(),
+                    pkg_id: 0,
+                    rule_class: "cc_library".into(),
+                    flags: 0,
+                    tags: vec![],
+                },
+                Skr1Target {
+                    label: "//app:bin".into(),
+                    pkg_id: 0,
+                    rule_class: "cc_test".into(),
+                    flags: TARGET_IS_TEST,
+                    tags: vec![],
+                },
+            ],
+            artifacts: vec![
+                Skr1Artifact { path: "app/drift.cc".into(), is_tree: false },
+                Skr1Artifact { path: "bazel-out/ext.o".into(), is_tree: false },
+            ],
+            dep_set_count: 2,
+            art_to_depsets: Csr::from_adj(&[vec![0], vec![1]]),
+            depset_to_parents: Csr::empty(2),
+            depset_to_actions: Csr::from_adj(&[vec![0], vec![1]]),
+            declared_depset_to_actions: Csr::empty(2),
+            actions: vec![
+                Skr1Action {
+                    target_id: 0, // external target discovers inputs!
+                    mnemonic: "CppCompile".into(),
+                    discovers_inputs: true,
+                    is_no_cache: false,
+                },
+                Skr1Action {
+                    target_id: 1, // main target does not directly discover inputs
+                    mnemonic: "CppLink".into(),
+                    discovers_inputs: false,
+                    is_no_cache: false,
+                },
+            ],
+            action_outputs: Csr::from_adj(&[vec![1], vec![]]),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        assert_eq!(tgr1.targets.len(), 1);
+        assert_ne!(
+            tgr1.targets[0].flags & TGR1_TARGET_DISCOVERS_INPUTS,
+            0,
+            "B3: contracted main target must inherit TGR1_TARGET_DISCOVERS_INPUTS from eliminated external target"
+        );
+        let drift = vec![ch(ChangeKind::Modified, "app/drift.cc")];
+        let pr = vec![ch(ChangeKind::Modified, "app/other.h")];
+        let out = tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: SHA_B,
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&drift),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        });
+        assert!(
+            matches!(out, Skr1RawOutcome::Fallback(_)),
+            "B3: stale drift hitting contracted external discovers_inputs without overlay must Fallback, got {out:?}"
+        );
+    }
+
+    // B4 & B5: Transitive nested barrier suites in SKR1 (`unit -> inner_suite -> outer_barrier_suite`),
+    // transitive `suite_member_tids`, SKR1 MQ P0-8 (deleted BUILD) & P0-9 (unindexed .bzl), and
+    // `mq_impact` failing closed on deleted unindexed `.bzl` inside a package.
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["p".into()],
+            targets: vec![
+                Skr1Target {
+                    label: "//p:unit_test".into(),
+                    pkg_id: 0,
+                    rule_class: "rust_test".into(),
+                    flags: TARGET_IS_TEST | TARGET_IS_MANUAL,
+                    tags: vec!["manual".into(), "skr1:suite=//p:inner_suite".into()],
+                },
+                Skr1Target {
+                    label: "//p:inner_suite".into(),
+                    pkg_id: 0,
+                    rule_class: "test_suite".into(),
+                    flags: TARGET_IS_TEST | TARGET_IS_TEST_SUITE,
+                    tags: vec!["skr1:suite=//p:outer_barrier".into()],
+                },
+                Skr1Target {
+                    label: "//p:outer_barrier".into(),
+                    pkg_id: 0,
+                    rule_class: "test_suite".into(),
+                    flags: TARGET_IS_TEST | TARGET_IS_TEST_SUITE | TARGET_IS_MQ_BARRIER,
+                    tags: vec!["mq-barrier".into()],
+                },
+            ],
+            artifacts: vec![Skr1Artifact {
+                path: "p/u.rs".into(),
+                is_tree: false,
+            }],
+            dep_set_count: 1,
+            art_to_depsets: Csr::from_adj(&[vec![0]]),
+            depset_to_parents: Csr::empty(1),
+            depset_to_actions: Csr::from_adj(&[vec![0]]),
+            declared_depset_to_actions: Csr::empty(1),
+            actions: vec![Skr1Action {
+                target_id: 0,
+                mnemonic: "Rustc".into(),
+                discovers_inputs: false,
+                is_no_cache: false,
+            }],
+            action_outputs: Csr::empty(1),
+            file_dep_paths: vec!["p/BUILD.bazel".into()],
+            file_dep_pkgs: Csr::from_adj(&[vec![0]]),
+            file_dep_targets: Csr::from_adj(&[vec![0]]),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+
+        // B4a: transitive `expand_barrier_suites` in SKR1
+        let mut ids = BTreeSet::from([0u32]);
+        s.expand_barrier_suites(&mut ids);
+        assert!(
+            ids.contains(&2),
+            "B4: SKR1 expand_barrier_suites must walk nested suite chains transitively, got {ids:?}"
+        );
+        // B4b: transitive `suite_member_tids` in SKR1
+        let members = s.suite_member_tids(&["//p:outer_barrier".into()]);
+        assert!(
+            members.contains(&0) && !members.contains(&1),
+            "B4: SKR1 suite_member_tids must transitively collect non-suite members, got {members:?}"
+        );
+
+        // B5: SKR1 `evaluate_mq_batch` P0-8 (deleted subpackage BUILD) + P0-9 (unindexed .bzl)
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("p")).unwrap();
+        std::fs::write(tmp.path().join("p/BUILD.bazel"), "").unwrap();
+        let cfg = MqImpactConfig {
+            universe: vec!["//...".into()],
+            ..Default::default()
+        };
+        let del_build = ImpactChange {
+            id: "del_build".into(),
+            paths: vec!["p/BUILD.bazel".into()],
+            file_changes: vec![ImpactFileChange {
+                status: "D".into(),
+                path: "p/BUILD.bazel".into(),
+            }],
+        };
+        let del_bzl = ImpactChange {
+            id: "del_bzl".into(),
+            paths: vec!["p/unindexed_ext.bzl".into()],
+            file_changes: vec![ImpactFileChange {
+                status: "D".into(),
+                path: "p/unindexed_ext.bzl".into(),
+            }],
+        };
+        let skr1_mq = s
+            .evaluate_mq_batch(
+                tmp.path(),
+                SHA_A,
+                &cfg,
+                &[del_build.clone(), del_bzl.clone()],
+                Some("linux"),
+            )
+            .unwrap();
+        assert_eq!(skr1_mq["del_build"].barrier_class, BarrierClass::Structural);
+        assert_eq!(skr1_mq["del_bzl"].barrier_class, BarrierClass::Structural);
+
+        // B5c: `mq_impact` fallback on deleted unindexed `.bzl` absent from disk MUST also barrier!
+        let mut wire = Vec::new();
+        encode_streamed_target(
+            &Target {
+                r#type: Some(target_type::RULE),
+                rule: Some(Rule {
+                    name: Some("//p:unit_test".into()),
+                    rule_class: Some("rust_test".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &mut wire,
+        );
+        let mut reader = StreamedProtoReader::new(Cursor::new(wire));
+        let graph = BuildGraph::from_streamed_proto(&mut reader, Some(tmp.path())).unwrap();
+        let graph_mq = analyze_changes_against_graph(&graph, tmp.path(), &cfg, &[&del_bzl]);
+        assert_eq!(
+            graph_mq["del_bzl"].barrier_class,
+            BarrierClass::Structural,
+            "B5: mq_impact must fail closed to Structural on deleted unindexed .bzl even when absent on disk"
+        );
+    }
+
+    // B7: `InvertedActionIndex`: duplicate `primary_output_path` overlay + `patch_from_scoped`
+    // TreeArtifact preservation.
+    {
+        let mut base = InvertedActionIndex {
+            index_sha: SHA_A.into(),
+            flags_fingerprint: "linux".into(),
+            ..Default::default()
+        };
+        base.artifact_paths.insert(1, "p/shared.cc".into());
+        base.path_to_artifacts.insert("p/shared.cc".into(), vec![1]);
+        base.artifact_to_depsets.insert(1, vec![10]);
+        base.depset_to_actions.insert(10, vec![0, 1]);
+        for lbl in ["//p:a1", "//p:a2"] {
+            base.actions.push(IndexedAction {
+                target_label: lbl.into(),
+                mnemonic: "CppCompile".into(),
+                action_key: lbl.into(),
+                discovers_inputs: true,
+                is_no_cache: false,
+                primary_output_path: "bazel-out/shared.o".into(),
+                input_dep_set_ids: vec![10],
+                declared_extra_dep_set_ids: vec![],
+                output_artifact_ids: vec![],
+            });
+        }
+        let mut declared = InvertedActionIndex::default();
+        declared.artifact_paths.insert(2, "p/pruned.h".into());
+        declared.path_to_artifacts.insert("p/pruned.h".into(), vec![2]);
+        declared.artifact_to_depsets.insert(2, vec![20]);
+        declared.actions.push(IndexedAction {
+            target_label: "//p:a1".into(),
+            mnemonic: "CppCompile".into(),
+            action_key: "k".into(),
+            discovers_inputs: true,
+            is_no_cache: false,
+            primary_output_path: "bazel-out/shared.o".into(),
+            input_dep_set_ids: vec![20],
+            declared_extra_dep_set_ids: vec![],
+            output_artifact_ids: vec![],
+        });
+        base.attach_declared_overlay(&declared);
+        assert!(
+            !base.actions[0].declared_extra_dep_set_ids.is_empty()
+                && !base.actions[1].declared_extra_dep_set_ids.is_empty(),
+            "B7: attach_declared_overlay must attach to ALL actions sharing primary_output_path"
+        );
+
+        let mut scoped = InvertedActionIndex::default();
+        scoped.artifact_paths.insert(5, "p/tree_dir".into());
+        scoped.path_to_artifacts.insert("p/tree_dir".into(), vec![5]);
+        scoped.tree_artifact_prefixes.push(("p/tree_dir".into(), 5));
+        scoped.artifact_to_depsets.insert(5, vec![30]);
+        scoped.actions.push(IndexedAction {
+            target_label: "//p:tree_user".into(),
+            mnemonic: "Copy".into(),
+            action_key: "t".into(),
+            discovers_inputs: false,
+            is_no_cache: false,
+            primary_output_path: "bazel-out/t.out".into(),
+            input_dep_set_ids: vec![30],
+            declared_extra_dep_set_ids: vec![],
+            output_artifact_ids: vec![],
+        });
+        base.patch_from_scoped(&scoped, SHA_B);
+        let (_, hits) = base.query_impacted(&["p/tree_dir/sub/leaf.txt"], &Default::default());
+        assert!(
+            hits.contains("//p:tree_user"),
+            "B7: patch_from_scoped must preserve TreeArtifact prefixes from scoped index, got {hits:?}"
+        );
+    }
+
+    // B8: Pathological repeated `**` glob must finish in linear/polynomial time (no exponential hang!).
+    {
+        let start = std::time::Instant::now();
+        let pat = "**/".repeat(30) + "target.rs";
+        let path = "a/".repeat(30) + "other.rs";
+        assert!(!matches_glob(&pat, &path));
+        assert!(matches_glob(&pat, &("a/".repeat(30) + "target.rs")));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "B8: matches_glob took {:?} on repeated ** pattern",
+            start.elapsed()
+        );
+    }
+
+    // R3-3 & R3-4: `cquery` `prefer_configured` MUST follow `LABEL_DICT_UNARY` (19),
+    // `LABEL_LIST_DICT` (22), and `LABEL_KEYED_STRING_DICT` (23) source deps; `ENVIRONMENT_GROUP`
+    // MUST hash `default` + sorted `environment`; dict attribute order MUST be hash-deterministic!
+    {
+        use bazel_delta::proto::{
+            Attribute, ConfiguredTarget, CqueryResult, EnvironmentGroup,
+            LabelDictUnaryEntry, LabelKeyedStringDictEntry, LabelListDictEntry,
+            StringDictEntry, StreamedCqueryReader,
+        };
+        use prost::Message;
+
+        let make_cquery_graph = |reverse_dict: bool, env_default: &str| -> BuildGraph {
+            let mut str_dict = vec![
+                StringDictEntry { key: Some("a".into()), value: Some("1".into()) },
+                StringDictEntry { key: Some("b".into()), value: Some("2".into()) },
+            ];
+            if reverse_dict {
+                str_dict.reverse();
+            }
+            let rule = Target {
+                r#type: Some(target_type::RULE),
+                rule: Some(Rule {
+                    name: Some("//p:dict_consumer".into()),
+                    rule_class: Some("custom_rule".into()),
+                    attribute: vec![
+                        Attribute {
+                            name: Some("sdict".into()),
+                            r#type: Some(15),
+                            string_dict_value: str_dict,
+                            ..Default::default()
+                        },
+                        Attribute {
+                            name: Some("unary".into()),
+                            r#type: Some(19),
+                            label_dict_unary_value: vec![LabelDictUnaryEntry {
+                                key: Some("k".into()),
+                                value: Some("//p:u.txt".into()),
+                            }],
+                            ..Default::default()
+                        },
+                        Attribute {
+                            name: Some("lld".into()),
+                            r#type: Some(12),
+                            label_list_dict_value: vec![LabelListDictEntry {
+                                key: Some("g".into()),
+                                value: vec!["//p:l.txt".into()],
+                            }],
+                            ..Default::default()
+                        },
+                        Attribute {
+                            name: Some("lksd".into()),
+                            r#type: Some(21),
+                            label_keyed_string_dict_value: vec![LabelKeyedStringDictEntry {
+                                key: Some("//p:k.txt".into()),
+                                value: Some("alias".into()),
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let eg = Target {
+                r#type: Some(target_type::ENVIRONMENT_GROUP),
+                environment_group: Some(EnvironmentGroup {
+                    name: Some("//p:env_grp".into()),
+                    environment: if reverse_dict {
+                        vec!["//p:e2".into(), "//p:e1".into()]
+                    } else {
+                        vec!["//p:e1".into(), "//p:e2".into()]
+                    },
+                    default: vec![env_default.into()],
+                }),
+                ..Default::default()
+            };
+            let res = CqueryResult {
+                results: vec![
+                    ConfiguredTarget { target: Some(rule), configuration: None, configuration_id: None },
+                    ConfiguredTarget { target: Some(eg), configuration: None, configuration_id: None },
+                ],
+                configurations: vec![],
+            };
+            let mut wire = Vec::new();
+            let payload = res.encode_to_vec();
+            prost::encoding::encode_varint(payload.len() as u64, &mut wire);
+            wire.extend_from_slice(&payload);
+            let mut reader = StreamedCqueryReader::new(Cursor::new(wire));
+            BuildGraph::from_streamed_cquery(&mut reader, None).unwrap()
+        };
+
+        let g1 = make_cquery_graph(false, "//p:e1");
+        let g2 = make_cquery_graph(true, "//p:e1");
+        let g3 = make_cquery_graph(false, "//p:e2");
+
+        // R3-3: Every dict-referenced label must be wired as a reverse dep in cquery mode!
+        let consumer_id = g1.node_by_label("//p:dict_consumer").unwrap();
+        for src_lbl in ["//p:u.txt", "//p:l.txt", "//p:k.txt"] {
+            let sid = g1.node_by_label(src_lbl).expect("dict label must exist as node");
+            let rdeps = g1.reverse_deps(&[sid]);
+            assert!(
+                rdeps.contains(&consumer_id),
+                "R3-3: cquery must trace reverse deps through dict attribute label {src_lbl}"
+            );
+        }
+
+        // R3-4: Reordered dict / environment list produces identical intrinsic hashes,
+        // while changing `environment_group.default` MUST change its hash!
+        let c1 = g1.nodes[g1.node_by_label("//p:dict_consumer").unwrap().0 as usize].intrinsic_hash;
+        let c2 = g2.nodes[g2.node_by_label("//p:dict_consumer").unwrap().0 as usize].intrinsic_hash;
+        assert_eq!(c1, c2, "R3-4: dict entry wire order must not alter rule intrinsic hash");
+
+        let e1 = g1.nodes[g1.node_by_label("//p:env_grp").unwrap().0 as usize].intrinsic_hash;
+        let e2 = g2.nodes[g2.node_by_label("//p:env_grp").unwrap().0 as usize].intrinsic_hash;
+        let e3 = g3.nodes[g3.node_by_label("//p:env_grp").unwrap().0 as usize].intrinsic_hash;
+        assert_eq!(e1, e2, "R3-4: environment_group order must be deterministic");
+        assert_ne!(e1, e3, "R3-4: changing environment_group.default must invalidate intrinsic hash");
+    }
+
+    // R3-6: `Tgr1Index::explain_path` MUST explain Layer-2 `.bzl` / `BUILD` chains too!
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["core".into(), "app".into()],
+            targets: vec![
+                Skr1Target {
+                    label: "//core:lib".into(),
+                    pkg_id: 0,
+                    rule_class: "rust_library".into(),
+                    flags: 0,
+                    tags: vec![],
+                },
+                Skr1Target {
+                    label: "//app:test".into(),
+                    pkg_id: 1,
+                    rule_class: "rust_test".into(),
+                    flags: TARGET_IS_TEST,
+                    tags: vec![],
+                },
+            ],
+            artifacts: vec![Skr1Artifact { path: "bazel-out/core.rlib".into(), is_tree: false }],
+            dep_set_count: 1,
+            art_to_depsets: Csr::from_adj(&[vec![0]]),
+            depset_to_parents: Csr::empty(1),
+            depset_to_actions: Csr::from_adj(&[vec![1]]),
+            declared_depset_to_actions: Csr::empty(1),
+            actions: vec![
+                Skr1Action { target_id: 0, mnemonic: "Rustc".into(), discovers_inputs: false, is_no_cache: false },
+                Skr1Action { target_id: 1, mnemonic: "Rustc".into(), discovers_inputs: false, is_no_cache: false },
+            ],
+            action_outputs: Csr::from_adj(&[vec![0], vec![]]),
+            file_dep_paths: vec!["core/defs.bzl".into()],
+            file_dep_pkgs: Csr::from_adj(&[vec![0]]),
+            file_dep_targets: Csr::from_adj(&[vec![0]]),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        let chain = tgr1
+            .explain_path("core/defs.bzl", "//app:test")
+            .expect("R3-6: explain_path must trace Layer-2 .bzl file_dep_paths");
+        assert_eq!(chain, vec!["core/defs.bzl", "//core:lib", "//app:test"]);
+    }
+}
+
+// ===========================================================================
+// 8. Round-4 Exhaustive Regressions (Astra #3, #7, #14, #15, #16, #17, #21,
+//    plus R4 decoder bounds/flags and API panic hardening)
+// ===========================================================================
+
+#[test]
+fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
+    use bazel_delta::aquery::{IndexedAction, InvertedActionIndex, StreamedAqueryReader};
+    use bazel_delta::merkle::csr_neighbors;
+    use bazel_delta::proto::{StreamedCqueryReader, StreamedProtoReader};
+    use bazel_delta::skr1::FEAT_DECLARED_OVERLAY;
+    use bazel_delta::tgr1::{TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE};
+
+    // R4-#21: 10-byte overflowing varint `80..80 02` MUST error in ALL streamed readers (never decode as 0!).
+    {
+        let bad_varint: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut r1 = StreamedProtoReader::new(Cursor::new(&bad_varint[..]));
+        assert!(r1.next_target().is_err(), "R4-#21: StreamedProtoReader must reject 10-byte varint overflow");
+        let mut r2 = StreamedCqueryReader::new(Cursor::new(&bad_varint[..]));
+        assert!(r2.next_result().is_err(), "R4-#21: StreamedCqueryReader must reject 10-byte varint overflow");
+        let mut r3 = StreamedAqueryReader::new(Cursor::new(&bad_varint[..]));
+        assert!(r3.next_container().is_err(), "R4-#21: StreamedAqueryReader must reject 10-byte varint overflow");
+    }
+
+    // R4-#3: Changing `Rule.skylark_environment_hash_code` MUST invalidate rule intrinsic hash!
+    {
+        let make_rule = |env_h: &str| {
+            let mut wire = Vec::new();
+            encode_streamed_target(
+                &Target {
+                    r#type: Some(target_type::RULE),
+                    rule: Some(Rule {
+                        name: Some("//p:custom".into()),
+                        rule_class: Some("my_rule".into()),
+                        skylark_environment_hash_code: Some(env_h.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &mut wire,
+            );
+            let mut reader = StreamedProtoReader::new(Cursor::new(wire));
+            let g = BuildGraph::from_streamed_proto(&mut reader, None).unwrap();
+            g.nodes[g.node_by_label("//p:custom").unwrap().0 as usize].intrinsic_hash
+        };
+        assert_ne!(
+            make_rule("env_v1"),
+            make_rule("env_v2"),
+            "R4-#3: skylark_environment_hash_code change must invalidate rule intrinsic hash"
+        );
+    }
+
+    // R4-#7: Non-`.bzl` referent in `file_dep_paths` (e.g. symlink `p/defs.bzl -> ../shared/rules.star`)
+    // MUST still seed its loading package & targets in BOTH SKR1 and TGR1!
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["p".into()],
+            targets: vec![Skr1Target {
+                label: "//p:t".into(),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: TARGET_IS_TEST,
+                tags: vec![],
+            }],
+            file_dep_paths: vec!["shared/rules.star".into()],
+            file_dep_pkgs: Csr::from_adj(&[vec![0]]),
+            file_dep_targets: Csr::from_adj(&[vec![0]]),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        let pr = vec![ch(ChangeKind::Modified, "shared/rules.star")];
+        let skr1_res = eval_skr1_raw(
+            &s,
+            &Skr1EvalRequest {
+                baseline_sha: SHA_A,
+                base_sha: SHA_A,
+                index_flags_hash: "linux",
+                pr_flags_hash: "linux",
+                require_flags_match: true,
+                allow_stale_drift_widening: true,
+                drift: DriftInput::Available(&[]),
+                pr_changes: &pr,
+                lock: &LockChange::Unchanged,
+                extra_full_globs: &[],
+                include_suites: &[],
+                needs_exact_patterns: false,
+            },
+        );
+        let tgr1_res = tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: SHA_A,
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&[]),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        });
+        match (skr1_res, tgr1_res) {
+            (
+                Skr1RawOutcome::Resolved { raw_target_ids: st, wildcards: sw, .. },
+                Skr1RawOutcome::Resolved { raw_target_ids: tt, wildcards: tw, .. },
+            ) => {
+                assert!(st.contains(&0) && sw.contains("//p:all"), "R4-#7: SKR1 missed non-.bzl file_dep");
+                assert!(tt.contains(&0) && tw.contains("//p:all"), "R4-#7: TGR1 missed non-.bzl file_dep");
+            }
+            other => panic!("R4-#7: expected Resolved, got {other:?}"),
+        }
+    }
+
+    // R4-#14: TGR1 preserves pruned continuations through eliminated external TreeArtifact consumers!
+    {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS
+                | FEAT_DECLARED_OVERLAY
+                | FEAT_TARGET_META
+                | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["app".into()],
+            targets: vec![
+                Skr1Target {
+                    label: "@@ext+//:gen".into(),
+                    pkg_id: 0,
+                    rule_class: "genrule".into(),
+                    flags: 0,
+                    tags: vec![],
+                },
+                Skr1Target {
+                    label: "//app:compile".into(),
+                    pkg_id: 0,
+                    rule_class: "cc_test".into(),
+                    flags: TARGET_IS_TEST,
+                    tags: vec![],
+                },
+            ],
+            artifacts: vec![
+                Skr1Artifact { path: "app/tree".into(), is_tree: true },
+                Skr1Artifact { path: "bazel-out/gen.h".into(), is_tree: false },
+                Skr1Artifact { path: "app/main.cc".into(), is_tree: false },
+            ],
+            dep_set_count: 3,
+            art_to_depsets: Csr::from_adj(&[vec![0], vec![1], vec![2]]),
+            depset_to_parents: Csr::empty(3),
+            depset_to_actions: Csr::from_adj(&[vec![0], vec![], vec![1]]),
+            // `gen.h` (ds 1) is ONLY in declared/pruned overlay of action 1 (`//app:compile`)!
+            declared_depset_to_actions: Csr::from_adj(&[vec![], vec![1], vec![]]),
+            actions: vec![
+                Skr1Action { target_id: 0, mnemonic: "Gen".into(), discovers_inputs: false, is_no_cache: false },
+                Skr1Action { target_id: 1, mnemonic: "Cpp".into(), discovers_inputs: true, is_no_cache: false },
+            ],
+            action_outputs: Csr::from_adj(&[vec![1], vec![]]),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        let drift = vec![ch(ChangeKind::Modified, "app/main.cc")];
+        let pr = vec![ch(ChangeKind::Modified, "app/tree/sub/file.h")];
+        let out = tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: SHA_B,
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&drift),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        });
+        match out {
+            Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
+                assert!(
+                    raw_target_ids.contains(&0),
+                    "R4-#14: TGR1 dropped pruned continuation through eliminated external TreeArtifact consumer!"
+                );
+            }
+            other => panic!("R4-#14: expected Resolved, got {other:?}"),
+        }
+    }
+
+    // R4-#15: `attach_declared_overlay` preserves `tree_artifact_prefixes` from `declared`!
+    {
+        let mut base = InvertedActionIndex {
+            index_sha: SHA_A.into(),
+            flags_fingerprint: "linux".into(),
+            ..Default::default()
+        };
+        base.artifact_paths.insert(1, "p/a.cc".into());
+        base.path_to_artifacts.insert("p/a.cc".into(), vec![1]);
+        base.artifact_to_depsets.insert(1, vec![1]);
+        base.depset_to_actions.insert(1, vec![0]);
+        base.actions.push(IndexedAction {
+            target_label: "//p:cc".into(),
+            mnemonic: "Cpp".into(),
+            action_key: "k".into(),
+            discovers_inputs: true,
+            is_no_cache: false,
+            primary_output_path: "bazel-out/a.o".into(),
+            input_dep_set_ids: vec![1],
+            declared_extra_dep_set_ids: vec![],
+            output_artifact_ids: vec![],
+        });
+        let mut decl = InvertedActionIndex::default();
+        decl.artifact_paths.insert(2, "p/headers".into());
+        decl.path_to_artifacts.insert("p/headers".into(), vec![2]);
+        decl.tree_artifact_prefixes.push(("p/headers".into(), 2));
+        decl.artifact_to_depsets.insert(2, vec![2]);
+        decl.actions.push(IndexedAction {
+            target_label: "//p:cc".into(),
+            mnemonic: "Cpp".into(),
+            action_key: "k".into(),
+            discovers_inputs: true,
+            is_no_cache: false,
+            primary_output_path: "bazel-out/a.o".into(),
+            input_dep_set_ids: vec![2],
+            declared_extra_dep_set_ids: vec![],
+            output_artifact_ids: vec![],
+        });
+        base.attach_declared_overlay(&decl);
+        let widened = rustc_hash::FxHashSet::from_iter([0usize]);
+        let (_, hits) = base.query_impacted(&["p/headers/x.h"], &widened);
+        assert!(
+            hits.contains("//p:cc"),
+            "R4-#15: attach_declared_overlay dropped TreeArtifact prefix semantics, got {hits:?}"
+        );
+    }
+
+    // R4-#16: `Skr1Index::evaluate_diff` refuses partial index lacking `FEAT_WORKSPACE_COMPLETE`!
+    {
+        let mut partial = Skr1Index {
+            feature_flags: FEAT_TARGET_META | FEAT_FILE_DEPS, // NO FEAT_WORKSPACE_COMPLETE!
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["small".into()],
+            targets: vec![Skr1Target {
+                label: "//small:t".into(),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: TARGET_IS_TEST,
+                tags: vec![],
+            }],
+            ..Default::default()
+        };
+        partial.rebuild_lookups();
+        let res = partial.evaluate_diff(
+            SHA_A,
+            "linux",
+            &[],
+            &[bazel_delta::aquery::FileChange {
+                kind: bazel_delta::aquery::FileChangeKind::Modified,
+                path: "other/x.rs".into(),
+            }],
+            &[],
+            &Skr1EvalOptions::default(),
+        );
+        assert!(
+            matches!(res, Skr1EvalOutcome::Fallback(_)),
+            "R4-#16: evaluate_diff must refuse partial index without FEAT_WORKSPACE_COMPLETE, got {res:?}"
+        );
+    }
+
+    // R4-#17: Noncanonical `@@//p:t` action owner label normalizes to `//p:t` instead of splitting!
+    {
+        let mut aq = InvertedActionIndex {
+            index_sha: SHA_A.into(),
+            flags_fingerprint: "linux".into(),
+            ..Default::default()
+        };
+        aq.artifact_paths.insert(1, "p/src.rs".into());
+        aq.path_to_artifacts.insert("p/src.rs".into(), vec![1]);
+        aq.artifact_to_depsets.insert(1, vec![1]);
+        aq.depset_to_actions.insert(1, vec![0]);
+        aq.actions.push(IndexedAction {
+            target_label: "@@//p:t".into(),
+            mnemonic: "Rustc".into(),
+            action_key: "k".into(),
+            discovers_inputs: false,
+            is_no_cache: false,
+            primary_output_path: "bazel-out/t.rlib".into(),
+            input_dep_set_ids: vec![1],
+            declared_extra_dep_set_ids: vec![],
+            output_artifact_ids: vec![],
+        });
+        let skr1 = Skr1Index::from_action_index(&aq, None);
+        assert_eq!(skr1.targets.len(), 1);
+        assert_eq!(skr1.targets[0].label, "//p:t");
+        let tgr1 = Tgr1Index::from_skr1(&skr1);
+        assert_eq!(tgr1.targets.len(), 1);
+        assert_eq!(tgr1.targets[0].label, "//p:t");
+    }
+
+    // R4 decoder hardening: empty `packages` with non-empty `targets` + unknown SKR1 target flags
+    // + `csr_neighbors` usize::MAX overflow safety.
+    {
+        assert!(csr_neighbors(&[0], &[], usize::MAX).is_empty());
+
+        let mut bad_flags = Skr1Index {
+            feature_flags: FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec!["p".into()],
+            targets: vec![Skr1Target {
+                label: "//p:t".into(),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: 1 << 30, // unknown reserved target flag bit!
+                tags: vec![],
+            }],
+            ..Default::default()
+        };
+        bad_flags.rebuild_lookups();
+        let raw = bad_flags.to_bytes();
+        assert!(
+            Skr1Index::from_bytes(&raw).is_err(),
+            "R4: SKR1 decoder must reject unknown reserved target flag bits"
+        );
+
+        let mut empty_pkgs = Tgr1Index {
+            feature_flags: TGR1_FEAT_TARGET_META | TGR1_FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: SHA_A.into(),
+            flags_hash: "linux".into(),
+            packages: vec![], // empty packages with 1 target!
+            targets: vec![bazel_delta::tgr1::Tgr1Target {
+                label: "//p:t".into(),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: 0,
+                tags: vec![],
+            }],
+            suite_members: Csr::empty(1),
+            target_rdeps: Csr::empty(1),
+            pruned_rdeps: Csr::empty(1),
+            ..Default::default()
+        };
+        empty_pkgs.rebuild_derived();
+        let raw_tgr = empty_pkgs.to_bytes();
+        assert!(
+            Tgr1Index::from_bytes(&raw_tgr).is_err(),
+            "R4: TGR1 decoder must reject non-empty targets when packages is empty"
+        );
     }
 }

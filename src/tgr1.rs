@@ -286,11 +286,19 @@ impl Tgr1Index {
     }
 
     /// Returns the shortest collapsed target dependency chain explaining why `source_path`
-    /// reaches `target_label` (Catch #4 traceability).
+    /// reaches `target_label` (Catch #4 traceability, covering Layer 1 files/trees and
+    /// Layer 2 `BUILD`/`.bzl` `file_dep_paths`).
     pub fn explain_path(&self, source_path: &str, target_label: &str) -> Option<Vec<String>> {
         let &goal = self.label_to_target.get(target_label)?;
         let mut seeds = BTreeSet::new();
         self.collect_direct_active_seeds(source_path, &mut seeds);
+        if let Some(fi) = Self::find_sorted(&self.file_dep_paths, source_path) {
+            for &pid in self.file_dep_pkgs.neighbors(fi) {
+                seeds.extend(self.pkg_targets.neighbors(pid as usize));
+                self.seed_pkg_build_file_deps(&self.packages[pid as usize], &mut seeds);
+            }
+            seeds.extend(self.file_dep_targets.neighbors(fi));
+        }
         if seeds.is_empty() {
             return None;
         }
@@ -547,22 +555,13 @@ impl Tgr1Index {
                 }
             }
 
-            if let Some(pkg) = build_file_package(p) {
+            let build_pkg = build_file_package(p);
+            if let Some(pkg) = build_pkg {
                 if ch.kind != ChangeKind::Deleted {
                     wildcards.insert(pkg_wildcard(pkg));
                 }
                 if let Some(pid) = self.pkg_id(pkg) {
                     seeds.extend(self.pkg_targets.neighbors(pid as usize));
-                }
-                if let Some(fi) = Self::find_sorted(&self.file_dep_paths, p) {
-                    for &pid in self.file_dep_pkgs.neighbors(fi) {
-                        let lp = &self.packages[pid as usize];
-                        if ch.kind != ChangeKind::Deleted || lp != pkg {
-                            wildcards.insert(pkg_wildcard(lp));
-                        }
-                        seeds.extend(self.pkg_targets.neighbors(pid as usize));
-                    }
-                    seeds.extend(self.file_dep_targets.neighbors(fi));
                 }
                 if ch.kind != ChangeKind::Modified
                     && let Some(anc_pid) = self.nearest_ancestor_pkg_id(pkg)
@@ -573,20 +572,23 @@ impl Tgr1Index {
                     self.seed_pkg_build_file_deps(anc, &mut seeds);
                 }
             }
-
-            if is_bzl_file(p) {
-                if !has_file_deps {
-                    return fb(format!("no FileDeps layer for .bzl: {p}"));
-                }
-                if let Some(fi) = Self::find_sorted(&self.file_dep_paths, p) {
-                    for &pid in self.file_dep_pkgs.neighbors(fi) {
-                        wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
-                        seeds.extend(self.pkg_targets.neighbors(pid as usize));
+            // R4-#7: Always consult `file_dep_paths` regardless of filename extension so
+            // symlinked `.bzl`/`BUILD` referents (e.g. `shared/rules.star`) seed loading packages!
+            if is_bzl_file(p) && !has_file_deps {
+                return fb(format!("no FileDeps layer for .bzl: {p}"));
+            }
+            if let Some(fi) = Self::find_sorted(&self.file_dep_paths, p) {
+                for &pid in self.file_dep_pkgs.neighbors(fi) {
+                    let lp = &self.packages[pid as usize];
+                    if ch.kind != ChangeKind::Deleted || build_pkg != Some(lp.as_str()) {
+                        wildcards.insert(pkg_wildcard(lp));
                     }
-                    seeds.extend(self.file_dep_targets.neighbors(fi));
-                } else if ch.kind != ChangeKind::Added {
-                    return fb(format!("unindexed .bzl modified: {p}"));
+                    seeds.extend(self.pkg_targets.neighbors(pid as usize));
+                    self.seed_pkg_build_file_deps(lp, &mut seeds);
                 }
+                seeds.extend(self.file_dep_targets.neighbors(fi));
+            } else if is_bzl_file(p) && ch.kind != ChangeKind::Added {
+                return fb(format!("unindexed .bzl modified: {p}"));
             }
 
             if ch.kind != ChangeKind::Modified {
@@ -834,7 +836,7 @@ impl Tgr1Index {
             let pkg_id = cur.read_u32()?;
             let rc_sid = cur.read_u32()?;
             let flags = cur.read_u32()?;
-            if (pkg_id as usize) >= packages.len() && !packages.is_empty() {
+            if (pkg_id as usize) >= packages.len() {
                 bail!("TGR1 target pkg_id {pkg_id} >= {}", packages.len());
             }
             if (flags & !TGR1_KNOWN_TARGET_FLAGS) != 0 {
@@ -1022,12 +1024,16 @@ impl Tgr1Index {
         }
         let num_new = targets.len();
 
-        // Mark `TGR1_TARGET_DISCOVERS_INPUTS` from actions.
+        // Mark `TGR1_TARGET_DISCOVERS_INPUTS` from actions (also track eliminated discovering
+        // targets so step 5 propagates the flag to their contracted retained main targets).
         let mut all_discovers_covered = true;
+        let mut old_discovers_tids: Vec<u32> = Vec::new();
         for (aid, act) in skr1.actions.iter().enumerate() {
             if act.discovers_inputs {
                 if let Some(new_id) = old_to_new.get(act.target_id as usize).copied().flatten() {
                     targets[new_id as usize].flags |= TGR1_TARGET_DISCOVERS_INPUTS;
+                } else if (act.target_id as usize) < num_old {
+                    old_discovers_tids.push(act.target_id);
                 }
                 if (skr1.feature_flags & FEAT_DECLARED_OVERLAY) == 0
                     || (!skr1.declared_depset_to_actions.edges.is_empty()
@@ -1037,6 +1043,8 @@ impl Tgr1Index {
                 }
             }
         }
+        old_discovers_tids.sort_unstable();
+        old_discovers_tids.dedup();
 
         // 2. Build direct suite_members CSR from `skr1:suite=<suite>` annotations (S4).
         let mut suite_adj: Vec<Vec<u32>> = vec![Vec::new(); num_new];
@@ -1110,6 +1118,53 @@ impl Tgr1Index {
                     ds_pruned_tids[child].sort_unstable();
                     ds_pruned_tids[child].dedup();
                     q.push_back(child);
+                }
+            }
+        }
+        // Fallback least-fixed-point propagation when `depset_to_parents` contains a cycle
+        // (Kahn leaves cyclic/downstream depsets with `ds_in_deg > 0`; without this, their
+        // parent action owners would be silently dropped and violate `SKR1 ⊆ TGR1`).
+        let cyclic_nodes: Vec<usize> = ds_in_deg
+            .iter()
+            .enumerate()
+            .filter_map(|(ds, &deg)| (deg > 0).then_some(ds))
+            .collect();
+        if !cyclic_nodes.is_empty() {
+            for &ds in &cyclic_nodes {
+                ds_active_tids[ds].sort_unstable();
+                ds_active_tids[ds].dedup();
+                ds_pruned_tids[ds].sort_unstable();
+                ds_pruned_tids[ds].dedup();
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &parent in &cyclic_nodes {
+                    if ds_active_tids[parent].is_empty() && ds_pruned_tids[parent].is_empty() {
+                        continue;
+                    }
+                    let p_act = ds_active_tids[parent].clone();
+                    let p_pru = ds_pruned_tids[parent].clone();
+                    for &child_u32 in &ds_children[parent] {
+                        let child = child_u32 as usize;
+                        let old_a = ds_active_tids[child].len();
+                        let old_p = ds_pruned_tids[child].len();
+                        if !p_act.is_empty() {
+                            ds_active_tids[child].extend_from_slice(&p_act);
+                            ds_active_tids[child].sort_unstable();
+                            ds_active_tids[child].dedup();
+                        }
+                        if !p_pru.is_empty() {
+                            ds_pruned_tids[child].extend_from_slice(&p_pru);
+                            ds_pruned_tids[child].sort_unstable();
+                            ds_pruned_tids[child].dedup();
+                        }
+                        if ds_active_tids[child].len() != old_a
+                            || ds_pruned_tids[child].len() != old_p
+                        {
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -1238,6 +1293,15 @@ impl Tgr1Index {
             )
         };
 
+        // Propagate `TGR1_TARGET_DISCOVERS_INPUTS` across eliminated external/non-main targets
+        // so stale-drift uncovered-overlay guards and `!has_include_roots` seeding stay sound.
+        for old_tid in old_discovers_tids {
+            let (ra, rp) = contract_old_to_new(old_tid, true);
+            for nid in ra.into_iter().chain(rp) {
+                targets[nid as usize].flags |= TGR1_TARGET_DISCOVERS_INPUTS;
+            }
+        }
+
         let mut target_rdeps_adj: Vec<Vec<u32>> = vec![Vec::new(); num_new];
         let mut pruned_rdeps_adj: Vec<Vec<u32>> = vec![Vec::new(); num_new];
         for old_u in 0..num_old {
@@ -1318,8 +1382,8 @@ impl Tgr1Index {
                 }
             }
             for &ot in skr1.file_dep_targets.neighbors(i) {
-                let (ra, _) = contract_old_to_new(ot, false);
-                for r in ra {
+                let (ra, rp) = contract_old_to_new(ot, true);
+                for r in ra.into_iter().chain(rp) {
                     // Lossless dedup: `eval_raw` already seeds every target in `entry.0` via `pkg_targets`.
                     if !entry.0.contains(&targets[r as usize].pkg_id) {
                         entry.1.insert(r);
@@ -1341,8 +1405,8 @@ impl Tgr1Index {
                 }
             }
             for &ot in skr1.listing_dir_targets.neighbors(i) {
-                let (ra, _) = contract_old_to_new(ot, false);
-                for r in ra {
+                let (ra, rp) = contract_old_to_new(ot, true);
+                for r in ra.into_iter().chain(rp) {
                     if !e.0.contains(&targets[r as usize].pkg_id) {
                         e.1.insert(r);
                     }
@@ -1353,15 +1417,15 @@ impl Tgr1Index {
             let norm = dir.trim_end_matches('/').to_string();
             let e = dirs_map.entry(norm).or_default();
             for &ot in skr1.include_root_targets.neighbors(i) {
-                let (ra, _) = contract_old_to_new(ot, false);
-                e.2.extend(ra);
+                let (ra, rp) = contract_old_to_new(ot, true);
+                e.2.extend(ra.into_iter().chain(rp));
             }
         }
         for (dir, old_set) in raw_tree_active {
             let e = dirs_map.entry(dir).or_default();
             for ot in old_set {
-                let (ra, _) = contract_old_to_new(ot, false);
-                e.3.extend(ra);
+                let (ra, rp) = contract_old_to_new(ot, true);
+                e.3.extend(ra.into_iter().chain(rp));
             }
         }
 
@@ -1369,8 +1433,8 @@ impl Tgr1Index {
         for (i, repo) in skr1.ext_repo_names.iter().enumerate() {
             let e = ext_map.entry(repo.clone()).or_default();
             for &ot in skr1.ext_repo_targets.neighbors(i) {
-                let (ra, _) = contract_old_to_new(ot, false);
-                e.extend(ra);
+                let (ra, rp) = contract_old_to_new(ot, true);
+                e.extend(ra.into_iter().chain(rp));
             }
         }
 

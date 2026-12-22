@@ -50,10 +50,14 @@ pub struct Rule {
     pub rule_output: Vec<String>,
     #[prost(string, repeated, tag = "7")]
     pub default_setting: Vec<String>,
-    #[prost(string, optional, tag = "10")]
-    pub instantiation_stack: Option<String>,
+    #[prost(bool, optional, tag = "10")]
+    pub is_skylark: Option<bool>,
     #[prost(string, optional, tag = "12")]
-    pub definition_stack: Option<String>,
+    pub skylark_environment_hash_code: Option<String>,
+    #[prost(string, repeated, tag = "13")]
+    pub instantiation_stack: Vec<String>,
+    #[prost(string, repeated, tag = "14")]
+    pub definition_stack: Vec<String>,
     #[prost(message, repeated, tag = "15")]
     pub configured_rule_input: Vec<ConfiguredRuleInput>,
 }
@@ -88,16 +92,16 @@ pub struct Attribute {
     pub fileset_list_value: Vec<FilesetEntry>,
     #[prost(message, repeated, tag = "10")]
     pub label_list_dict_value: Vec<LabelListDictEntry>,
-    #[prost(int32, repeated, packed = "false", tag = "11")]
-    pub int_list_value: Vec<i32>,
+    #[prost(message, repeated, tag = "11")]
+    pub string_list_dict_value: Vec<StringListDictEntry>,
     #[prost(bool, optional, tag = "13")]
     pub explicitly_specified: Option<bool>,
     #[prost(bool, optional, tag = "14")]
     pub boolean_value: Option<bool>,
     #[prost(int32, optional, tag = "15")]
     pub tristate_value: Option<i32>,
-    #[prost(message, repeated, tag = "17")]
-    pub string_list_dict_value: Vec<StringListDictEntry>,
+    #[prost(int32, repeated, packed = "false", tag = "17")]
+    pub int_list_value: Vec<i32>,
     #[prost(message, repeated, tag = "19")]
     pub label_dict_unary_value: Vec<LabelDictUnaryEntry>,
     #[prost(message, optional, tag = "21")]
@@ -216,10 +220,10 @@ pub struct SelectorEntry {
     pub fileset_list_value: Vec<FilesetEntry>,
     #[prost(message, repeated, tag = "10")]
     pub label_list_dict_value: Vec<LabelListDictEntry>,
-    #[prost(int32, repeated, packed = "false", tag = "11")]
-    pub int_list_value: Vec<i32>,
-    #[prost(message, repeated, tag = "13")]
+    #[prost(message, repeated, tag = "11")]
     pub string_list_dict_value: Vec<StringListDictEntry>,
+    #[prost(int32, repeated, packed = "false", tag = "13")]
+    pub int_list_value: Vec<i32>,
     #[prost(message, repeated, tag = "15")]
     pub label_dict_unary_value: Vec<LabelDictUnaryEntry>,
     #[prost(message, repeated, tag = "17")]
@@ -455,6 +459,12 @@ fn read_varint<R: BufRead>(reader: &mut R) -> io::Result<Option<u64>> {
             }
             1 => {
                 let b = byte[0];
+                if shift == 63 && b > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "varint overflow in streamed_proto",
+                    ));
+                }
                 result |= ((b & 0x7f) as u64) << shift;
                 if (b & 0x80) == 0 {
                     return Ok(Some(result));

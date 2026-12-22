@@ -1423,6 +1423,206 @@ test_suite(
     assert_eq!(json_full["skr1_fast_path"], true);
 }
 
+/// Real Bazel E2E witness for B1 / P0.1:
+/// Multi-hop zero-action forwarding chain (`//core:fg` `filegroup(glob(["*.txt"]))` loading
+/// `//core:defs.bzl` -> `//mid:fg_alias` `alias` -> `//app:gen` `genrule` -> `//app:app_test`)
+/// MUST NOT drop `//app:app_test` on `Added core/b.txt` OR `Modified core/defs.bzl` under
+/// BOTH `--format tgr1` AND `--format skr1`!
+#[test]
+fn real_bazel_cross_package_glob_forwarding_chain_tgr1_and_skr1() {
+    if !has_bazel() {
+        eprintln!("skipping real_bazel_cross_package_glob_forwarding_chain_tgr1_and_skr1: bazel not found");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let _shutdown = common::BazelShutdownGuard::new(ws);
+
+    write_file(ws, "MODULE.bazel", "module(name = \"fwd_chain\", version = \"0.1.0\")\n");
+    write_file(
+        ws,
+        "core/defs.bzl",
+        "def make_fg(name):\n    native.filegroup(name = name, srcs = native.glob([\"*.txt\"]), visibility = [\"//visibility:public\"])\n",
+    );
+    write_file(
+        ws,
+        "core/BUILD.bazel",
+        "load(\"//core:defs.bzl\", \"make_fg\")\nmake_fg(name = \"fg\")\n",
+    );
+    write_file(ws, "core/a.txt", "alpha\n");
+    write_file(
+        ws,
+        "mid/BUILD.bazel",
+        "alias(name = \"fg_alias\", actual = \"//core:fg\", visibility = [\"//visibility:public\"])\n",
+    );
+    write_file(
+        ws,
+        "app/rules.bzl",
+        r##"def _my_test_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(out, "#!/bin/sh\nexit 0\n", is_executable = True)
+    return [DefaultInfo(executable = out, runfiles = ctx.runfiles(files = ctx.files.data))]
+
+my_test = rule(
+    implementation = _my_test_impl,
+    attrs = {"data": attr.label_list(allow_files = True)},
+    test = True,
+)
+"##,
+    );
+    write_file(
+        ws,
+        "app/BUILD.bazel",
+        r#"load(":rules.bzl", "my_test")
+genrule(
+    name = "gen",
+    srcs = ["//mid:fg_alias"],
+    outs = ["out.txt"],
+    cmd = "cat $(SRCS) > $@",
+)
+my_test(
+    name = "app_test",
+    data = [":gen"],
+)
+"#,
+    );
+
+    // Settle `MODULE.bazel.lock` via `aquery` before initial commit so Bazel doesn't modify it between index runs.
+    run_bazel(ws, &["aquery", "//..."]);
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(ws)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "baseline"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+    let idx_dir = TempDir::new().unwrap();
+    let tgr1_path = idx_dir.path().join("baseline.tgr1");
+    let skr1_path = idx_dir.path().join("baseline.skr1");
+
+    for (fmt, out_path) in [("tgr1", &tgr1_path), ("skr1", &skr1_path)] {
+        let out = Command::new(bin)
+            .args([
+                "index-skr1",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--format",
+                fmt,
+                "--output",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("index-skr1");
+        assert!(
+            out.status.success(),
+            "index-skr1 --format {fmt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Scenario 1: Add `core/b.txt` matched by `glob(["*.txt"])` through `//core:fg` -> `//mid:fg_alias` -> `//app:gen` -> `//app:app_test`.
+    write_file(ws, "core/b.txt", "beta\n");
+    git(&["add", "core/b.txt"]);
+    git(&["commit", "-m", "add globbed file"]);
+    let sha_add = git(&["rev-parse", "HEAD"]);
+
+    for (fmt, idx_path) in [("tgr1", &tgr1_path), ("skr1", &skr1_path)] {
+        let out = Command::new(bin)
+            .args([
+                "diff",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--bazelPath",
+                "/nonexistent/bazel",
+                "--base",
+                &base_sha,
+                "--head",
+                &sha_add,
+                "--skr1",
+                idx_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("diff add");
+        assert!(
+            out.status.success(),
+            "B1 ({fmt}) glob add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["skr1_fast_path"], true);
+        let targets: Vec<String> = j["impacted_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(
+            targets.iter().any(|t| t == "//app:app_test"),
+            "B1 ({fmt}): adding core/b.txt via glob -> filegroup -> alias MUST reach //app:app_test, got {targets:?}"
+        );
+    }
+
+    // Scenario 2: Edit `core/defs.bzl` loaded by `core/BUILD.bazel` -> MUST also reach `//app:app_test`!
+    git(&["checkout", "-B", "bzl_branch", &base_sha]);
+    write_file(
+        ws,
+        "core/defs.bzl",
+        "# edited\ndef make_fg(name):\n    native.filegroup(name = name, srcs = native.glob([\"*.txt\"]), visibility = [\"//visibility:public\"])\n",
+    );
+    git(&["add", "core/defs.bzl"]);
+    git(&["commit", "-m", "edit defs.bzl"]);
+    let sha_bzl = git(&["rev-parse", "HEAD"]);
+
+    for (fmt, idx_path) in [("tgr1", &tgr1_path), ("skr1", &skr1_path)] {
+        let out = Command::new(bin)
+            .args([
+                "diff",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--bazelPath",
+                "/nonexistent/bazel",
+                "--base",
+                &base_sha,
+                "--head",
+                &sha_bzl,
+                "--skr1",
+                idx_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("diff bzl");
+        assert!(
+            out.status.success(),
+            "B1 ({fmt}) bzl edit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["skr1_fast_path"], true);
+        let targets: Vec<String> = j["impacted_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(
+            targets.iter().any(|t| t == "//app:app_test"),
+            "B1 ({fmt}): editing core/defs.bzl via filegroup -> alias MUST reach //app:app_test, got {targets:?}"
+        );
+    }
+}
+
 /// Optional corpus profiler (run with `AQUERY_PB_DIR=<dir> cargo test --release --test aquery_inverted_index profile_captured_aquery_corpus -- --ignored --nocapture`).
 #[test]
 #[ignore]

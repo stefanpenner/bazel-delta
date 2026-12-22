@@ -862,3 +862,505 @@ fn n17_n24_concurrent_publish_and_corruption_recovery_convergence() {
     assert_eq!(recovered.format_name(), "TGR1");
     assert_eq!(recovered.baseline_sha(), format!("{:040x}", 99u64));
 }
+
+// ===========================================================================
+// 8. Non-Git JSON `generate-hashes` + `get-impacted-targets` + JSON `--base-snapshot` (B6)
+// ===========================================================================
+
+#[test]
+fn b6_json_snapshots_work_without_git_and_without_include_manual() {
+    // Runs in a plain non-Git directory to verify the exact `bazel-diff` drop-in workflow.
+    let non_git = TempDir::new().unwrap();
+    fs::create_dir_all(non_git.path().join("p")).unwrap();
+    fs::write(non_git.path().join("p/a.rs"), "v1\n").unwrap();
+    fs::write(non_git.path().join("p/b.rs"), "v1\n").unwrap();
+
+    let wire = encode_targets(&[
+        src_target("//p:a.rs"),
+        src_target("//p:b.rs"),
+        rule_target("//p:lib_a", "rust_library", &["//p:a.rs"], &[]),
+        rule_target("//p:lib_b", "rust_library", &["//p:b.rs"], &[]),
+    ]);
+    let fake_dir = TempDir::new().unwrap();
+    let fake = ScriptedBazel::create(
+        fake_dir.path(),
+        &[
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire.clone(), stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire, stderr_bytes: vec![] },
+        ],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+    let h1 = fake_dir.path().join("h1.json");
+    let h2 = fake_dir.path().join("h2.json");
+
+    let g1 = std::process::Command::new(bin)
+        .args([
+            "generate-hashes",
+            h1.to_str().unwrap(),
+            "--format",
+            "json",
+            "--workspacePath",
+            non_git.path().to_str().unwrap(),
+            "--bazelPath",
+            fake.bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(g1.status.success(), "generate-hashes 1 failed: {}", String::from_utf8_lossy(&g1.stderr));
+
+    fs::write(non_git.path().join("p/a.rs"), "v2\n").unwrap();
+    let g2 = std::process::Command::new(bin)
+        .args([
+            "generate-hashes",
+            h2.to_str().unwrap(),
+            "--format",
+            "json",
+            "--workspacePath",
+            non_git.path().to_str().unwrap(),
+            "--bazelPath",
+            fake.bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(g2.status.success(), "generate-hashes 2 failed: {}", String::from_utf8_lossy(&g2.stderr));
+
+    // B6a: Default `get-impacted-targets` (no `--include-manual`) MUST succeed on JSON snapshots!
+    let diff_ok = std::process::Command::new(bin)
+        .args([
+            "get-impacted-targets",
+            "-s",
+            h1.to_str().unwrap(),
+            "-f",
+            h2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff_ok.status.success(),
+        "B6: get-impacted-targets on JSON snapshots failed: {}",
+        String::from_utf8_lossy(&diff_ok.stderr)
+    );
+    let impacted: Vec<&str> = std::str::from_utf8(&diff_ok.stdout).unwrap().lines().collect();
+    assert_eq!(impacted, vec!["//p:lib_a"]);
+
+    // B6b: Explicit metadata filter (`--rule-class` or `--exclude-tag`) on metadata-less JSON
+    // MUST still fail closed (A20b)!
+    let diff_bad = std::process::Command::new(bin)
+        .args([
+            "get-impacted-targets",
+            "-s",
+            h1.to_str().unwrap(),
+            "-f",
+            h2.to_str().unwrap(),
+            "--rule-class",
+            "rust_library",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !diff_bad.status.success(),
+        "B6/A20b: explicit --rule-class on metadata-less JSON snapshot must fail closed"
+    );
+}
+
+// ===========================================================================
+// 9. Round-3 Regressions: Non-Existent `try-import` `.bazelrc` (N23 / R3-1),
+//    Symlinked `.bzl` Referents in SKR1/TGR1 (R3-2), Subtraction Query Guard (R3-5),
+//    and `rdeps --changed-files pkg/BUILD.bazel` (R3-6)
+// ===========================================================================
+
+#[test]
+fn r3_try_import_missing_symlink_bzl_subtraction_query_and_rdeps_build() {
+    use bazel_delta::bazel::discover_default_seeds;
+    use bazel_delta::aquery::InvertedActionIndex;
+    use bazel_delta::graph::BuildGraph;
+    use bazel_delta::proto::StreamedProtoReader;
+    use bazel_delta::tcb::{CanonicalChange, ChangeKind, DriftInput, LockChange, Skr1RawOutcome};
+    use bazel_delta::tgr1::Tgr1EvalRequest;
+
+    // R3-1 / N23: `try-import` pointing to a file that does NOT exist yet on disk (plus tab
+    // separator and cyclic import) MUST still be included in `discover_default_seeds`, while
+    // `../escape.bazelrc` MUST be rejected.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join(".bazelrc"),
+        "try-import %workspace%/tools/local.bazelrc\nimport\t%workspace%/tools/a.bazelrc\ntry-import %workspace%/../escape.bazelrc\n",
+    )
+    .unwrap();
+    fs::create_dir_all(tmp.path().join("tools")).unwrap();
+    fs::write(tmp.path().join("tools/a.bazelrc"), "import %workspace%/.bazelrc\n").unwrap();
+    let seeds: BTreeSet<String> = discover_default_seeds(tmp.path())
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        seeds.contains("tools/local.bazelrc"),
+        "R3-1: non-existent try-import target must still be a default root-global seed, got {seeds:?}"
+    );
+    assert!(seeds.contains("tools/a.bazelrc"));
+    assert!(
+        !seeds.iter().any(|s| s.contains("escape.bazelrc")),
+        "R3-1: parent traversal import must be ignored, got {seeds:?}"
+    );
+
+    // R3-2: Symlinked `.bzl` referent (`p/defs.bzl -> ../shared/defs.bzl`) where `shared/defs.bzl`
+    // is ALSO directly loaded by `//other` MUST invalidate BOTH `//other` AND `//p` in SKR1 & TGR1!
+    #[cfg(unix)]
+    {
+        let sws = TempDir::new().unwrap();
+        fs::create_dir_all(sws.path().join("shared")).unwrap();
+        fs::create_dir_all(sws.path().join("other")).unwrap();
+        fs::create_dir_all(sws.path().join("p")).unwrap();
+        fs::write(sws.path().join("shared/defs.bzl"), "# shared\n").unwrap();
+        fs::write(sws.path().join("other/BUILD.bazel"), "").unwrap();
+        fs::write(sws.path().join("p/BUILD.bazel"), "").unwrap();
+        std::os::unix::fs::symlink("../shared/defs.bzl", sws.path().join("p/defs.bzl")).unwrap();
+
+        let make_build_sf = |lbl: &str, sub: &str| Target {
+            r#type: Some(target_type::SOURCE_FILE),
+            source_file: Some(SourceFile {
+                name: Some(lbl.into()),
+                subinclude: vec![sub.into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wire = encode_targets(&[
+            src_target("//shared:defs.bzl"),
+            src_target("//p:defs.bzl"),
+            make_build_sf("//other:BUILD.bazel", "//shared:defs.bzl"),
+            make_build_sf("//p:BUILD.bazel", "//p:defs.bzl"),
+            rule_target("//other:t_other", "rust_test", &[], &[]),
+            rule_target("//p:t_p", "rust_test", &[], &[]),
+        ]);
+        let mut reader = StreamedProtoReader::new(std::io::Cursor::new(wire));
+        let graph = BuildGraph::from_streamed_proto(&mut reader, Some(sws.path())).unwrap();
+        let aquery = InvertedActionIndex {
+            index_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            flags_fingerprint: "linux".into(),
+            ..Default::default()
+        };
+        let skr1 = Skr1Index::from_action_index(&aquery, Some(&graph));
+        let tgr1 = Tgr1Index::from_skr1(&skr1);
+        let pr = vec![CanonicalChange {
+            kind: ChangeKind::Modified,
+            path: bazel_delta::tcb::CanonicalPath::parse("shared/defs.bzl").unwrap(),
+        }];
+        let out = tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&[]),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        });
+        match out {
+            Skr1RawOutcome::Resolved { raw_target_ids, wildcards, .. } => {
+                let labels: BTreeSet<&str> = raw_target_ids
+                    .iter()
+                    .map(|&tid| tgr1.targets[tid as usize].label.as_str())
+                    .collect();
+                assert!(
+                    labels.contains("//other:t_other") && labels.contains("//p:t_p"),
+                    "R3-2: editing shared/defs.bzl must reach symlinked loader //p:t_p AND direct loader //other:t_other, got {labels:?} wildcards={wildcards:?}"
+                );
+                assert!(wildcards.contains("//other:all") && wildcards.contains("//p:all"));
+            }
+            other => panic!("R3-2: expected Resolved, got {other:?}"),
+        }
+    }
+
+    // R3-6: `rdeps --changed-files ./p/BUILD.bazel` MUST seed rules in package `p`!
+    let rws = TestWorkspace::new();
+    rws.write("p/BUILD.bazel", "");
+    let wire = encode_targets(&[
+        src_target("//p:BUILD.bazel"),
+        rule_target("//p:lib", "rust_library", &[], &[]),
+        rule_target("//app:test", "rust_test", &["//p:lib"], &[]),
+    ]);
+    let fake_dir = TempDir::new().unwrap();
+    let fake = ScriptedBazel::create(
+        fake_dir.path(),
+        &[FakeBazelResponse { exit_code: 0, stdout_bytes: wire, stderr_bytes: vec![] }],
+    );
+    let out = rws.run_delta(&[
+        "rdeps",
+        "--workspacePath",
+        rws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake.bin_path.to_str().unwrap(),
+        "--changed-files",
+        "./p/BUILD.bazel",
+    ]);
+    assert!(out.status.success(), "R3-6 rdeps failed: {}", String::from_utf8_lossy(&out.stderr));
+    let rdeps_targets: BTreeSet<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert!(
+        rdeps_targets.contains("//p:lib") && rdeps_targets.contains("//app:test"),
+        "R3-6: rdeps on ./p/BUILD.bazel must seed package rules and reverse deps, got {rdeps_targets:?}"
+    );
+
+    // R3-5: `index-skr1 -q "//... + //foo-//bar"` (space-less subtraction) MUST NOT set
+    // `FEAT_WORKSPACE_COMPLETE`!
+    let fake_sub_dir = TempDir::new().unwrap();
+    let fake_sub = ScriptedBazel::create(
+        fake_sub_dir.path(),
+        &[
+            FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+        ],
+    );
+    let sub_out = fake_sub_dir.path().join("sub.tgr1");
+    let idx_res = rws.run_delta(&[
+        "index-skr1",
+        "--workspacePath",
+        rws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_sub.bin_path.to_str().unwrap(),
+        "--query",
+        "//... + //foo-//bar",
+        "--no-query-meta",
+        "--output",
+        sub_out.to_str().unwrap(),
+    ]);
+    assert!(idx_res.status.success(), "R3-5 index-skr1 failed: {}", String::from_utf8_lossy(&idx_res.stderr));
+    let rev = ReverseIndex::read_from_path(&sub_out).unwrap();
+    assert!(
+        !rev.has_workspace_complete(),
+        "R3-5: space-less subtraction query `//... + //foo-//bar` must NOT set FEAT_WORKSPACE_COMPLETE!"
+    );
+}
+
+// ===========================================================================
+// 10. Round-4 System Regressions (Astra #4, #5, #8, #9, #10, #11, #12, #13, #18)
+// ===========================================================================
+
+#[test]
+fn r4_symlinks_nested_lockfile_module_include_bazelrc_comments_args_and_relative_loc() {
+    use bazel_delta::bazel::discover_default_seeds;
+    use bazel_delta::git::diff_bzlmod_lockfile_strict;
+    use bazel_delta::graph::BuildGraph;
+    use bazel_delta::proto::StreamedProtoReader;
+    use bazel_delta::tcb::LockChange;
+
+    // R4-#11 & #13: `MODULE.bazel` `include("//config:deps.MODULE.bazel")` AND `.bazelrc` inline `#`
+    // comments MUST be parsed accurately into `discover_default_seeds`!
+    {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("MODULE.bazel"),
+            "# don't break on apostrophe in comment!\nmodule(name = \"m\")\ninclude(\"//config:deps.MODULE.bazel\")\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("config")).unwrap();
+        fs::write(
+            tmp.path().join("config/deps.MODULE.bazel"),
+            "include(\"//config:nested.MODULE.bazel\")\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".bazelrc"),
+            "try-import %workspace%/config/linux.rc # Linux settings\n",
+        )
+        .unwrap();
+        let seeds: BTreeSet<String> = discover_default_seeds(tmp.path())
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            seeds.contains("config/deps.MODULE.bazel")
+                && seeds.contains("config/nested.MODULE.bazel"),
+            "R4-#11: MODULE.bazel include() fragments must be default seeds, got {seeds:?}"
+        );
+        assert!(
+            seeds.contains("config/linux.rc"),
+            "R4-#13: inline # comment must be stripped from .bazelrc import path, got {seeds:?}"
+        );
+    }
+
+    // R4-#8 & #9: Directory-component symlink (`p/vendor -> ../shared`, input `p/vendor/input.txt`)
+    // AND intermediate symlink chain (`p/input -> ../links/current -> ../data/a`) MUST both resolve!
+    #[cfg(unix)]
+    {
+        let sws = TempDir::new().unwrap();
+        fs::create_dir_all(sws.path().join("shared")).unwrap();
+        fs::create_dir_all(sws.path().join("p")).unwrap();
+        fs::create_dir_all(sws.path().join("links")).unwrap();
+        fs::create_dir_all(sws.path().join("data")).unwrap();
+        fs::write(sws.path().join("shared/input.txt"), "s1\n").unwrap();
+        fs::write(sws.path().join("data/a.txt"), "a1\n").unwrap();
+        std::os::unix::fs::symlink("../shared", sws.path().join("p/vendor")).unwrap();
+        std::os::unix::fs::symlink("../data/a.txt", sws.path().join("links/current")).unwrap();
+        std::os::unix::fs::symlink("../links/current", sws.path().join("p/input")).unwrap();
+
+        let wire = encode_targets(&[
+            src_target("//p:vendor/input.txt"),
+            src_target("//p:input"),
+            rule_target("//p:t_dir", "rust_test", &["//p:vendor/input.txt"], &[]),
+            rule_target("//p:t_chain", "rust_test", &["//p:input"], &[]),
+        ]);
+        let mut reader = StreamedProtoReader::new(std::io::Cursor::new(wire));
+        let graph = BuildGraph::from_streamed_proto(&mut reader, Some(sws.path())).unwrap();
+
+        let dir_hits = graph.source_nodes_for_path("shared/input.txt");
+        assert!(
+            !dir_hits.is_empty(),
+            "R4-#8: directory-component symlink p/vendor/input.txt must be seeded by shared/input.txt"
+        );
+        let chain_mid_hits = graph.source_nodes_for_path("links/current");
+        let chain_leaf_hits = graph.source_nodes_for_path("data/a.txt");
+        assert!(
+            !chain_mid_hits.is_empty() && !chain_leaf_hits.is_empty(),
+            "R4-#9: intermediate symlink links/current AND final referent data/a.txt must seed //p:input"
+        );
+    }
+
+    // R4-#10: Nested Bazel workspace (`subproject/MODULE.bazel.lock`) diffs its OWN lockfile via `git show <ref>:./MODULE.bazel.lock`!
+    {
+        let ws = TestWorkspace::new();
+        ws.write("MODULE.bazel.lock", r#"{"lockFileVersion": 11, "registryFileHashes": {}}"#);
+        ws.write(
+            "subproject/MODULE.bazel.lock",
+            r#"{"lockFileVersion": 11, "registryFileHashes": {"https://bcr.bazel.build/modules/rules_rust/0.1.0/MODULE.bazel": "aaa"}}"#,
+        );
+        let sha_a = ws.commit_all("base nested");
+        ws.write(
+            "subproject/MODULE.bazel.lock",
+            r#"{"lockFileVersion": 11, "registryFileHashes": {"https://bcr.bazel.build/modules/rules_rust/0.1.0/MODULE.bazel": "bbb"}}"#,
+        );
+        let sha_b = ws.commit_all("bump nested lockfile");
+        let sub_ws = ws.path().join("subproject");
+        let lc = diff_bzlmod_lockfile_strict(&sub_ws, &sha_a, Some(&sha_b)).unwrap();
+        assert_eq!(
+            lc,
+            LockChange::ChangedExact(vec!["rules_rust".into()]),
+            "R4-#10: nested workspace must diff subproject/MODULE.bazel.lock, not repo root lockfile"
+        );
+    }
+
+    // R4-#18: Relative Bazel `location` (`p/file.rs:1:1`) MUST resolve against `workspace_root` (not process CWD)!
+    {
+        let sub = TempDir::new().unwrap();
+        fs::create_dir_all(sub.path().join("p")).unwrap();
+        fs::write(sub.path().join("p/file.rs"), "v1\n").unwrap();
+        let rel_sf = Target {
+            r#type: Some(target_type::SOURCE_FILE),
+            source_file: Some(SourceFile {
+                name: Some("//p:file.rs".into()),
+                location: Some("p/file.rs:1:1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wire = encode_targets(&[
+            rel_sf,
+            rule_target("//p:lib", "rust_library", &["//p:file.rs"], &[]),
+        ]);
+        let mut r1 = StreamedProtoReader::new(std::io::Cursor::new(&wire));
+        let g1 = BuildGraph::from_streamed_proto(&mut r1, Some(sub.path())).unwrap();
+        let h1 = bazel_delta::hasher::compute_graph_hashes(
+            &g1,
+            &bazel_delta::hasher::HashConfig {
+                workspace_root: Some(sub.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(h1.files_missing, 0, "R4-#18: relative location must resolve under workspace_root");
+        fs::write(sub.path().join("p/file.rs"), "v2\n").unwrap();
+        let h2 = bazel_delta::hasher::compute_graph_hashes(
+            &g1,
+            &bazel_delta::hasher::HashConfig {
+                workspace_root: Some(sub.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(h1.node_hashes, h2.node_hashes, "R4-#18: editing relative-location file must change hash");
+    }
+
+    // R4-#4, #5, #12: `--noinclude_artifacts` rejected, `--bazel-arg` derives non-default `flags_hash`,
+    // and live `diff --base A --head B` when checked out at A fails closed to full rebuild!
+    {
+        let ws = TestWorkspace::new();
+        ws.write("MODULE.bazel", "module(name = \"r4\")\n");
+        ws.write("p/BUILD.bazel", "");
+        ws.write("p/a.rs", "v1\n");
+        let sha_a = ws.commit_all("base");
+        ws.write("p/b.rs", "new\n");
+        let sha_b = ws.commit_all("add b");
+        ws.git(&["checkout", &sha_a]); // checkout is A, NOT B!
+
+        let fake_dir = TempDir::new().unwrap();
+        let fake = ScriptedBazel::create(
+            fake_dir.path(),
+            &[
+                FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+                FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+                FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+            ],
+        );
+
+        // R4-#4: `--noinclude_artifacts` must be rejected cleanly!
+        let bad_idx = fake_dir.path().join("bad.tgr1");
+        let out_noart = ws.run_delta(&[
+            "index-skr1",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            fake.bin_path.to_str().unwrap(),
+            "--bazel-arg=--noinclude_artifacts",
+            "--no-query-meta",
+            "--output",
+            bad_idx.to_str().unwrap(),
+        ]);
+        assert!(!out_noart.status.success(), "R4-#4: --noinclude_artifacts must be rejected");
+
+        // R4-#5: `--bazel-arg=--config=linux` with default `--flags-hash` must derive non-"default" fingerprint!
+        let cfg_idx = fake_dir.path().join("cfg.tgr1");
+        let out_cfg = ws.run_delta(&[
+            "index-skr1",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            fake.bin_path.to_str().unwrap(),
+            "--bazel-arg=--config=linux",
+            "--no-query-meta",
+            "--output",
+            cfg_idx.to_str().unwrap(),
+        ]);
+        assert!(out_cfg.status.success(), "R4-#5 failed: {}", String::from_utf8_lossy(&out_cfg.stderr));
+        let rev = ReverseIndex::read_from_path(&cfg_idx).unwrap();
+        assert!(
+            rev.flags_hash().starts_with("args:"),
+            "R4-#5: --bazel-arg must derive non-default flags_hash, got {:?}",
+            rev.flags_hash()
+        );
+
+        // R4-#12: live `diff --base A --head B` while checked out at A must fail closed to full rebuild!
+        let out_mismatch = ws.run_delta(&[
+            "diff",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            fake.bin_path.to_str().unwrap(),
+            "--base",
+            &sha_a,
+            "--head",
+            &sha_b,
+            "--json",
+        ]);
+        assert!(out_mismatch.status.success(), "R4-#12 diff failed: {}", String::from_utf8_lossy(&out_mismatch.stderr));
+        let j: serde_json::Value = serde_json::from_slice(&out_mismatch.stdout).unwrap();
+        assert_eq!(
+            j["full_rebuild"],
+            serde_json::json!(true),
+            "R4-#12: live diff with checkout != --head must fail closed to full rebuild, got {j}"
+        );
+    }
+}

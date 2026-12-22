@@ -388,17 +388,10 @@ pub fn eval_skr1_raw(view: &impl Skr1FactView, req: &Skr1EvalRequest<'_>) -> Skr
         let p = ch.path.as_str();
         action_seed_paths.push(p);
 
-        if let Some(pkg) = build_file_package(p) {
+        let build_pkg = build_file_package(p);
+        if let Some(pkg) = build_pkg {
             if ch.kind != ChangeKind::Deleted {
                 wildcards.insert(pkg_wildcard(pkg));
-            }
-            if let Some((pkgs, tids)) = view.file_dep_lookup(p) {
-                wildcards.extend(
-                    pkgs.into_iter()
-                        .filter(|lp| ch.kind != ChangeKind::Deleted || lp != pkg)
-                        .map(|lp| pkg_wildcard(&lp)),
-                );
-                hit_tids.extend(tids);
             }
             if ch.kind != ChangeKind::Modified
                 && let Some(anc) = view.nearest_ancestor_pkg(pkg)
@@ -407,16 +400,26 @@ pub fn eval_skr1_raw(view: &impl Skr1FactView, req: &Skr1EvalRequest<'_>) -> Skr
                 seed_pkg_build_targets(view, anc, &mut hit_tids);
             }
         }
-        if is_bzl_file(p) {
+        // R4-#7: Always consult `file_dep_lookup(p)` regardless of file extension so symlinked
+        // `.bzl`/`BUILD` referents (e.g. `shared/rules.star`) seed their loading packages & targets!
+        if let Some((pkgs, tids)) = view.file_dep_lookup(p) {
+            for lp in &pkgs {
+                if ch.kind != ChangeKind::Deleted || build_pkg != Some(lp.as_str()) {
+                    wildcards.insert(pkg_wildcard(lp));
+                }
+                seed_pkg_build_targets(view, lp, &mut hit_tids);
+            }
+            hit_tids.extend(tids);
+        } else if is_bzl_file(p) {
             if !view.has_file_deps() {
                 return fb(format!("no FileDeps layer for .bzl: {p}"));
             }
-            if let Some((pkgs, tids)) = view.file_dep_lookup(p) {
-                wildcards.extend(pkgs.iter().map(|lp| pkg_wildcard(lp)));
-                hit_tids.extend(tids);
-            } else if ch.kind != ChangeKind::Added {
+            if ch.kind != ChangeKind::Added {
                 return fb(format!("unindexed .bzl modified: {p}"));
             }
+        }
+        if is_bzl_file(p) && !view.has_file_deps() {
+            return fb(format!("no FileDeps layer for .bzl: {p}"));
         }
         if ch.kind != ChangeKind::Modified {
             if view.has_listing_deps() {

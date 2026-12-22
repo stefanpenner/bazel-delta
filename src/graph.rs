@@ -238,21 +238,33 @@ impl BuildGraph {
             let Some(ref sp) = self.nodes[i].source_path else {
                 continue;
             };
-            let Ok(meta) = std::fs::symlink_metadata(sp) else {
-                continue;
-            };
-            if !meta.file_type().is_symlink() {
-                continue;
-            }
+            let logical_rel = sp
+                .strip_prefix(root)
+                .or_else(|_| sp.strip_prefix(&canon_root))
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"));
+
+            // R4-#8 & #9: Walk component-by-component to catch BOTH directory-component symlinks
+            // (`p/vendor/input.txt` where `p/vendor -> ../shared`) AND intermediate symlink chain
+            // links (`p/input -> ../links/current -> ../data/a`), recording every referent path!
+            let mut aliases = Vec::new();
+            collect_symlink_aliases(root, &canon_root, sp, &mut aliases);
             if let Ok(resolved) = std::fs::canonicalize(sp)
                 && let Ok(rel_target) = resolved.strip_prefix(&canon_root)
             {
                 let rel_str = rel_target.to_string_lossy().replace('\\', "/");
-                if !rel_str.is_empty() {
-                    self.symlink_referent_to_nodes
-                        .entry(rel_str)
-                        .or_default()
-                        .push(NodeId(i as u32));
+                if !rel_str.is_empty() && !aliases.contains(&rel_str) {
+                    aliases.push(rel_str);
+                }
+            }
+            for alias in aliases {
+                if logical_rel.as_deref() == Some(alias.as_str()) {
+                    continue;
+                }
+                let entry = self.symlink_referent_to_nodes.entry(alias).or_default();
+                let nid = NodeId(i as u32);
+                if !entry.contains(&nid) {
+                    entry.push(nid);
                 }
             }
         }
@@ -432,12 +444,22 @@ impl BuildGraph {
                     hasher.update(self.interner.resolve(self.nodes[id.0 as usize].label).as_bytes());
                     let intrinsic_hash = *hasher.finalize().as_bytes();
 
-                    // Resolve filesystem path: prefer `location` if present, else workspace_root + rel_path.
+                    // Resolve filesystem path: prefer `location` if present (resolving relative
+                    // `--relative_locations` paths against `workspace_root`), else workspace_root + rel_path.
                     let source_path = sf
                         .location
                         .as_deref()
                         .and_then(path_from_location)
-                        .map(PathBuf::from)
+                        .map(|p| {
+                            if p.is_relative() {
+                                match workspace_root {
+                                    Some(root) => root.join(p),
+                                    None => p.to_path_buf(),
+                                }
+                            } else {
+                                p.to_path_buf()
+                            }
+                        })
                         .or_else(|| {
                             let parsed = parse_label(name)?;
                             let rel = parsed.to_workspace_rel_path()?;
@@ -525,9 +547,17 @@ impl BuildGraph {
                     let id = self.get_or_create_node(name);
                     let mut hasher = blake3::Hasher::new();
                     hasher.update(b"ENVIRONMENT_GROUP\0");
-                    for e in &eg.environment {
-                        hasher.update(e.as_bytes());
-                        hasher.update(b"\0");
+                    let mut envs = eg.environment;
+                    envs.sort_unstable();
+                    hasher.update(&(envs.len() as u64).to_le_bytes());
+                    for e in &envs {
+                        feed_str(&mut hasher, e);
+                    }
+                    let mut defaults = eg.default;
+                    defaults.sort_unstable();
+                    hasher.update(&(defaults.len() as u64).to_le_bytes());
+                    for d in &defaults {
+                        feed_str(&mut hasher, d);
                     }
                     let node = &mut self.nodes[id.0 as usize];
                     node.kind = TargetKind::EnvironmentGroup;
@@ -604,7 +634,9 @@ impl BuildGraph {
             }
             for attr in &rule.attribute {
                 match attr.r#type.unwrap_or(0) {
-                    // blaze_query.Attribute.Discriminator: LABEL = 3, LABEL_LIST = 6
+                    // Official Bazel `build.proto` Attribute.Discriminator enum values:
+                    // LABEL = 3, LABEL_LIST = 6, LABEL_LIST_DICT = 12,
+                    // LABEL_DICT_UNARY = 19, LABEL_KEYED_STRING_DICT = 21
                     3 => {
                         if let Some(lbl) = attr.string_value.as_deref() {
                             if lbl.starts_with("//") || lbl.starts_with('@') {
@@ -620,6 +652,48 @@ impl BuildGraph {
                     6 => {
                         for lbl in &attr.string_list_value {
                             if lbl.starts_with("//") || lbl.starts_with('@') {
+                                let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
+                                if dep_id != id {
+                                    dep_ids.push(dep_id);
+                                }
+                            }
+                        }
+                    }
+                    12 => {
+                        for e in &attr.label_list_dict_value {
+                            for lbl in &e.value {
+                                if lbl.starts_with("//") || lbl.starts_with('@') {
+                                    let dep_id = self.get_or_create_node(lbl);
+                                    let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                    cfg_edges.push((norm_lbl, String::new()));
+                                    if dep_id != id {
+                                        dep_ids.push(dep_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    19 => {
+                        for e in &attr.label_dict_unary_value {
+                            if let Some(lbl) = e.value.as_deref()
+                                && (lbl.starts_with("//") || lbl.starts_with('@'))
+                            {
+                                let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
+                                if dep_id != id {
+                                    dep_ids.push(dep_id);
+                                }
+                            }
+                        }
+                    }
+                    21 => {
+                        for e in &attr.label_keyed_string_dict_value {
+                            if let Some(lbl) = e.key.as_deref()
+                                && (lbl.starts_with("//") || lbl.starts_with('@'))
+                            {
                                 let dep_id = self.get_or_create_node(lbl);
                                 let norm_lbl = self.interner.resolve(self.nodes[dep_id.0 as usize].label).to_owned();
                                 cfg_edges.push((norm_lbl, String::new()));
@@ -1003,6 +1077,196 @@ fn feed_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+/// Walks `sp` component-by-component from `root` to record every workspace-internal symlink
+/// encountered along the path (both directory-component symlinks like `p/vendor -> ../shared`
+/// and intermediate symlink chains like `p/input -> ../links/current -> ../data/a`).
+fn collect_symlink_aliases(
+    root: &std::path::Path,
+    canon_root: &std::path::Path,
+    sp: &std::path::Path,
+    out: &mut Vec<String>,
+) {
+    let Ok(rel) = sp
+        .strip_prefix(root)
+        .or_else(|_| sp.strip_prefix(canon_root))
+    else {
+        return;
+    };
+    let mut cur = root.to_path_buf();
+    let mut rem: Vec<std::ffi::OsString> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut hops = 0usize;
+    let mut idx = 0usize;
+    while idx < rem.len() && hops < 32 {
+        cur.push(&rem[idx]);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            break;
+        };
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            // Record the intermediate symlink path itself (if inside workspace) so retargeting
+            // an intermediate link in a chain invalidates the logical source node (R4-#9).
+            if let Some(parent) = cur.parent()
+                && let Ok(canon_parent) = std::fs::canonicalize(parent)
+                && let Ok(rel_parent) = canon_parent.strip_prefix(canon_root)
+                && let Some(fname) = cur.file_name()
+            {
+                let link_rel = rel_parent.join(fname).to_string_lossy().replace('\\', "/");
+                if !link_rel.is_empty() && !out.contains(&link_rel) {
+                    out.push(link_rel);
+                }
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                break;
+            };
+            let next_base = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().unwrap_or(root).join(target)
+            };
+            // Re-assemble `next_base` + remaining path components and continue walking!
+            let mut next_full = next_base;
+            for tail in &rem[idx + 1..] {
+                next_full.push(tail);
+            }
+            // If the target itself resolves inside `canon_root`, record its path and keep walking
+            // from its parent so multi-hop chains are completely traced.
+            if let Ok(resolved_prefix) = std::fs::canonicalize(cur.parent().unwrap_or(root))
+                .map(|p| p.join(std::fs::read_link(&cur).unwrap_or_default()))
+                && let Some(norm) = normalize_lexical_under_root(&resolved_prefix, canon_root)
+            {
+                let mut rest_rel = norm;
+                for tail in &rem[idx + 1..] {
+                    rest_rel.push(tail);
+                }
+                let s = rest_rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+                cur = canon_root.to_path_buf();
+                rem = rest_rel
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(x) => Some(x.to_os_string()),
+                        _ => None,
+                    })
+                    .collect();
+                idx = 0;
+                continue;
+            }
+            break;
+        }
+        idx += 1;
+    }
+}
+
+fn normalize_lexical_under_root(
+    path: &std::path::Path,
+    canon_root: &std::path::Path,
+) -> Option<PathBuf> {
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {
+                stack.clear();
+            }
+            std::path::Component::Prefix(p) => {
+                stack.clear();
+                stack.push(p.as_os_str().to_os_string());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                stack.pop();
+            }
+            std::path::Component::Normal(s) => stack.push(s.to_os_string()),
+        }
+    }
+    let mut abs = PathBuf::from("/");
+    for seg in stack {
+        abs.push(seg);
+    }
+    abs.strip_prefix(canon_root).ok().map(PathBuf::from)
+}
+
+fn feed_str_dict(h: &mut blake3::Hasher, entries: &[crate::proto::StringDictEntry]) {
+    let mut sorted: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.key.as_deref().unwrap_or(""), e.value.as_deref().unwrap_or("")))
+        .collect();
+    sorted.sort_unstable();
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (k, v) in sorted {
+        feed_str(h, k);
+        feed_str(h, v);
+    }
+}
+
+fn feed_label_dict_unary(h: &mut blake3::Hasher, entries: &[crate::proto::LabelDictUnaryEntry]) {
+    let mut sorted: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.key.as_deref().unwrap_or(""), e.value.as_deref().unwrap_or("")))
+        .collect();
+    sorted.sort_unstable();
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (k, v) in sorted {
+        feed_str(h, k);
+        feed_str(h, v);
+    }
+}
+
+fn feed_label_keyed_str_dict(
+    h: &mut blake3::Hasher,
+    entries: &[crate::proto::LabelKeyedStringDictEntry],
+) {
+    let mut sorted: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.key.as_deref().unwrap_or(""), e.value.as_deref().unwrap_or("")))
+        .collect();
+    sorted.sort_unstable();
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (k, v) in sorted {
+        feed_str(h, k);
+        feed_str(h, v);
+    }
+}
+
+fn feed_label_list_dict(h: &mut blake3::Hasher, entries: &[crate::proto::LabelListDictEntry]) {
+    let mut sorted: Vec<(&str, &[String])> = entries
+        .iter()
+        .map(|e| (e.key.as_deref().unwrap_or(""), e.value.as_slice()))
+        .collect();
+    sorted.sort_unstable_by_key(|&(k, _)| k);
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (k, vals) in sorted {
+        feed_str(h, k);
+        h.update(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed_str(h, v);
+        }
+    }
+}
+
+fn feed_str_list_dict(h: &mut blake3::Hasher, entries: &[crate::proto::StringListDictEntry]) {
+    let mut sorted: Vec<(&str, &[String])> = entries
+        .iter()
+        .map(|e| (e.key.as_deref().unwrap_or(""), e.value.as_slice()))
+        .collect();
+    sorted.sort_unstable_by_key(|&(k, _)| k);
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (k, vals) in sorted {
+        feed_str(h, k);
+        h.update(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            feed_str(h, v);
+        }
+    }
+}
+
 fn feed_license(h: &mut blake3::Hasher, lic: &crate::proto::License) {
     h.update(&(lic.license_type.len() as u64).to_le_bytes());
     for s in &lic.license_type {
@@ -1034,11 +1298,19 @@ fn feed_fileset(h: &mut blake3::Hasher, fs: &[crate::proto::FilesetEntry]) {
 }
 
 /// Computes a deterministic, injective, length-framed BLAKE3 hash of a rule's intrinsic definition
-/// (rule class, sorted attributes, selector lists, outputs, and default settings).
+/// (rule class, Starlark rule environment hash, sorted attributes, selector lists, outputs, and defaults).
 fn hash_rule_intrinsic(rule: &Rule) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"RULE\0");
     feed_str(&mut hasher, rule.rule_class.as_deref().unwrap_or(""));
+    // R4-#3: Fold Bazel's `skylark_environment_hash_code` (field 12) when present so Starlark
+    // rule `_impl` changes always invalidate the rule even if `BUILD.bazel` omits `subinclude`.
+    if let Some(env_hash) = rule.skylark_environment_hash_code.as_deref() {
+        hasher.update(&[1u8]);
+        feed_str(&mut hasher, env_hash);
+    } else {
+        hasher.update(&[0u8]);
+    }
 
     // Sort attributes by name for determinism across Bazel query runs.
     let mut attrs: Vec<&Attribute> = rule.attribute.iter().collect();
@@ -1092,37 +1364,11 @@ fn hash_rule_intrinsic(rule: &Rule) -> [u8; 32] {
         for v in &attr.int_list_value {
             hasher.update(&v.to_le_bytes());
         }
-        hasher.update(&(attr.string_dict_value.len() as u64).to_le_bytes());
-        for e in &attr.string_dict_value {
-            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-        }
-        hasher.update(&(attr.label_dict_unary_value.len() as u64).to_le_bytes());
-        for e in &attr.label_dict_unary_value {
-            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-        }
-        hasher.update(&(attr.label_keyed_string_dict_value.len() as u64).to_le_bytes());
-        for e in &attr.label_keyed_string_dict_value {
-            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-            feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-        }
-        hasher.update(&(attr.label_list_dict_value.len() as u64).to_le_bytes());
-        for e in &attr.label_list_dict_value {
-            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-            hasher.update(&(e.value.len() as u64).to_le_bytes());
-            for v in &e.value {
-                feed_str(&mut hasher, v);
-            }
-        }
-        hasher.update(&(attr.string_list_dict_value.len() as u64).to_le_bytes());
-        for e in &attr.string_list_dict_value {
-            feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-            hasher.update(&(e.value.len() as u64).to_le_bytes());
-            for v in &e.value {
-                feed_str(&mut hasher, v);
-            }
-        }
+        feed_str_dict(&mut hasher, &attr.string_dict_value);
+        feed_label_dict_unary(&mut hasher, &attr.label_dict_unary_value);
+        feed_label_keyed_str_dict(&mut hasher, &attr.label_keyed_string_dict_value);
+        feed_label_list_dict(&mut hasher, &attr.label_list_dict_value);
+        feed_str_list_dict(&mut hasher, &attr.string_list_dict_value);
         if let Some(lic) = &attr.license {
             hasher.update(&[1u8]);
             feed_license(&mut hasher, lic);
@@ -1173,37 +1419,11 @@ fn hash_rule_intrinsic(rule: &Rule) -> [u8; 32] {
                     for v in &entry.int_list_value {
                         hasher.update(&v.to_le_bytes());
                     }
-                    hasher.update(&(entry.string_dict_value.len() as u64).to_le_bytes());
-                    for e in &entry.string_dict_value {
-                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-                    }
-                    hasher.update(&(entry.label_dict_unary_value.len() as u64).to_le_bytes());
-                    for e in &entry.label_dict_unary_value {
-                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-                    }
-                    hasher.update(&(entry.label_keyed_string_dict_value.len() as u64).to_le_bytes());
-                    for e in &entry.label_keyed_string_dict_value {
-                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-                        feed_str(&mut hasher, e.value.as_deref().unwrap_or(""));
-                    }
-                    hasher.update(&(entry.label_list_dict_value.len() as u64).to_le_bytes());
-                    for e in &entry.label_list_dict_value {
-                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-                        hasher.update(&(e.value.len() as u64).to_le_bytes());
-                        for v in &e.value {
-                            feed_str(&mut hasher, v);
-                        }
-                    }
-                    hasher.update(&(entry.string_list_dict_value.len() as u64).to_le_bytes());
-                    for e in &entry.string_list_dict_value {
-                        feed_str(&mut hasher, e.key.as_deref().unwrap_or(""));
-                        hasher.update(&(e.value.len() as u64).to_le_bytes());
-                        for v in &e.value {
-                            feed_str(&mut hasher, v);
-                        }
-                    }
+                    feed_str_dict(&mut hasher, &entry.string_dict_value);
+                    feed_label_dict_unary(&mut hasher, &entry.label_dict_unary_value);
+                    feed_label_keyed_str_dict(&mut hasher, &entry.label_keyed_string_dict_value);
+                    feed_label_list_dict(&mut hasher, &entry.label_list_dict_value);
+                    feed_str_list_dict(&mut hasher, &entry.string_list_dict_value);
                     if let Some(lic) = &entry.license {
                         hasher.update(&[1u8]);
                         feed_license(&mut hasher, lic);

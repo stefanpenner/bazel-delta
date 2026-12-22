@@ -15,16 +15,30 @@ pub fn matches_glob(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            // `**` matches zero segments OR consumes one path segment and stays on `**`.
-            match_segments(&pat[1..], path)
-                || (!path.is_empty() && match_segments(pat, &path[1..]))
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si: usize = 0;
+
+    while si < path.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat.len() && match_segment(pat[pi], path[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
         }
-        (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &path[1..]),
-        _ => false,
     }
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn match_segment(pat: &str, seg: &str) -> bool {

@@ -263,7 +263,7 @@ pub fn validate_csr(
 
 #[inline]
 pub fn csr_neighbors<'a>(offsets: &'a [u32], edges: &'a [u32], node: usize) -> &'a [u32] {
-    if node + 1 >= offsets.len() {
+    if node.checked_add(1).is_none_or(|n1| n1 >= offsets.len()) {
         return &[];
     }
     let (s, e) = (offsets[node] as usize, offsets[node + 1] as usize);
