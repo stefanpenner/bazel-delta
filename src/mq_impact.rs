@@ -5,16 +5,18 @@
 //! candidate changes in `< 2 ms`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::bazel::{BazelQueryOptions, discover_default_seeds, query_build_graph};
+use crate::bazel::{BazelQueryOptions, query_build_graph};
 use crate::graph::{BuildGraph, NodeId, TargetKind};
 use crate::label::parse_label;
+use crate::policy::{
+    discover_global_seeds, extract_explicit_universe_suites, observe_git_revision_state,
+};
 use crate::tcb::{
     self, MqTargetMeta, classify_mq_item, precheck_mq_path, validate_mq_item_paths,
 };
@@ -107,71 +109,16 @@ pub struct MqImpactConfig {
     pub query_expression: String,
 }
 
-/// Extract repo-relative paths referenced via `//pkg:file` or `//:file` literals in `MODULE.bazel`.
+/// Extract repo-relative paths referenced via `//pkg:file` or `//:file` literals in `MODULE.bazel`
+/// (and transitive `.MODULE.bazel` includes) via the unified policy layer.
 pub fn extract_module_bazel_paths(workspace: &Path) -> HashSet<String> {
-    let path = workspace.join("MODULE.bazel");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
-    };
-    let mut out = HashSet::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let quote = b;
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == quote || bytes[j] == b'\n' {
-                    break;
-                }
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == quote {
-                let lit = &raw[start..j];
-                if let Some(rest) = lit.strip_prefix("//") {
-                    if let Some((pkg, target)) = rest.split_once(':') {
-                        if !target.is_empty() && !pkg.contains('*') && !target.contains('*') {
-                            let file_path = if pkg.is_empty() {
-                                target.to_string()
-                            } else {
-                                format!("{pkg}/{target}")
-                            };
-                            out.insert(file_path);
-                        }
-                    }
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
+    discover_global_seeds(workspace).module_ref_paths
 }
 
 /// If `rel_path` is a `BUILD` or `BUILD.bazel` file, returns its Bazel package path
 /// (`""` for the root package, `"a/b"` for `"a/b/BUILD.bazel"`).
 pub fn build_file_package(rel_path: &str) -> Option<&str> {
     tcb::build_file_package(rel_path)
-}
-
-fn workspace_extra_globals(workspace: &Path) -> Vec<String> {
-    discover_default_seeds(workspace)
-        .into_iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .collect()
 }
 
 /// Runs `mq-impact` end-to-end: fast-paths pure barrier batches without spawning Bazel,
@@ -200,15 +147,19 @@ pub fn run_mq_impact(
         }
     }
 
-    let module_files = extract_module_bazel_paths(workspace);
-    let extra_globals = workspace_extra_globals(workspace);
+    let seeds = discover_global_seeds(workspace);
     let mut results: BTreeMap<String, ItemImpact> = BTreeMap::new();
     let mut needs_graph: Vec<&ImpactChange> = Vec::new();
 
     // Fast path: classify obvious root-structural / MODULE.bazel-ref / invalid-input barriers
     // before spawning Bazel.
     for change in &req.changes {
-        if let Some(barrier) = precheck_change_fast(change, &extra_globals, &cfg.barrier_paths, &module_files) {
+        if let Some(barrier) = precheck_change_fast(
+            change,
+            &seeds.posix_paths,
+            &cfg.barrier_paths,
+            &seeds.module_ref_paths,
+        ) {
             results.insert(change.id.clone(), barrier);
         } else {
             needs_graph.push(change);
@@ -225,39 +176,30 @@ pub fn run_mq_impact(
     // R4-#12: When falling back to live Bazel query in a Git workspace, verify checked-out `HEAD`
     // matches `req.base_sha` (failing closed if `req.base_sha` is empty, resolves differently, OR
     // cannot be resolved at all) so we never silently analyze the wrong revision's target graph.
-    let rev_parse = |r: &str| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .current_dir(workspace)
-            .args(["rev-parse", "--verify", r])
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    if let Some(head_sha) = rev_parse("HEAD") {
-        let req_sha = (!req.base_sha.is_empty())
-            .then(|| rev_parse(&req.base_sha))
-            .flatten();
-        if req_sha.as_deref() != Some(head_sha.as_str()) {
-            for change in needs_graph {
-                results.insert(
-                    change.id.clone(),
-                    ItemImpact::barrier_with(
-                        BarrierClass::ErrorOrTimeout,
-                        format!(
-                            "workspace HEAD ({head_sha}) does not match requested base_sha ({})",
-                            req_sha.as_deref().unwrap_or(&req.base_sha)
-                        ),
+    let rev = observe_git_revision_state(
+        workspace,
+        (!req.base_sha.is_empty()).then_some(req.base_sha.as_str()),
+        None,
+    );
+    if let Some(head_sha) = rev.checkout_head_sha.as_deref()
+        && !rev.base_matches_checkout
+    {
+        for change in needs_graph {
+            results.insert(
+                change.id.clone(),
+                ItemImpact::barrier_with(
+                    BarrierClass::ErrorOrTimeout,
+                    format!(
+                        "workspace HEAD ({head_sha}) does not match requested base_sha ({})",
+                        rev.base_sha.as_deref().unwrap_or(&req.base_sha)
                     ),
-                );
-            }
-            return Ok(ImpactResponse {
-                schema_version: 1,
-                results,
-            });
+                ),
+            );
         }
+        return Ok(ImpactResponse {
+            schema_version: 1,
+            results,
+        });
     }
 
     let query_expr = if cfg.query_expression.trim().is_empty() {
@@ -288,8 +230,7 @@ pub fn analyze_changes_against_graph(
     cfg: &MqImpactConfig,
     changes: &[&ImpactChange],
 ) -> BTreeMap<String, ItemImpact> {
-    let module_files = extract_module_bazel_paths(workspace);
-    let extra_globals = workspace_extra_globals(workspace);
+    let seeds = discover_global_seeds(workspace);
     let idx = GraphImpactIndex::build(graph, cfg);
 
     let mut out = BTreeMap::new();
@@ -298,8 +239,8 @@ pub fn analyze_changes_against_graph(
             graph,
             workspace,
             cfg,
-            &extra_globals,
-            &module_files,
+            &seeds.posix_paths,
+            &seeds.module_ref_paths,
             &idx,
             change,
         );
@@ -365,18 +306,7 @@ impl GraphImpactIndex {
         // Collect explicit non-wildcard universe terms (e.g. `//rbe:verify_matrix`) and
         // expand them through nested `test_suite` rules so their affected `manual` tests
         // are included without pulling in unrelated `manual` targets.
-        let explicit_suites: Vec<String> = cfg
-            .universe
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| {
-                !t.is_empty()
-                    && !t.ends_with("/...")
-                    && !t.ends_with(":all")
-                    && !t.ends_with(":*")
-            })
-            .map(ToOwned::to_owned)
-            .collect();
+        let explicit_suites = extract_explicit_universe_suites(&cfg.universe);
         let explicit_suite_tests = graph.expand_suites(&explicit_suites);
 
         Self {

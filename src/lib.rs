@@ -13,6 +13,7 @@ pub mod intern;
 pub mod label;
 pub mod merkle;
 pub mod mq_impact;
+pub mod policy;
 pub mod proto;
 pub mod skr1;
 pub mod snapshot;

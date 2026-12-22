@@ -34,12 +34,13 @@ use bazel_delta::skr1::{
 use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotEntry, SnapshotFormat, try_diff_snapshots};
 use bazel_delta::tcb::{
     CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
-    NodeContentDigest, SccMemberInput, Skr1EvalRequest, Skr1RawOutcome, TargetFilter, TcbError,
-    classify_mq_item, diff_sorted_entries, eval_skr1_raw, ext_repo_matches, full_rebuild_patterns,
+    NodeContentDigest, SccMemberInput, Skr1RawOutcome, TargetFilter, TcbError,
+    classify_mq_item, diff_sorted_entries, ext_repo_matches, full_rebuild_patterns,
     hash_merkle_node, hash_merkle_scc, is_root_global, parse_git_status_strict, precheck_mq_path,
     reverse_bfs_graph, target_matches_filter, validate_csr, validate_mq_item_paths,
     validate_sorted_labels,
 };
+use bazel_delta::tgr1::{Tgr1EvalRequest, Tgr1Index};
 
 // ===========================================================================
 // 0. Static TCB Isolation & 10-Minute Human Auditability Lock
@@ -1436,14 +1437,13 @@ fn r2_10_14_15_16_17_22_strict_status_wildcards_json_kind_csr_and_lock_enum() {
     };
     idx.rebuild_lookups();
 
+    let tgr1 = Tgr1Index::from_skr1(&idx);
     let build_edit = [CanonicalChange {
         kind: ChangeKind::Modified,
         path: CanonicalPath::parse("p/BUILD.bazel").unwrap(),
     }];
-    let req_ex = Skr1EvalRequest {
-        baseline_sha: "abc1234567890",
+    let req_ex = Tgr1EvalRequest {
         base_sha: "abc1234567890",
-        index_flags_hash: "linux",
         pr_flags_hash: "linux",
         require_flags_match: true,
         allow_stale_drift_widening: true,
@@ -1453,9 +1453,10 @@ fn r2_10_14_15_16_17_22_strict_status_wildcards_json_kind_csr_and_lock_enum() {
         extra_full_globs: &[],
         include_suites: &[],
         needs_exact_patterns: true,
+        base_sha_mq_mode: false,
     };
     assert!(
-        matches!(eval_skr1_raw(&idx, &req_ex), Skr1RawOutcome::Fallback(_)),
+        matches!(tgr1.eval_raw(&req_ex), Skr1RawOutcome::Fallback(_)),
         "R2-#14: wildcards with needs_exact_patterns (custom --exclude-tag / --include-manual) must Fallback"
     );
 
@@ -1463,9 +1464,9 @@ fn r2_10_14_15_16_17_22_strict_status_wildcards_json_kind_csr_and_lock_enum() {
         kind: ChangeKind::Modified,
         path: CanonicalPath::parse(".bazelrc").unwrap(),
     }];
-    let req_rc = Skr1EvalRequest { pr_changes: &rc_edit, ..req_ex };
+    let req_rc = Tgr1EvalRequest { pr_changes: &rc_edit, ..req_ex };
     assert!(
-        matches!(eval_skr1_raw(&idx, &req_rc), Skr1RawOutcome::Fallback(_)),
+        matches!(tgr1.eval_raw(&req_rc), Skr1RawOutcome::Fallback(_)),
         "R2-#15: root-global edit with needs_exact_patterns must Fallback to Bazel"
     );
 
@@ -1473,14 +1474,14 @@ fn r2_10_14_15_16_17_22_strict_status_wildcards_json_kind_csr_and_lock_enum() {
         kind: ChangeKind::Modified,
         path: CanonicalPath::parse("MODULE.bazel.lock").unwrap(),
     }];
-    let req_contradict = Skr1EvalRequest {
+    let req_contradict = Tgr1EvalRequest {
         pr_changes: &lock_edit,
         lock: &LockChange::Unchanged,
         needs_exact_patterns: false,
         ..req_ex
     };
     assert!(
-        matches!(eval_skr1_raw(&idx, &req_contradict), Skr1RawOutcome::Fallback(_)),
+        matches!(tgr1.eval_raw(&req_contradict), Skr1RawOutcome::Fallback(_)),
         "R2-#22: MODULE.bazel.lock in pr_changes with LockChange::Unchanged must Fallback"
     );
 

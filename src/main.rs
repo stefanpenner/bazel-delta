@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing::info;
 
 use bazel_delta::aquery::query_action_index;
-use bazel_delta::bazel::{BazelQueryOptions, QueryMode, discover_default_seeds, query_build_graph};
+use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
 use bazel_delta::git;
 use bazel_delta::glob::matches_glob;
@@ -16,16 +16,21 @@ use bazel_delta::label::parse_label;
 use bazel_delta::mq_impact::{
     ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
 };
+use bazel_delta::policy::{
+    discover_global_seeds, git_common_dir, index_flags_fingerprint, is_workspace_complete_query,
+    observe_git_revision_state, snapshot_flags_fingerprint,
+};
 use bazel_delta::skr1::{
-    FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Index, canonicalize_file_changes, git_name_status,
-    publish_baseline_skr1, publish_baseline_tgr1, resolve_all_skr1_paths, write_tgr1_atomic,
+    FEAT_WORKSPACE_COMPLETE, IndexWireFormat, ReverseIndex, Skr1Index, canonicalize_file_changes,
+    git_name_status, publish_baseline_skr1, publish_baseline_tgr1, resolve_all_skr1_paths,
+    write_tgr1_atomic,
 };
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotFormat, SnapshotProvenance, try_diff_snapshots,
 };
 use bazel_delta::tcb::{
-    self, ChangeKind, DriftInput, LockChange, Skr1EvalRequest, Skr1RawOutcome, TargetFilter,
-    eval_skr1_raw, full_rebuild_patterns, target_matches_filter,
+    self, ChangeKind, DriftInput, LockChange, Skr1RawOutcome, TargetFilter, full_rebuild_patterns,
+    target_matches_filter,
 };
 use bazel_delta::tgr1::{TGR1_TARGET_IS_MANUAL, Tgr1EvalRequest, Tgr1Index};
 
@@ -474,10 +479,11 @@ fn main() -> Result<()> {
         } => {
             let t0 = Instant::now();
             if !no_default_seeds {
-                seed_filepaths.extend(discover_default_seeds(&workspace_path));
+                seed_filepaths.extend(discover_global_seeds(&workspace_path).paths);
             }
-            let base_sha = git_rev_parse(&workspace_path, "HEAD").unwrap_or_default();
-            let workspace_clean = git_workspace_is_clean(&workspace_path);
+            let rev = observe_git_revision_state(&workspace_path, None, None);
+            let base_sha = rev.checkout_head_sha.unwrap_or_default();
+            let workspace_clean = rev.workspace_clean;
             let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
             let query_for_prov = query.clone();
             let opts = BazelQueryOptions {
@@ -607,9 +613,15 @@ fn main() -> Result<()> {
             exclude_tags,
             include_suites,
         } => {
+            let seeds = discover_global_seeds(&workspace_path);
+            let mut full_rebuild = false;
             if let Some(base) = git_base {
+                let rev = observe_git_revision_state(&workspace_path, Some(&base), git_head.as_deref());
                 let raw = git_name_status(&workspace_path, &base, git_head.as_deref().unwrap_or(""))?;
                 let canon = canonicalize_file_changes(&raw)?;
+                if git_head.is_some() && !rev.head_matches_checkout && !canon.is_empty() {
+                    full_rebuild = true;
+                }
                 changed_files.extend(canon.into_iter().map(|c| c.path.as_str().to_owned()));
             }
             let opts = BazelQueryOptions {
@@ -620,16 +632,38 @@ fn main() -> Result<()> {
             };
             let graph = query_build_graph(&opts)?;
             let suite_member_ids = graph.expand_suites(&include_suites);
-            let mut seed_nodes = Vec::new();
-            for f in &changed_files {
-                let norm = f.replace('\\', "/");
-                let norm = norm.trim_start_matches("./");
-                seed_nodes.extend(graph.source_nodes_for_path(norm));
-                if let Some(pkg) = build_file_package(norm) {
-                    seed_nodes.extend(graph.rules_in_package(pkg));
+            let suite_member_labels: rustc_hash::FxHashSet<String> = suite_member_ids
+                .iter()
+                .map(|&id| graph.label_of(id).to_owned())
+                .collect();
+            let impacted = if full_rebuild
+                || changed_files.iter().any(|f| {
+                    let norm = f.replace('\\', "/");
+                    let norm = norm.trim_start_matches("./");
+                    tcb::is_root_global(norm, &seeds.posix_paths)
+                })
+            {
+                (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
+            } else {
+                let mut seed_nodes = Vec::new();
+                for f in &changed_files {
+                    let norm = f.replace('\\', "/");
+                    let norm = norm.trim_start_matches("./");
+                    seed_nodes.extend(graph.source_nodes_for_path(norm));
+                    if let Some(pkg) = build_file_package(norm) {
+                        seed_nodes.extend(graph.rules_in_package(pkg));
+                    }
                 }
-            }
-            let impacted = graph.reverse_deps(&seed_nodes);
+                graph.reverse_deps(&seed_nodes)
+            };
+            let allow_manual = |lbl: &str| suite_member_labels.contains(lbl);
+            let tcb_filter = TargetFilter {
+                rule_classes: &[],
+                include_tags: &[],
+                exclude_tags: &exclude_tags,
+                allow_manual_label: &allow_manual,
+                drop_test_suites: false,
+            };
             let mut labels: Vec<&str> = impacted
                 .into_iter()
                 .filter_map(|id| {
@@ -637,18 +671,17 @@ fn main() -> Result<()> {
                     if node.kind != TargetKind::Rule {
                         return None;
                     }
-                    if !exclude_tags.is_empty()
-                        && node.tags.iter().any(|&t| {
-                            let tag = graph.interner.resolve(t);
-                            if tag == "manual" && suite_member_ids.contains(&id) {
-                                return false;
-                            }
-                            exclude_tags.iter().any(|ex| ex == tag)
-                        })
-                    {
-                        return None;
-                    }
-                    Some(graph.label_of(id))
+                    let label = graph.label_of(id);
+                    let rc = node
+                        .rule_class
+                        .map(|s| graph.interner.resolve(s))
+                        .unwrap_or("");
+                    let tags: Vec<String> = node
+                        .tags
+                        .iter()
+                        .map(|&t| graph.interner.resolve(t).to_owned())
+                        .collect();
+                    target_matches_filter(label, rc, &tags, &tcb_filter).then_some(label)
                 })
                 .collect();
             labels.sort_unstable();
@@ -698,14 +731,19 @@ fn main() -> Result<()> {
             let needs_head_snapshot = write_head_snapshot.is_some();
 
             let t0 = Instant::now();
-            let default_seeds = discover_default_seeds(&workspace_path);
+            let ws_seeds = discover_global_seeds(&workspace_path);
+            let default_seeds = ws_seeds.paths;
             let mut extra_full_globs: Vec<String> = full_if.clone();
-            for seed in &default_seeds {
-                extra_full_globs.push(seed.to_string_lossy().replace('\\', "/"));
-            }
+            extra_full_globs.extend(ws_seeds.posix_paths);
+            let rev_state =
+                observe_git_revision_state(&workspace_path, Some(&base), head.as_deref());
+            let base_sha = rev_state
+                .base_sha
+                .clone()
+                .unwrap_or_else(|| base.clone());
 
-            // Zero-Bazel SKR1/TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
-            // Expands directory candidates so mismatched `flags_hash` or corrupt baselines fall through cleanly.
+            // Zero-Bazel TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
+            // Legacy `.skr1` files auto-convert into `Tgr1Index` inside `ReverseIndex::read_from_path`.
             let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
                 let all = resolve_all_skr1_paths(&p);
                 if all.is_empty() { vec![p] } else { all }
@@ -728,8 +766,6 @@ fn main() -> Result<()> {
                 && let Ok(canon_pr) = canonicalize_file_changes(&pr_changes)
                 && let Ok(lock_change) = git::diff_bzlmod_lockfile_strict(&workspace_path, &base, head.as_deref())
             {
-                let base_sha =
-                    git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
                 let mut full_triggers = Vec::new();
                 for ch in &canon_pr {
                     if let Some(pat) = full_if.iter().find(|pat| matches_glob(pat, ch.path.as_str())) {
@@ -768,10 +804,11 @@ fn main() -> Result<()> {
                         );
                         continue;
                     }
-                    let drift_vec = if !rev_idx.baseline_sha().is_empty()
-                        && rev_idx.baseline_sha() != base_sha
+                    let tgr1_idx = &rev_idx.index;
+                    let drift_vec = if !tgr1_idx.baseline_sha.is_empty()
+                        && tgr1_idx.baseline_sha != base_sha
                     {
-                        match git_name_status(&workspace_path, rev_idx.baseline_sha(), &base_sha)
+                        match git_name_status(&workspace_path, &tgr1_idx.baseline_sha, &base_sha)
                             .and_then(|dc| canonicalize_file_changes(&dc))
                         {
                             Ok(dc) => Some(dc),
@@ -804,41 +841,20 @@ fn main() -> Result<()> {
                                 .into(),
                         )
                     } else {
-                        match &rev_idx {
-                            ReverseIndex::Tgr1(tgr1_idx) => {
-                                let req = Tgr1EvalRequest {
-                                    base_sha: &base_sha,
-                                    pr_flags_hash: pr_flags,
-                                    require_flags_match: effective_flags_hash.is_some(),
-                                    allow_stale_drift_widening: true,
-                                    drift: drift_input,
-                                    pr_changes: &canon_pr,
-                                    lock: &lock_change,
-                                    extra_full_globs: &extra_full_globs,
-                                    include_suites: &include_suites,
-                                    needs_exact_patterns,
-                                    base_sha_mq_mode: false,
-                                };
-                                tgr1_idx.eval_raw(&req)
-                            }
-                            ReverseIndex::Skr1(skr1_idx) => {
-                                let req = Skr1EvalRequest {
-                                    baseline_sha: &skr1_idx.baseline_sha,
-                                    base_sha: &base_sha,
-                                    index_flags_hash: &skr1_idx.flags_hash,
-                                    pr_flags_hash: pr_flags,
-                                    require_flags_match: effective_flags_hash.is_some(),
-                                    allow_stale_drift_widening: true,
-                                    drift: drift_input,
-                                    pr_changes: &canon_pr,
-                                    lock: &lock_change,
-                                    extra_full_globs: &extra_full_globs,
-                                    include_suites: &include_suites,
-                                    needs_exact_patterns,
-                                };
-                                eval_skr1_raw(skr1_idx, &req)
-                            }
-                        }
+                        let req = Tgr1EvalRequest {
+                            base_sha: &base_sha,
+                            pr_flags_hash: pr_flags,
+                            require_flags_match: effective_flags_hash.is_some(),
+                            allow_stale_drift_widening: true,
+                            drift: drift_input,
+                            pr_changes: &canon_pr,
+                            lock: &lock_change,
+                            extra_full_globs: &extra_full_globs,
+                            include_suites: &include_suites,
+                            needs_exact_patterns,
+                            base_sha_mq_mode: false,
+                        };
+                        tgr1_idx.eval_raw(&req)
                     };
                     if let Skr1RawOutcome::Resolved {
                         raw_target_ids,
@@ -847,19 +863,13 @@ fn main() -> Result<()> {
                         ..
                     } = outcome
                     {
-                        let suite_members: rustc_hash::FxHashSet<u32> = match &rev_idx {
-                            ReverseIndex::Tgr1(t) => t.expand_suites(&include_suites).into_iter().collect(),
-                            ReverseIndex::Skr1(s) => s.suite_member_tids(&include_suites),
-                        };
-                        let allow_manual = |lbl: &str| match &rev_idx {
-                            ReverseIndex::Tgr1(t) => t
+                        let suite_members: rustc_hash::FxHashSet<u32> =
+                            tgr1_idx.expand_suites(&include_suites).into_iter().collect();
+                        let allow_manual = |lbl: &str| {
+                            tgr1_idx
                                 .label_to_target
                                 .get(lbl)
-                                .is_some_and(|tid| suite_members.contains(tid)),
-                            ReverseIndex::Skr1(s) => s
-                                .label_to_target
-                                .get(lbl)
-                                .is_some_and(|tid| suite_members.contains(tid)),
+                                .is_some_and(|tid| suite_members.contains(tid))
                         };
                         let tcb_filter = TargetFilter {
                             rule_classes: &rule_classes,
@@ -877,48 +887,30 @@ fn main() -> Result<()> {
                                 out.insert(w);
                             }
                             for tid in raw_target_ids {
-                                let (label, rc, is_manual, tags): (&str, &str, bool, &[String]) =
-                                    match &rev_idx {
-                                        ReverseIndex::Tgr1(idx) => {
-                                            let t = &idx.targets[tid as usize];
-                                            (
-                                                &t.label,
-                                                &t.rule_class,
-                                                (t.flags & TGR1_TARGET_IS_MANUAL) != 0,
-                                                &t.tags,
-                                            )
-                                        }
-                                        ReverseIndex::Skr1(idx) => {
-                                            let t = &idx.targets[tid as usize];
-                                            (
-                                                &t.label,
-                                                &t.rule_class,
-                                                (t.flags & bazel_delta::skr1::TARGET_IS_MANUAL) != 0,
-                                                &t.tags,
-                                            )
-                                        }
-                                    };
-                                if !label.starts_with("//") {
+                                let t = &tgr1_idx.targets[tid as usize];
+                                let is_manual = (t.flags & TGR1_TARGET_IS_MANUAL) != 0;
+                                if !t.label.starts_with("//") {
                                     continue;
                                 }
                                 if !include_manual && is_manual && !suite_members.contains(&tid) {
                                     continue;
                                 }
-                                if !target_matches_filter(label, rc, tags, &tcb_filter) {
+                                if !target_matches_filter(&t.label, &t.rule_class, &t.tags, &tcb_filter) {
                                     continue;
                                 }
-                                let clean_tags: Vec<String> = tags
+                                let clean_tags: Vec<String> = t
+                                    .tags
                                     .iter()
                                     .filter(|tag| !tag.starts_with("skr1:suite="))
                                     .cloned()
                                     .collect();
                                 if !clean_tags.is_empty() {
                                     target_tags_map.insert(
-                                        label.to_owned(),
+                                        t.label.clone(),
                                         serde_json::json!(clean_tags),
                                     );
                                 }
-                                out.insert(label.to_owned());
+                                out.insert(t.label.clone());
                             }
                             out.into_iter().collect()
                         };
@@ -1004,28 +996,21 @@ fn main() -> Result<()> {
                 .cloned()
                 .collect();
 
-            let base_sha =
-                git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
-            let checked_out_head = git_rev_parse(&workspace_path, "HEAD").unwrap_or_default();
-            let head_matches_checkout = !checked_out_head.is_empty()
-                && head.as_deref().is_none_or(|h| {
-                    git_rev_parse(&workspace_path, h).as_deref() == Some(checked_out_head.as_str())
-                });
             // R4-#12: When live Bazel queries a checkout that differs from explicit `--head` and
             // changes exist, fail closed to full rebuild so targets added in `--head` aren't missed.
-            if head.is_some() && !head_matches_checkout && !canon_changes.is_empty() {
+            if head.is_some() && !rev_state.head_matches_checkout && !canon_changes.is_empty() {
                 full_rebuild_triggers.push(serde_json::json!({
                     "file": head.as_deref().unwrap_or(""),
                     "pattern": "checkout_head_mismatch"
                 }));
             }
             let full_rebuild = !full_rebuild_triggers.is_empty();
-            let head_sha = if head_matches_checkout {
-                checked_out_head
+            let head_sha = if rev_state.head_matches_checkout {
+                rev_state.checkout_head_sha.unwrap_or_default()
             } else {
                 String::new()
             };
-            let workspace_clean = head_matches_checkout && git_workspace_is_clean(&workspace_path);
+            let workspace_clean = rev_state.head_matches_checkout && rev_state.workspace_clean;
             let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
             let query_for_prov = query.clone();
 
@@ -1507,8 +1492,9 @@ fn main() -> Result<()> {
             compress,
         } => {
             let t0 = Instant::now();
-            let baseline_sha = if git_workspace_is_clean(&workspace_path) {
-                git_rev_parse(&workspace_path, "HEAD").unwrap_or_else(|| "HEAD".to_string())
+            let rev = observe_git_revision_state(&workspace_path, None, None);
+            let baseline_sha = if rev.workspace_clean {
+                rev.checkout_head_sha.unwrap_or_else(|| "HEAD".to_string())
             } else {
                 tracing::warn!(
                     workspace = %workspace_path.display(),
@@ -1516,32 +1502,9 @@ fn main() -> Result<()> {
                 );
                 String::new()
             };
-            // R4-#5: When config-affecting `--bazel-arg` flags customize the build configuration
-            // and `--flags-hash` was left at `"default"`, derive a deterministic fingerprint from
-            // the ordered flags so config-specific indexes are never silently reused under default.
-            let config_bazel_args: Vec<&String> = bazel_args
-                .iter()
-                .filter(|f| {
-                    !f.starts_with("--lockfile_mode")
-                        && !f.starts_with("--noshow_progress")
-                        && !f.starts_with("--show_progress")
-                        && !f.starts_with("--curses")
-                        && !f.starts_with("--color")
-                })
-                .collect();
-            let effective_flags_hash = if flags_hash == "default" && !config_bazel_args.is_empty() {
-                // Preserve exact flag order because later Bazel flags override earlier ones.
-                let mut h = blake3::Hasher::new();
-                h.update(b"BAZEL_ARGS\0");
-                for a in &config_bazel_args {
-                    h.update(&(a.len() as u64).to_le_bytes());
-                    h.update(a.as_bytes());
-                }
-                let hex = bazel_delta::hasher::hex_encode(h.finalize().as_bytes());
-                format!("args:{}", &hex[..16])
-            } else {
-                flags_hash
-            };
+            // R4-#5: Derive deterministic fingerprint from config-affecting `--bazel-arg` flags
+            // when `--flags-hash` was left at `"default"`.
+            let effective_flags_hash = index_flags_fingerprint(&flags_hash, &bazel_args);
             // R4-#6: Include transitive external action intermediaries (`deps(query)`) so
             // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
             let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
@@ -1701,35 +1664,27 @@ fn main() -> Result<()> {
             explain_target,
         } => {
             if let Ok(rev) = ReverseIndex::read_from_path(&snapshot) {
-                match rev {
-                    ReverseIndex::Tgr1(t) => {
-                        println!("Reverse Index: {} (TGR1 v1)", snapshot.display());
-                        println!("Baseline SHA:  {}", t.baseline_sha);
-                        println!("Flags hash:    {}", t.flags_hash);
-                        println!("Features:      0x{:02x}", t.feature_flags);
-                        println!("Packages:      {}", t.packages.len());
-                        println!("Targets:       {}", t.targets.len());
-                        println!("Target edges:  {}", t.target_rdeps.edges.len());
-                        println!("Pruned edges:  {}", t.pruned_rdeps.edges.len());
-                        println!("Files:         {}", t.file_paths.len());
-                        println!("FileDeps:      {}", t.file_dep_paths.len());
-                        println!("DirDeps:       {}", t.dir_paths.len());
-                        println!("ExtRepos:      {}", t.ext_repo_names.len());
-                        if let (Some(f), Some(tgt)) = (explain_file.as_deref(), explain_target.as_deref()) {
-                            match t.explain_path(f, tgt) {
-                                Some(chain) => println!("Explain:       {}", chain.join(" -> ")),
-                                None => println!("Explain:       no collapsed path from `{f}` to `{tgt}`"),
-                            }
-                        }
-                    }
-                    ReverseIndex::Skr1(s) => {
-                        println!("Reverse Index: {} (SKR1 v2)", snapshot.display());
-                        println!("Baseline SHA:  {}", s.baseline_sha);
-                        println!("Flags hash:    {}", s.flags_hash);
-                        println!("Features:      0x{:02x}", s.feature_flags);
-                        println!("Targets:       {}", s.targets.len());
-                        println!("Actions:       {}", s.actions.len());
-                        println!("Artifacts:     {}", s.artifacts.len());
+                let t = &rev.index;
+                let fmt_label = match rev.source_format {
+                    IndexWireFormat::Tgr1 => "TGR1 v1",
+                    IndexWireFormat::Skr1 => "SKR1 v2 -> TGR1 v1",
+                };
+                println!("Reverse Index: {} ({fmt_label})", snapshot.display());
+                println!("Baseline SHA:  {}", t.baseline_sha);
+                println!("Flags hash:    {}", t.flags_hash);
+                println!("Features:      0x{:02x}", t.feature_flags);
+                println!("Packages:      {}", t.packages.len());
+                println!("Targets:       {}", t.targets.len());
+                println!("Target edges:  {}", t.target_rdeps.edges.len());
+                println!("Pruned edges:  {}", t.pruned_rdeps.edges.len());
+                println!("Files:         {}", t.file_paths.len());
+                println!("FileDeps:      {}", t.file_dep_paths.len());
+                println!("DirDeps:       {}", t.dir_paths.len());
+                println!("ExtRepos:      {}", t.ext_repo_names.len());
+                if let (Some(f), Some(tgt)) = (explain_file.as_deref(), explain_target.as_deref()) {
+                    match t.explain_path(f, tgt) {
+                        Some(chain) => println!("Explain:       {}", chain.join(" -> ")),
+                        None => println!("Explain:       no collapsed path from `{f}` to `{tgt}`"),
                     }
                 }
             } else {
@@ -1749,109 +1704,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Returns true iff `q` is provably an additive union (`+`) of positive target patterns
-/// that includes the full main-repo universe (`//...`, `//...:*`, or `//...:all`).
-fn is_workspace_complete_query(q: &str) -> bool {
-    let q = q.trim();
-    if q.is_empty() {
-        return false;
-    }
-    let mut has_all = false;
-    for raw_term in q.split('+') {
-        let term = raw_term.trim();
-        if term.is_empty()
-            || term.chars().any(char::is_whitespace)
-            || term.starts_with('-')
-            || term.contains("-//")
-            || term.contains("-@")
-            || term.contains('^')
-            || term.contains('(')
-            || term.contains(')')
-            || term.contains('\'')
-            || term.contains('"')
-            || (!term.starts_with("//") && !term.starts_with('@'))
-        {
-            return false;
-        }
-        if matches!(term, "//..." | "//...:*" | "//...:all") {
-            has_all = true;
-        }
-    }
-    has_all
-}
-
-/// Uploads a generated snapshot file to an HTTP(S) URL via `curl -fsSL -T`.
-/// Honors optional `BAZEL_DELTA_UPLOAD_HEADER` (e.g. `Authorization: Bearer ...`).
-/// Resolves a Git ref to its full 40-hex commit SHA.
-fn git_rev_parse(workspace: &std::path::Path, rev: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--verify", rev])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-/// Returns true iff `workspace` is a clean Git working tree (ignoring Bazel's own root
-/// convenience symlinks like `bazel-bin`/`bazel-out`/`bazel-testlogs`/`bazel-<ws>`).
-/// Returns false on non-Git dirs or Git errors (fail closed for provenance attribution).
-fn git_workspace_is_clean(workspace: &std::path::Path) -> bool {
-    let Ok(out) = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["status", "--porcelain"])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().all(|line| {
-        if let Some(rel) = line.strip_prefix("?? ") {
-            let trimmed = rel.trim();
-            if !trimmed.contains('/') && trimmed.starts_with("bazel-") {
-                let p = workspace.join(trimmed);
-                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
-}
-
-fn snapshot_flags_fingerprint(cquery: bool, platforms: Option<&str>) -> String {
-    match (cquery, platforms) {
-        (true, Some(p)) => format!("cquery:{p}"),
-        (true, None) => "cquery:default".to_string(),
-        (false, _) => "query:default".to_string(),
-    }
-}
-
 /// Discovers `<git-common-dir>/mq/cache` for worktrees and primary checkouts alike.
 fn discover_mq_cache_dir(workspace: &std::path::Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let common = {
-        let p = PathBuf::from(&raw);
-        if p.is_absolute() { p } else { workspace.join(p) }
-    };
-    let cache = common.join("mq").join("cache");
+    let cache = git_common_dir(workspace)?.join("mq").join("cache");
     cache.exists().then_some(cache)
 }
 
@@ -1876,24 +1731,8 @@ fn discover_mq_skr1_candidates(workspace: &std::path::Path) -> Vec<PathBuf> {
             }
         }
     }
-    let Some(common_out) = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()
-    else {
+    let Some(common) = git_common_dir(workspace) else {
         return out;
-    };
-    if !common_out.status.success() {
-        return out;
-    }
-    let raw = String::from_utf8_lossy(&common_out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return out;
-    }
-    let common = {
-        let p = PathBuf::from(&raw);
-        if p.is_absolute() { p } else { workspace.join(p) }
     };
     for resolved in resolve_all_skr1_paths(&common.join("mq").join("cache")) {
         if !out.contains(&resolved) {

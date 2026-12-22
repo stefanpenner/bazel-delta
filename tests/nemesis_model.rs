@@ -27,18 +27,18 @@ use bazel_delta::mq_impact::{
 use bazel_delta::proto::{Rule, StreamedProtoReader, Target, encode_streamed_target, target_type};
 use bazel_delta::skr1::{
     Csr, FEAT_FILE_DEPS, FEAT_INCLUDE_ROOTS, FEAT_LISTING_DEPS, FEAT_TARGET_META,
-    FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Action, Skr1Artifact, Skr1EvalOptions,
-    Skr1EvalOutcome, Skr1Index, Skr1Target, TARGET_IS_MANUAL, TARGET_IS_MQ_BARRIER,
-    TARGET_IS_TEST, TARGET_IS_TEST_SUITE, crc32_ieee, evaluate_mq_batch_tgr1,
+    FEAT_WORKSPACE_COMPLETE, IndexWireFormat, ReverseIndex, Skr1Action, Skr1Artifact,
+    Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, Skr1Target, TARGET_IS_MANUAL,
+    TARGET_IS_MQ_BARRIER, TARGET_IS_TEST, TARGET_IS_TEST_SUITE, crc32_ieee,
+    evaluate_mq_batch_tgr1,
 };
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotEntry, SnapshotFormat, SnapshotProvenance, diff_snapshots,
 };
 use bazel_delta::tcb::{
-    CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, Skr1EvalRequest,
-    Skr1RawOutcome, eval_skr1_raw,
+    CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, Skr1RawOutcome,
 };
-use bazel_delta::tgr1::{Tgr1EvalRequest, Tgr1Index};
+use bazel_delta::tgr1::{TGR1_TARGET_IS_MQ_BARRIER, Tgr1EvalRequest, Tgr1Index};
 
 use common::history::{CoverageCounters, Rng, format_failure_card, shrink_ops};
 use common::oracle::{
@@ -173,8 +173,9 @@ fn n01_n02_tgr1_cross_package_glob_forwarding_and_barrier() {
         },
     );
 
-    // Roundtrip both through raw and zstd bytes.
-    let skr1_dec = Skr1Index::from_bytes(&zstd::encode_all(&skr1.to_bytes()[..], 1).unwrap()).unwrap();
+    // Roundtrip both through zstd bytes via ReverseIndex (legacy SKR1 auto-converts into TGR1).
+    let skr1_rev = ReverseIndex::from_bytes(&zstd::encode_all(&skr1.to_bytes()[..], 1).unwrap()).unwrap();
+    assert_eq!(skr1_rev.source_format, IndexWireFormat::Skr1);
     let tgr1_dec = Tgr1Index::from_bytes(&zstd::encode_all(&tgr1.to_bytes()[..], 1).unwrap()).unwrap();
 
     let pr = [ch(ChangeKind::Added, "p/b.txt")];
@@ -182,33 +183,29 @@ fn n01_n02_tgr1_cross_package_glob_forwarding_and_barrier() {
     assert!(truth.required_raw_main_labels.contains("//app:consumer"));
     assert!(truth.required_barrier);
 
-    // 1. SKR1 must reach both `//app:consumer` AND `//app:gate_barrier`!
-    let s_out = eval_skr1_raw(
-        &skr1_dec,
-        &Skr1EvalRequest {
-            baseline_sha: SHA_A,
-            base_sha: SHA_A,
-            index_flags_hash: "linux",
-            pr_flags_hash: "linux",
-            require_flags_match: true,
-            allow_stale_drift_widening: true,
-            drift: DriftInput::Available(&[]),
-            pr_changes: &pr,
-            lock: &LockChange::Unchanged,
-            extra_full_globs: &[],
-            include_suites: &[],
-            needs_exact_patterns: false,
-        },
-    );
+    // 1. Legacy SKR1 (loaded via ReverseIndex -> TGR1) must reach both `//app:consumer` AND `//app:gate_barrier`!
+    let s_out = skr1_rev.index.eval_raw(&Tgr1EvalRequest {
+        base_sha: SHA_A,
+        pr_flags_hash: "linux",
+        require_flags_match: true,
+        allow_stale_drift_widening: true,
+        drift: DriftInput::Available(&[]),
+        pr_changes: &pr,
+        lock: &LockChange::Unchanged,
+        extra_full_globs: &[],
+        include_suites: &[],
+        needs_exact_patterns: false,
+        base_sha_mq_mode: false,
+    });
     let s_labels: BTreeSet<String> = match s_out {
         Skr1RawOutcome::Resolved { raw_target_ids, .. } => raw_target_ids
             .into_iter()
-            .map(|id| skr1_dec.targets[id as usize].label.clone())
+            .map(|id| skr1_rev.index.targets[id as usize].label.clone())
             .collect(),
-        other => panic!("N01 SKR1 unexpected: {other:?}"),
+        other => panic!("N01 SKR1->TGR1 unexpected: {other:?}"),
     };
-    assert!(s_labels.contains("//app:consumer"), "N01 SKR1 missed //app:consumer: {s_labels:?}");
-    assert!(s_labels.contains("//app:gate_barrier"), "N02 SKR1 missed barrier: {s_labels:?}");
+    assert!(s_labels.contains("//app:consumer"), "N01 SKR1->TGR1 missed //app:consumer: {s_labels:?}");
+    assert!(s_labels.contains("//app:gate_barrier"), "N02 SKR1->TGR1 missed barrier: {s_labels:?}");
 
     // 2. TGR1 MUST ALSO reach both `//app:consumer` AND `//app:gate_barrier`!
     let t_out = tgr1_dec.eval_raw(&Tgr1EvalRequest {
@@ -311,24 +308,9 @@ fn n14_n15_pruned_tree_artifact_and_partial_overlay_contraction() {
     );
     let drift_a = [ch(ChangeKind::Modified, "p/a.cc")];
     let pr_tree = [ch(ChangeKind::Modified, "p/tree_hdrs/sub.h")];
-    let s_out = eval_skr1_raw(
-        &skr1_full,
-        &Skr1EvalRequest {
-            baseline_sha: SHA_A,
-            base_sha: SHA_B,
-            index_flags_hash: "linux",
-            pr_flags_hash: "linux",
-            require_flags_match: true,
-            allow_stale_drift_widening: true,
-            drift: DriftInput::Available(&drift_a),
-            pr_changes: &pr_tree,
-            lock: &LockChange::Unchanged,
-            extra_full_globs: &[],
-            include_suites: &[],
-            needs_exact_patterns: false,
-        },
-    );
-    let t_out = tgr1_full.eval_raw(&Tgr1EvalRequest {
+    let skr1_full_rev = ReverseIndex::from_bytes(&skr1_full.to_bytes()).unwrap();
+    assert_eq!(skr1_full_rev.source_format, IndexWireFormat::Skr1);
+    let req_n15 = Tgr1EvalRequest {
         base_sha: SHA_B,
         pr_flags_hash: "linux",
         require_flags_match: true,
@@ -340,13 +322,15 @@ fn n14_n15_pruned_tree_artifact_and_partial_overlay_contraction() {
         include_suites: &[],
         needs_exact_patterns: false,
         base_sha_mq_mode: false,
-    });
+    };
+    let s_out = skr1_full_rev.index.eval_raw(&req_n15);
+    let t_out = tgr1_full.eval_raw(&req_n15);
     match (s_out, t_out) {
         (
             Skr1RawOutcome::Resolved { raw_target_ids: st, .. },
             Skr1RawOutcome::Resolved { raw_target_ids: tt, .. },
         ) => {
-            assert!(st.iter().any(|&i| skr1_full.targets[i as usize].label == "//p:cc_a"));
+            assert!(st.iter().any(|&i| skr1_full_rev.index.targets[i as usize].label == "//p:cc_a"));
             assert!(
                 tt.iter().any(|&i| tgr1_full.targets[i as usize].label == "//p:cc_a"),
                 "N15: TGR1 dropped pruned TreeArtifact consumer //p:cc_a!"
@@ -364,44 +348,24 @@ fn n14_n15_pruned_tree_artifact_and_partial_overlay_contraction() {
             ..Default::default()
         },
     );
+    let skr1_part_rev = ReverseIndex::from_bytes(&skr1_part.to_bytes()).unwrap();
     let drift_b = [ch(ChangeKind::Modified, "p/b.cc")];
     let pr_a = [ch(ChangeKind::Modified, "p/a.cc")];
-    assert!(matches!(
-        eval_skr1_raw(
-            &skr1_part,
-            &Skr1EvalRequest {
-                baseline_sha: SHA_A,
-                base_sha: SHA_B,
-                index_flags_hash: "linux",
-                pr_flags_hash: "linux",
-                require_flags_match: true,
-                allow_stale_drift_widening: true,
-                drift: DriftInput::Available(&drift_b),
-                pr_changes: &pr_a,
-                lock: &LockChange::Unchanged,
-                extra_full_globs: &[],
-                include_suites: &[],
-                needs_exact_patterns: false,
-            },
-        ),
-        Skr1RawOutcome::Fallback(_)
-    ));
-    assert!(matches!(
-        tgr1_part.eval_raw(&Tgr1EvalRequest {
-            base_sha: SHA_B,
-            pr_flags_hash: "linux",
-            require_flags_match: true,
-            allow_stale_drift_widening: true,
-            drift: DriftInput::Available(&drift_b),
-            pr_changes: &pr_a,
-            lock: &LockChange::Unchanged,
-            extra_full_globs: &[],
-            include_suites: &[],
-            needs_exact_patterns: false,
-            base_sha_mq_mode: false,
-        }),
-        Skr1RawOutcome::Fallback(_)
-    ));
+    let req_n14 = Tgr1EvalRequest {
+        base_sha: SHA_B,
+        pr_flags_hash: "linux",
+        require_flags_match: true,
+        allow_stale_drift_widening: true,
+        drift: DriftInput::Available(&drift_b),
+        pr_changes: &pr_a,
+        lock: &LockChange::Unchanged,
+        extra_full_globs: &[],
+        include_suites: &[],
+        needs_exact_patterns: false,
+        base_sha_mq_mode: false,
+    };
+    assert!(matches!(skr1_part_rev.index.eval_raw(&req_n14), Skr1RawOutcome::Fallback(_)));
+    assert!(matches!(tgr1_part.eval_raw(&req_n14), Skr1RawOutcome::Fallback(_)));
 }
 
 /// Preserves every named precision & policy regression migrated from collapsed tests:
@@ -774,7 +738,8 @@ fn named_precision_policy_and_migrated_regression_corpus() {
     let tgr1_edge = Tgr1Index::from_skr1(&skr1_edge);
 
     // A33: ordinary rule must not pass `has_suite`
-    assert!(!skr1_edge.has_suite("//p:scripts") && !tgr1_edge.has_suite("//p:scripts"));
+    assert!(!tgr1_edge.has_suite("//p:scripts"));
+    assert!(!ReverseIndex::from_bytes(&skr1_edge.to_bytes()).unwrap().index.has_suite("//p:scripts"));
     // A06: Added `.bzl` runs ListingDeps
     let add_bzl = [ch(ChangeKind::Added, "p/new.bzl")];
     let t_bzl = tgr1_edge.eval_raw(&Tgr1EvalRequest {
@@ -965,7 +930,9 @@ fn nemesis_structured_binary_corruption_all_formats() {
     skr1.rebuild_lookups();
     let skr1_valid = skr1.to_bytes();
     assert!(Skr1Index::from_bytes(&skr1_valid).is_ok());
-    assert!(matches!(ReverseIndex::from_bytes(&skr1_valid).unwrap(), ReverseIndex::Skr1(_)));
+    let rev_skr1 = ReverseIndex::from_bytes(&skr1_valid).unwrap();
+    assert_eq!(rev_skr1.source_format, IndexWireFormat::Skr1);
+    assert_eq!(rev_skr1.format_name(), "SKR1");
 
     // Header bit flip -> CRC fail
     let mut s_hdr = skr1_valid.clone();
@@ -1014,7 +981,9 @@ fn nemesis_structured_binary_corruption_all_formats() {
     let tgr1 = Tgr1Index::from_skr1(&skr1);
     let tgr1_valid = tgr1.to_bytes();
     assert!(Tgr1Index::from_bytes(&tgr1_valid).is_ok());
-    assert!(matches!(ReverseIndex::from_bytes(&tgr1_valid).unwrap(), ReverseIndex::Tgr1(_)));
+    let rev_tgr1 = ReverseIndex::from_bytes(&tgr1_valid).unwrap();
+    assert_eq!(rev_tgr1.source_format, IndexWireFormat::Tgr1);
+    assert_eq!(rev_tgr1.format_name(), "TGR1");
 
     let mut t_hdr = tgr1_valid.clone();
     t_hdr[8] ^= 0x01;
@@ -1323,20 +1292,23 @@ fn run_model_history(
             } => {
                 let (_g, _aidx, skr1_raw, tgr1_raw) =
                     materialize_production_indexes(&world, &faults);
-                let (skr1, tgr1) = if *zstd_roundtrip {
+                let (skr1_rev, tgr1_rev) = if *zstd_roundtrip {
                     cov.record("zstd_roundtrips");
                     let sb = zstd::encode_all(&skr1_raw.to_bytes()[..], 1).unwrap();
                     let tb = zstd::encode_all(&tgr1_raw.to_bytes()[..], 1).unwrap();
                     (
-                        Skr1Index::from_bytes(&sb).unwrap(),
-                        Tgr1Index::from_bytes(&tb).unwrap(),
+                        ReverseIndex::from_bytes(&sb).unwrap(),
+                        ReverseIndex::from_bytes(&tb).unwrap(),
                     )
                 } else {
                     (
-                        Skr1Index::from_bytes(&skr1_raw.to_bytes()).unwrap(),
-                        Tgr1Index::from_bytes(&tgr1_raw.to_bytes()).unwrap(),
+                        ReverseIndex::from_bytes(&skr1_raw.to_bytes()).unwrap(),
+                        ReverseIndex::from_bytes(&tgr1_raw.to_bytes()).unwrap(),
                     )
                 };
+                assert_eq!(skr1_rev.source_format, IndexWireFormat::Skr1);
+                assert_eq!(tgr1_rev.source_format, IndexWireFormat::Tgr1);
+                let (skr1_as_tgr1, tgr1) = (skr1_rev.index, tgr1_rev.index);
 
                 let suites: Vec<String> = if *request_suite {
                     vec!["//app:verify_suite".into()]
@@ -1368,26 +1340,7 @@ fn run_model_history(
                     cov.record("pruned_hits");
                 }
 
-                // Evaluate SKR1
-                let s_out = eval_skr1_raw(
-                    &skr1,
-                    &Skr1EvalRequest {
-                        baseline_sha: &skr1.baseline_sha,
-                        base_sha: &world.base_sha,
-                        index_flags_hash: &skr1.flags_hash,
-                        pr_flags_hash: &world.flags_hash,
-                        require_flags_match: true,
-                        allow_stale_drift_widening: true,
-                        drift: DriftInput::Available(&drift),
-                        pr_changes: &pr_changes,
-                        lock: &lock,
-                        extra_full_globs: &[],
-                        include_suites: &suites,
-                        needs_exact_patterns: *include_manual,
-                    },
-                );
-                // Evaluate TGR1
-                let t_out = tgr1.eval_raw(&Tgr1EvalRequest {
+                let eval_req = Tgr1EvalRequest {
                     base_sha: &world.base_sha,
                     pr_flags_hash: &world.flags_hash,
                     require_flags_match: true,
@@ -1399,7 +1352,11 @@ fn run_model_history(
                     include_suites: &suites,
                     needs_exact_patterns: *include_manual,
                     base_sha_mq_mode: false,
-                });
+                };
+                // Evaluate legacy SKR1 (auto-converted via ReverseIndex::from_bytes -> Tgr1Index)
+                let s_out = skr1_as_tgr1.eval_raw(&eval_req);
+                // Evaluate native TGR1
+                let t_out = tgr1.eval_raw(&eval_req);
 
                 let mut s_expanded: Option<BTreeSet<String>> = None;
                 match &s_out {
@@ -1413,18 +1370,16 @@ fn run_model_history(
                         cov.record("skr1_resolved");
                         let mut concrete: BTreeSet<String> = raw_target_ids
                             .iter()
-                            .map(|&id| skr1.targets[id as usize].label.clone())
+                            .map(|&id| skr1_as_tgr1.targets[id as usize].label.clone())
                             .collect();
                         if *full_rebuild {
                             for p in bazel_delta::tcb::full_rebuild_patterns(&suites) {
                                 concrete.insert(p);
                             }
                         }
-                        let mut raw_ids_with_barriers = raw_target_ids.clone();
-                        skr1.expand_barrier_suites(&mut raw_ids_with_barriers);
                         let barrier_hit = *full_rebuild
-                            || raw_ids_with_barriers.iter().any(|&id| {
-                                (skr1.targets[id as usize].flags & TARGET_IS_MQ_BARRIER) != 0
+                            || raw_target_ids.iter().any(|&id| {
+                                (skr1_as_tgr1.targets[id as usize].flags & TGR1_TARGET_IS_MQ_BARRIER) != 0
                             });
                         if barrier_hit {
                             cov.record("barriers_hit");
@@ -2148,25 +2103,7 @@ fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob
         s.rebuild_lookups();
 
         let pr = vec![ch(ChangeKind::Modified, "p/leaf.rs")];
-        let skr1_out = eval_skr1_raw(
-            &s,
-            &Skr1EvalRequest {
-                baseline_sha: SHA_A,
-                base_sha: SHA_A,
-                index_flags_hash: "linux",
-                pr_flags_hash: "linux",
-                require_flags_match: true,
-                allow_stale_drift_widening: true,
-                drift: DriftInput::Available(&[]),
-                pr_changes: &pr,
-                lock: &LockChange::Unchanged,
-                extra_full_globs: &[],
-                include_suites: &[],
-                needs_exact_patterns: false,
-            },
-        );
-        let tgr1 = Tgr1Index::from_skr1(&s);
-        let tgr1_out = tgr1.eval_raw(&Tgr1EvalRequest {
+        let req = Tgr1EvalRequest {
             base_sha: SHA_A,
             pr_flags_hash: "linux",
             require_flags_match: true,
@@ -2178,13 +2115,17 @@ fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob
             include_suites: &[],
             needs_exact_patterns: false,
             base_sha_mq_mode: false,
-        });
+        };
+        let skr1_rev = ReverseIndex::from_bytes(&s.to_bytes()).unwrap();
+        let skr1_out = skr1_rev.index.eval_raw(&req);
+        let tgr1 = Tgr1Index::from_skr1(&s);
+        let tgr1_out = tgr1.eval_raw(&req);
         match (skr1_out, tgr1_out) {
             (
                 Skr1RawOutcome::Resolved { raw_target_ids: st, .. },
                 Skr1RawOutcome::Resolved { raw_target_ids: tt, .. },
             ) => {
-                assert!(st.contains(&0), "SKR1 must reach //p:consumer through cyclic depset");
+                assert!(st.contains(&0), "B2: SKR1->TGR1 must reach //p:consumer through cyclic depset");
                 assert!(
                     tt.contains(&0),
                     "B2: TGR1 from_skr1 dropped parent action owner across cyclic depset!"
@@ -2328,18 +2269,19 @@ fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob
         };
         s.rebuild_lookups();
 
-        // B4a: transitive `expand_barrier_suites` in SKR1
+        // B4a: transitive `expand_barrier_suites` on legacy SKR1 loaded via ReverseIndex -> TGR1
+        let t = ReverseIndex::from_bytes(&s.to_bytes()).unwrap().index;
         let mut ids = BTreeSet::from([0u32]);
-        s.expand_barrier_suites(&mut ids);
+        t.expand_barrier_suites(&mut ids);
         assert!(
             ids.contains(&2),
-            "B4: SKR1 expand_barrier_suites must walk nested suite chains transitively, got {ids:?}"
+            "B4: expand_barrier_suites must walk nested suite chains transitively, got {ids:?}"
         );
-        // B4b: transitive `suite_member_tids` in SKR1
-        let members = s.suite_member_tids(&["//p:outer_barrier".into()]);
+        // B4b: transitive `expand_suites` on legacy SKR1 loaded via ReverseIndex -> TGR1
+        let members = t.expand_suites(&["//p:outer_barrier".into()]);
         assert!(
             members.contains(&0) && !members.contains(&1),
-            "B4: SKR1 suite_member_tids must transitively collect non-suite members, got {members:?}"
+            "B4: expand_suites must transitively collect non-suite members, got {members:?}"
         );
 
         // B5: SKR1 `evaluate_mq_batch` P0-8 (deleted subpackage BUILD) + P0-9 (unindexed .bzl)
@@ -2728,25 +2670,9 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
         };
         s.rebuild_lookups();
         let tgr1 = Tgr1Index::from_skr1(&s);
+        let skr1_rev = ReverseIndex::from_bytes(&s.to_bytes()).unwrap();
         let pr = vec![ch(ChangeKind::Modified, "shared/rules.star")];
-        let skr1_res = eval_skr1_raw(
-            &s,
-            &Skr1EvalRequest {
-                baseline_sha: SHA_A,
-                base_sha: SHA_A,
-                index_flags_hash: "linux",
-                pr_flags_hash: "linux",
-                require_flags_match: true,
-                allow_stale_drift_widening: true,
-                drift: DriftInput::Available(&[]),
-                pr_changes: &pr,
-                lock: &LockChange::Unchanged,
-                extra_full_globs: &[],
-                include_suites: &[],
-                needs_exact_patterns: false,
-            },
-        );
-        let tgr1_res = tgr1.eval_raw(&Tgr1EvalRequest {
+        let req = Tgr1EvalRequest {
             base_sha: SHA_A,
             pr_flags_hash: "linux",
             require_flags_match: true,
@@ -2758,7 +2684,9 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
             include_suites: &[],
             needs_exact_patterns: false,
             base_sha_mq_mode: false,
-        });
+        };
+        let skr1_res = skr1_rev.index.eval_raw(&req);
+        let tgr1_res = tgr1.eval_raw(&req);
         match (skr1_res, tgr1_res) {
             (
                 Skr1RawOutcome::Resolved { raw_target_ids: st, wildcards: sw, .. },

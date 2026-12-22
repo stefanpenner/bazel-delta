@@ -27,14 +27,13 @@ use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::aquery::{FileChange, FileChangeKind, InvertedActionIndex};
-use crate::bazel::discover_default_seeds;
-use crate::bzlmod::BzlmodDigests;
 use crate::graph::{BuildGraph, TargetKind};
 use crate::mq_impact::{BarrierClass, ImpactChange, ImpactMode, ItemImpact, MqImpactConfig};
+use crate::policy::{discover_global_seeds, extract_explicit_universe_suites};
 use crate::tcb::{
     self, CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
-    Skr1EvalRequest, Skr1FactView, Skr1RawOutcome, TargetFilter, classify_mq_item, eval_skr1_raw,
-    precheck_mq_path, target_matches_filter, validate_mq_item_paths,
+    Skr1RawOutcome, TargetFilter, classify_mq_item, precheck_mq_path, target_matches_filter,
+    validate_mq_item_paths,
 };
 
 use crate::tgr1::{
@@ -1870,28 +1869,8 @@ impl Skr1Index {
         }
     }
 
-    fn seed_artifacts_for_paths(&self, paths: &[&str]) -> Vec<u32> {
-        let mut seeds = Vec::new();
-        for &raw in paths {
-            let norm = raw.trim_start_matches("./");
-            if let Some(ids) = self.path_to_artifacts.get(norm) {
-                seeds.extend_from_slice(ids);
-            }
-            for (prefix, tid) in &self.tree_prefixes {
-                if norm == prefix
-                    || (norm.starts_with(prefix.as_str())
-                        && norm.as_bytes().get(prefix.len()) == Some(&b'/'))
-                {
-                    seeds.push(*tid);
-                }
-            }
-        }
-        seeds
-    }
-
-    /// Evaluates a PR diff (with optional stale drift from `baseline_sha..base_sha` and optional
-    /// `MODULE.bazel.lock` changed external repos) in `< 1 ms` with ZERO Bazel invocations!
-    /// Delegates all soundness decisions to the isolated TCB (`crate::tcb::eval_skr1_raw`).
+    /// Evaluates a PR diff by converting this legacy `SKR1` index into `TGR1` and running
+    /// the single `Tgr1Index` evaluation engine (`evaluate_diff_tgr1`).
     pub fn evaluate_diff(
         &self,
         base_sha: &str,
@@ -1901,123 +1880,19 @@ impl Skr1Index {
         changed_ext_repos: &[String],
         opts: &Skr1EvalOptions,
     ) -> Skr1EvalOutcome {
-        // R2-#13 & R4-#16: `evaluate_diff` requires complete target metadata AND workspace coverage.
-        if (self.feature_flags & FEAT_TARGET_META) == 0 {
-            return Skr1EvalOutcome::Fallback(
-                "SKR1 index lacks FEAT_TARGET_META; falling back to Bazel".into(),
-            );
-        }
-        if (self.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
-            return Skr1EvalOutcome::Fallback(
-                "SKR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel".into(),
-            );
-        }
-        let Ok(canon_drift) = canonicalize_file_changes(drift_changes) else {
-            return Skr1EvalOutcome::Fallback("non-canonical drift path or change kind".into());
-        };
-        let Ok(canon_pr) = canonicalize_file_changes(pr_changes) else {
-            return Skr1EvalOutcome::Fallback("non-canonical PR path or change kind".into());
-        };
-        let lockfile_touched = canon_pr
-            .iter()
-            .any(|c| c.path.as_str() == "MODULE.bazel.lock");
-        let lock = if lockfile_touched && changed_ext_repos.is_empty() {
-            LockChange::Global
-        } else if lockfile_touched || !changed_ext_repos.is_empty() {
-            LockChange::ChangedExact(changed_ext_repos.to_vec())
-        } else {
-            LockChange::Unchanged
-        };
-        let extra_globs: Vec<String> = opts.extra_full_rebuild_paths.iter().cloned().collect();
-        let req = Skr1EvalRequest {
-            baseline_sha: &self.baseline_sha,
+        evaluate_diff_tgr1(
+            &Tgr1Index::from_skr1(self),
             base_sha,
-            index_flags_hash: &self.flags_hash,
             pr_flags_hash,
-            require_flags_match: opts.require_flags_match,
-            allow_stale_drift_widening: opts.allow_stale_drift_widening,
-            drift: DriftInput::Available(&canon_drift),
-            pr_changes: &canon_pr,
-            lock: &lock,
-            extra_full_globs: &extra_globs,
-            include_suites: &opts.include_suites,
-            needs_exact_patterns: opts.include_manual,
-        };
-        match eval_skr1_raw(self, &req) {
-            Skr1RawOutcome::Fallback(reason) => Skr1EvalOutcome::Fallback(reason),
-            Skr1RawOutcome::Resolved {
-                mut raw_target_ids,
-                wildcards,
-                full_rebuild,
-                widened_actions,
-            } => {
-                // R2-#2: Expand reached targets to any containing `mq-barrier` `test_suite`!
-                self.expand_barrier_suites(&mut raw_target_ids);
-                // Check `mq-barrier` BEFORE filtering out `manual` targets!
-                let barrier_hit = raw_target_ids.iter().find_map(|&tid| {
-                    let t = &self.targets[tid as usize];
-                    if t.label.starts_with("//") && (t.flags & TARGET_IS_MQ_BARRIER) != 0 {
-                        Some(t.label.clone())
-                    } else {
-                        None
-                    }
-                });
-                if full_rebuild {
-                    return Skr1EvalOutcome::Resolved {
-                        targets: BTreeSet::new(),
-                        wildcards: BTreeSet::new(),
-                        full_rebuild: true,
-                        widened_actions,
-                        barrier_hit,
-                    };
-                }
-                let suite_members = self.suite_member_tids(&opts.include_suites);
-                let ex_manual = if opts.include_manual {
-                    Vec::new()
-                } else {
-                    vec!["manual".to_string()]
-                };
-                let allow_manual = |lbl: &str| {
-                    self.label_to_target
-                        .get(lbl)
-                        .is_some_and(|tid| suite_members.contains(tid))
-                };
-                let filter = TargetFilter {
-                    rule_classes: &[],
-                    include_tags: &[],
-                    exclude_tags: &ex_manual,
-                    allow_manual_label: &allow_manual,
-                    drop_test_suites: false,
-                };
-                let mut target_labels = BTreeSet::new();
-                for tid in raw_target_ids {
-                    let t = &self.targets[tid as usize];
-                    if !t.label.starts_with("//") {
-                        continue;
-                    }
-                    if !opts.include_manual
-                        && (t.flags & TARGET_IS_MANUAL) != 0
-                        && !suite_members.contains(&tid)
-                    {
-                        continue;
-                    }
-                    if target_matches_filter(&t.label, &t.rule_class, &t.tags, &filter) {
-                        target_labels.insert(t.label.clone());
-                    }
-                }
-                Skr1EvalOutcome::Resolved {
-                    targets: target_labels,
-                    wildcards,
-                    full_rebuild: false,
-                    widened_actions,
-                    barrier_hit,
-                }
-            }
-        }
+            drift_changes,
+            pr_changes,
+            changed_ext_repos,
+            opts,
+        )
     }
 
-    /// Evaluates a `git-mq` batch of candidate items in `< 1 ms` using `SKR1`.
-    /// Delegates admission, raw reachability, and terminal classification to `crate::tcb`.
+    /// Evaluates a `git-mq` batch by converting this legacy `SKR1` index into `TGR1` and
+    /// running the single `Tgr1Index` evaluation engine (`evaluate_mq_batch_tgr1`).
     pub fn evaluate_mq_batch(
         &self,
         workspace: &Path,
@@ -2026,446 +1901,138 @@ impl Skr1Index {
         changes: &[ImpactChange],
         expected_flags_hash: Option<&str>,
     ) -> Result<BTreeMap<String, ItemImpact>> {
-        // A30: MQ requires complete target metadata (tags / barriers / rule_class).
-        if (self.feature_flags & FEAT_TARGET_META) == 0 {
-            bail!("SKR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
-        }
-        // R2-#4: Without FEAT_WORKSPACE_COMPLETE, SKR1 cannot prove universe coverage.
-        if (self.feature_flags & FEAT_WORKSPACE_COMPLETE) == 0 {
-            bail!("SKR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel for mq-impact");
-        }
-        // A34: Reject duplicate item IDs before evaluating.
-        let mut seen_ids = HashSet::with_capacity(changes.len());
-        for item in changes {
-            if !seen_ids.insert(item.id.as_str()) {
-                bail!("duplicate item id `{}` in mq-impact batch", item.id);
-            }
-        }
-
-        let module_paths = crate::mq_impact::extract_module_bazel_paths(workspace);
-        let extra_globals: Vec<String> = discover_default_seeds(workspace)
-            .into_iter()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .collect();
-
-        let always_verify: BTreeSet<String> = self
-            .targets
-            .iter()
-            .filter(|t| (t.flags & TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
-            .map(|t| t.label.clone())
-            .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-            .collect();
-        let ignore_affected: HashSet<String> = self
-            .targets
-            .iter()
-            .filter(|t| (t.flags & TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
-            .map(|t| t.label.clone())
-            .chain(always_verify.iter().cloned())
-            .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-            .collect();
-
-        // Compute drift between `baseline_sha` and `base_sha` once for the whole batch.
-        if self.baseline_sha.is_empty() || base_sha.is_empty() || self.baseline_sha == "HEAD" || base_sha == "HEAD" {
-            bail!("unauthenticated baseline_sha or base_sha for SKR1 mq-impact");
-        }
-        let canon_drift = if self.baseline_sha != base_sha {
-            let raw_drift = git_name_status(workspace, &self.baseline_sha, base_sha).with_context(|| {
-                format!(
-                    "failed to compute drift {}..{base_sha}; refusing stale SKR1",
-                    self.baseline_sha
-                )
-            })?;
-            canonicalize_file_changes(&raw_drift)?
-        } else {
-            Vec::new()
-        };
-
-        // Explicit suite labels in `cfg.universe` (e.g. `//rbe:verify_matrix`).
-        let explicit_suites: Vec<String> = cfg
-            .universe
-            .iter()
-            .map(|u| u.trim())
-            .filter(|u| {
-                u.starts_with("//")
-                    && *u != "//..."
-                    && *u != "//...:*"
-                    && !u.ends_with("/...")
-                    && !u.ends_with(":all")
-                    && !u.ends_with(":*")
-            })
-            .map(ToOwned::to_owned)
-            .collect();
-        for suite in &explicit_suites {
-            if !self.has_suite(suite) {
-                bail!("requested universe suite {suite} is not indexed in SKR1");
-            }
-        }
-        let suite_members = self.suite_member_tids(&explicit_suites);
-        let pr_flags = expected_flags_hash.unwrap_or("");
-        let no_lock = LockChange::Unchanged;
-
-        let mut results = BTreeMap::new();
-        for item in changes {
-            let raw_fcs: Vec<(String, String)> = item
-                .file_changes
-                .iter()
-                .map(|fc| (fc.status.clone(), fc.path.clone()))
-                .collect();
-            let (canon_paths, explicit_fcs) = match validate_mq_item_paths(&item.paths, &raw_fcs) {
-                Ok(v) => v,
-                Err(e) => {
-                    results.insert(
-                        item.id.clone(),
-                        ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, e.to_string()),
-                    );
-                    continue;
-                }
-            };
-            let all_paths: Vec<&str> = if !canon_paths.is_empty() {
-                canon_paths.iter().map(CanonicalPath::as_str).collect()
-            } else {
-                explicit_fcs.iter().map(|c| c.path.as_str()).collect()
-            };
-
-            let known_pkg = |pkg: &str| self.pkg_to_id.contains_key(pkg);
-            let has_file_deps = (self.feature_flags & FEAT_FILE_DEPS) != 0;
-            let mut precheck_hit = None;
-            for &norm in &all_paths {
-                if let Some(hit) =
-                    precheck_mq_path(norm, &extra_globals, &cfg.barrier_paths, &module_paths, known_pkg)
-                {
-                    precheck_hit = Some(hit);
-                    break;
-                }
-                // P0-9: Barrier `.bzl` when FileDeps is absent or the `.bzl` isn't indexed.
-                if tcb::is_bzl_file(norm)
-                    && (!has_file_deps || !self.file_dep_lookup.contains_key(norm))
-                {
-                    precheck_hit = Some((
-                        BarrierClass::Structural,
-                        format!("unindexed or uncovered .bzl changed: {norm}"),
-                    ));
-                    break;
-                }
-                if !tcb::is_build_file(norm)
-                    && !tcb::is_bzl_file(norm)
-                    && !self.path_to_artifacts.contains_key(norm)
-                    && !self.file_dep_lookup.contains_key(norm)
-                {
-                    let in_nonroot_pkg = self
-                        .containing_package(norm)
-                        .is_some_and(|pkg| !pkg.is_empty());
-                    if !in_nonroot_pkg {
-                        precheck_hit = Some((
-                            BarrierClass::Untracked,
-                            format!("path outside Bazel targets: {norm}"),
-                        ));
-                        break;
-                    }
-                }
-            }
-            // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
-            if precheck_hit.is_none() {
-                for ch in &explicit_fcs {
-                    if tcb::is_build_file(ch.path.as_str()) && ch.kind != ChangeKind::Modified {
-                        precheck_hit = Some((
-                            BarrierClass::Structural,
-                            format!("package boundary BUILD {:?}: {}", ch.kind, ch.path.as_str()),
-                        ));
-                        break;
-                    }
-                }
-            }
-            if let Some((class, reason)) = precheck_hit {
-                results.insert(item.id.clone(), ItemImpact::barrier_with(class, reason));
-                continue;
-            }
-
-            let file_changes: Vec<CanonicalChange> = if !explicit_fcs.is_empty() {
-                explicit_fcs
-            } else {
-                let mut fcs = Vec::with_capacity(canon_paths.len());
-                for cp in &canon_paths {
-                    let norm = cp.as_str();
-                    let in_index = self.path_to_artifacts.contains_key(norm)
-                        || self.file_dep_lookup.contains_key(norm);
-                    let exists_at_base = workspace.join(norm).exists();
-                    if !in_index {
-                        fcs.push(CanonicalChange {
-                            kind: ChangeKind::Added,
-                            path: cp.clone(),
-                        });
-                    } else if !exists_at_base {
-                        fcs.push(CanonicalChange {
-                            kind: ChangeKind::Deleted,
-                            path: cp.clone(),
-                        });
-                    } else {
-                        fcs.push(CanonicalChange {
-                            kind: ChangeKind::Modified,
-                            path: cp.clone(),
-                        });
-                        if tcb::is_build_file(norm) || self.is_in_listed_dir(norm) {
-                            fcs.push(CanonicalChange {
-                                kind: ChangeKind::Deleted,
-                                path: cp.clone(),
-                            });
-                        }
-                    }
-                }
-                fcs
-            };
-
-            let req = Skr1EvalRequest {
-                baseline_sha: &self.baseline_sha,
-                base_sha,
-                index_flags_hash: &self.flags_hash,
-                pr_flags_hash: pr_flags,
-                require_flags_match: expected_flags_hash.is_some(),
-                allow_stale_drift_widening: true,
-                drift: DriftInput::Available(&canon_drift),
-                pr_changes: &file_changes,
-                lock: &no_lock,
-                extra_full_globs: &extra_globals,
-                include_suites: &explicit_suites,
-                needs_exact_patterns: false,
-            };
-
-            match eval_skr1_raw(self, &req) {
-                Skr1RawOutcome::Fallback(reason) => {
-                    bail!("SKR1 fallback for item {}: {reason}", item.id);
-                }
-                Skr1RawOutcome::Resolved {
-                    mut raw_target_ids,
-                    wildcards,
-                    full_rebuild,
-                    ..
-                } => {
-                    // R2-#2: Expand reached members to any containing `mq-barrier` `test_suite`!
-                    self.expand_barrier_suites(&mut raw_target_ids);
-                    let reached = raw_target_ids.into_iter().map(|tid| {
-                        let t = &self.targets[tid as usize];
-                        let is_suite = (t.flags & TARGET_IS_TEST_SUITE) != 0
-                            || t.rule_class == "test_suite";
-                        MqTargetMeta {
-                            label: &t.label,
-                            rule_class: &t.rule_class,
-                            is_test: (t.flags & TARGET_IS_TEST) != 0,
-                            is_manual: (t.flags & TARGET_IS_MANUAL) != 0,
-                            is_suite,
-                            is_mq_barrier: (t.flags & TARGET_IS_MQ_BARRIER) != 0,
-                            is_mq_always_verify: (t.flags & TARGET_IS_MQ_ALWAYS_VERIFY) != 0,
-                            is_mq_ignore_affected: (t.flags & TARGET_IS_MQ_IGNORE_AFFECTED) != 0,
-                            in_explicit_suite: suite_members.contains(&tid),
-                        }
-                    });
-                    let impact = classify_mq_item(
-                        None,
-                        full_rebuild,
-                        reached,
-                        &wildcards,
-                        &always_verify,
-                        &ignore_affected,
-                    );
-                    results.insert(item.id.clone(), impact);
-                }
-            }
-        }
-        Ok(results)
-    }
-
-    /// R2-#2: Transitively expands reached target IDs to include any `mq-barrier`-tagged
-    /// `test_suite` that contains them (including nested suites via `skr1:suite=` chains).
-    pub fn expand_barrier_suites(&self, raw_ids: &mut BTreeSet<u32>) {
-        let mut q: VecDeque<u32> = raw_ids.iter().copied().collect();
-        let mut seen: FxHashSet<u32> = raw_ids.iter().copied().collect();
-        while let Some(tid) = q.pop_front() {
-            for tag in &self.targets[tid as usize].tags {
-                if let Some(suite) = tag.strip_prefix("skr1:suite=")
-                    && let Some(&sid) = self.label_to_target.get(suite)
-                    && seen.insert(sid)
-                {
-                    q.push_back(sid);
-                    if (self.targets[sid as usize].flags & TARGET_IS_MQ_BARRIER) != 0 {
-                        raw_ids.insert(sid);
-                    }
-                }
-            }
-        }
-    }
-
-    fn is_in_listed_dir(&self, rel_path: &str) -> bool {
-        if (self.feature_flags & FEAT_LISTING_DEPS) == 0 {
-            return false;
-        }
-        let mut dir = Path::new(rel_path).parent();
-        while let Some(d) = dir {
-            let ds = d.to_string_lossy().replace('\\', "/");
-            if self.listing_dir_lookup.contains_key(&ds) {
-                return true;
-            }
-            dir = d.parent();
-        }
-        false
-    }
-
-    /// Returns true if `suite` is indexed in this SKR1 as an actual `test_suite` or via `skr1:suite=`.
-    pub fn has_suite(&self, suite: &str) -> bool {
-        if let Some(&tid) = self.label_to_target.get(suite)
-            && ((self.targets[tid as usize].flags & TARGET_IS_TEST_SUITE) != 0
-                || self.targets[tid as usize].rule_class == "test_suite")
-        {
-            return true;
-        }
-        let needle = format!("skr1:suite={suite}");
-        self.targets
-            .iter()
-            .any(|t| t.tags.iter().any(|tag| tag == &needle))
-    }
-
-    /// Returns all non-suite target IDs that are transitive members of any suite in `suites`
-    /// (handles nested suites linked via `skr1:suite=` tags).
-    pub fn suite_member_tids(&self, suites: &[String]) -> FxHashSet<u32> {
-        let mut out = FxHashSet::default();
-        if suites.is_empty() {
-            return out;
-        }
-        let mut suite_members: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
-        for (tid, t) in self.targets.iter().enumerate() {
-            for tag in &t.tags {
-                if let Some(suite) = tag.strip_prefix("skr1:suite=") {
-                    suite_members.entry(suite).or_default().push(tid as u32);
-                }
-            }
-        }
-        let mut q: VecDeque<&str> = suites.iter().map(String::as_str).collect();
-        let mut visited: FxHashSet<&str> = suites.iter().map(String::as_str).collect();
-        while let Some(suite_lbl) = q.pop_front() {
-            if let Some(members) = suite_members.get(suite_lbl) {
-                for &mid in members {
-                    let mt = &self.targets[mid as usize];
-                    let is_suite = (mt.flags & TARGET_IS_TEST_SUITE) != 0
-                        || mt.rule_class == "test_suite";
-                    if is_suite {
-                        if visited.insert(mt.label.as_str()) {
-                            q.push_back(mt.label.as_str());
-                        }
-                    } else {
-                        out.insert(mid);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn nearest_ancestor_package(&self, pkg: &str) -> Option<&str> {
-        let mut cur = Path::new(pkg).parent();
-        while let Some(d) = cur {
-            let s = d.to_string_lossy();
-            if let Some(&pid) = self.pkg_to_id.get(s.as_ref()) {
-                return Some(&self.packages[pid as usize]);
-            }
-            cur = d.parent();
-        }
-        None
-    }
-
-    fn containing_package(&self, rel_path: &str) -> Option<&str> {
-        self.nearest_ancestor_package(rel_path)
+        evaluate_mq_batch_tgr1(
+            &Tgr1Index::from_skr1(self),
+            workspace,
+            base_sha,
+            cfg,
+            changes,
+            expected_flags_hash,
+        )
     }
 }
 
-impl Skr1FactView for Skr1Index {
-    fn has_file_deps(&self) -> bool {
-        (self.feature_flags & FEAT_FILE_DEPS) != 0
+/// Evaluates a PR diff (with optional stale drift from `baseline_sha..base_sha` and optional
+/// `MODULE.bazel.lock` changed external repos) in `< 1 ms` via the single `Tgr1Index` engine.
+pub fn evaluate_diff_tgr1(
+    idx: &Tgr1Index,
+    base_sha: &str,
+    pr_flags_hash: &str,
+    drift_changes: &[FileChange],
+    pr_changes: &[FileChange],
+    changed_ext_repos: &[String],
+    opts: &Skr1EvalOptions,
+) -> Skr1EvalOutcome {
+    // R2-#13 & R4-#16: `evaluate_diff` requires complete target metadata AND workspace coverage.
+    if (idx.feature_flags & TGR1_FEAT_TARGET_META) == 0 {
+        return Skr1EvalOutcome::Fallback(
+            "TGR1 index lacks FEAT_TARGET_META; falling back to Bazel".into(),
+        );
     }
-    fn has_listing_deps(&self) -> bool {
-        (self.feature_flags & FEAT_LISTING_DEPS) != 0
+    if (idx.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
+        return Skr1EvalOutcome::Fallback(
+            "TGR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel".into(),
+        );
     }
-    fn action_has_declared_overlay(&self, act_id: u32) -> bool {
-        if (self.feature_flags & FEAT_DECLARED_OVERLAY) == 0 {
-            return false;
-        }
-        // Single-pass `--include_pruned_inputs` indexes have `declared_depset_to_actions` empty
-        // because all declared inputs are already in `depset_to_actions`. Two-pass overlays MUST
-        // explicitly cover `act_id` in `declared_covered_actions` (prevents A27 partial overlays).
-        self.declared_depset_to_actions.edges.is_empty()
-            || self.declared_covered_actions.contains(&act_id)
-    }
-    fn has_indexed_suite(&self, suite: &str) -> bool {
-        self.has_suite(suite)
-    }
-    fn action_discovers_inputs(&self, act_id: u32) -> bool {
-        self.actions
-            .get(act_id as usize)
-            .is_some_and(|a| a.discovers_inputs)
-    }
-    fn seed_artifacts_for_paths(&self, paths: &[&str]) -> Vec<u32> {
-        self.seed_artifacts_for_paths(paths)
-    }
-    fn outputs_for_targets(&self, target_ids: &BTreeSet<u32>) -> Vec<u32> {
-        let mut seeds = Vec::new();
-        for (act_id, act) in self.actions.iter().enumerate() {
-            if target_ids.contains(&act.target_id) {
-                seeds.extend_from_slice(self.action_outputs.neighbors(act_id));
+    let Ok(canon_drift) = canonicalize_file_changes(drift_changes) else {
+        return Skr1EvalOutcome::Fallback("non-canonical drift path or change kind".into());
+    };
+    let Ok(canon_pr) = canonicalize_file_changes(pr_changes) else {
+        return Skr1EvalOutcome::Fallback("non-canonical PR path or change kind".into());
+    };
+    let lockfile_touched = canon_pr
+        .iter()
+        .any(|c| c.path.as_str() == "MODULE.bazel.lock");
+    let lock = if lockfile_touched && changed_ext_repos.is_empty() {
+        LockChange::Global
+    } else if lockfile_touched || !changed_ext_repos.is_empty() {
+        LockChange::ChangedExact(changed_ext_repos.to_vec())
+    } else {
+        LockChange::Unchanged
+    };
+    let extra_globs: Vec<String> = opts.extra_full_rebuild_paths.iter().cloned().collect();
+    let req = Tgr1EvalRequest {
+        base_sha,
+        pr_flags_hash,
+        require_flags_match: opts.require_flags_match,
+        allow_stale_drift_widening: opts.allow_stale_drift_widening,
+        drift: DriftInput::Available(&canon_drift),
+        pr_changes: &canon_pr,
+        lock: &lock,
+        extra_full_globs: &extra_globs,
+        include_suites: &opts.include_suites,
+        needs_exact_patterns: opts.include_manual,
+        base_sha_mq_mode: false,
+    };
+    match idx.eval_raw(&req) {
+        Skr1RawOutcome::Fallback(reason) => Skr1EvalOutcome::Fallback(reason),
+        Skr1RawOutcome::Resolved {
+            raw_target_ids,
+            wildcards,
+            full_rebuild,
+            widened_actions,
+        } => {
+            // Check `mq-barrier` BEFORE filtering out `manual` targets!
+            // (`Tgr1Index::eval_raw` already ran `expand_barrier_suites`.)
+            let barrier_hit = raw_target_ids.iter().find_map(|&tid| {
+                let t = &idx.targets[tid as usize];
+                if t.label.starts_with("//") && (t.flags & TGR1_TARGET_IS_MQ_BARRIER) != 0 {
+                    Some(t.label.clone())
+                } else {
+                    None
+                }
+            });
+            if full_rebuild {
+                return Skr1EvalOutcome::Resolved {
+                    targets: BTreeSet::new(),
+                    wildcards: BTreeSet::new(),
+                    full_rebuild: true,
+                    widened_actions,
+                    barrier_hit,
+                };
+            }
+            let suite_members = idx.expand_suites(&opts.include_suites);
+            let ex_manual = if opts.include_manual {
+                Vec::new()
+            } else {
+                vec!["manual".to_string()]
+            };
+            let allow_manual = |lbl: &str| {
+                idx.label_to_target
+                    .get(lbl)
+                    .is_some_and(|tid| suite_members.contains(tid))
+            };
+            let filter = TargetFilter {
+                rule_classes: &[],
+                include_tags: &[],
+                exclude_tags: &ex_manual,
+                allow_manual_label: &allow_manual,
+                drop_test_suites: false,
+            };
+            let mut target_labels = BTreeSet::new();
+            for tid in raw_target_ids {
+                let t = &idx.targets[tid as usize];
+                if !t.label.starts_with("//") {
+                    continue;
+                }
+                if !opts.include_manual
+                    && (t.flags & TGR1_TARGET_IS_MANUAL) != 0
+                    && !suite_members.contains(&tid)
+                {
+                    continue;
+                }
+                if target_matches_filter(&t.label, &t.rule_class, &t.tags, &filter) {
+                    target_labels.insert(t.label.clone());
+                }
+            }
+            Skr1EvalOutcome::Resolved {
+                targets: target_labels,
+                wildcards,
+                full_rebuild: false,
+                widened_actions,
+                barrier_hit,
             }
         }
-        seeds
-    }
-    fn bfs_actions(&self, seeds: &[u32], widened: &FxHashSet<u32>) -> (FxHashSet<u32>, BTreeSet<u32>) {
-        self.bfs_from_artifact_ids(seeds, widened)
-    }
-    fn file_dep_lookup(&self, path: &str) -> Option<(Vec<String>, Vec<u32>)> {
-        let &fd_idx = self.file_dep_lookup.get(path)?;
-        let pkgs = self
-            .file_dep_pkgs
-            .neighbors(fd_idx)
-            .iter()
-            .map(|&pid| self.packages[pid as usize].clone())
-            .collect();
-        let tids = self.file_dep_targets.neighbors(fd_idx).to_vec();
-        Some((pkgs, tids))
-    }
-    fn listing_dir_lookup(&self, dir: &str) -> Option<(Vec<String>, Vec<u32>)> {
-        let &ld_idx = self.listing_dir_lookup.get(dir)?;
-        let pkgs = self
-            .listing_dir_pkgs
-            .neighbors(ld_idx)
-            .iter()
-            .map(|&pid| self.packages[pid as usize].clone())
-            .collect();
-        let tids = self.listing_dir_targets.neighbors(ld_idx).to_vec();
-        Some((pkgs, tids))
-    }
-    fn nearest_ancestor_pkg(&self, pkg: &str) -> Option<&str> {
-        self.nearest_ancestor_package(pkg)
-    }
-    fn containing_pkg(&self, path: &str) -> Option<&str> {
-        self.containing_package(path)
-    }
-    fn matching_ext_repo_targets(&self, changed_repo: &str) -> Option<Vec<u32>> {
-        let mut matched_any = false;
-        let mut out = Vec::new();
-        for (i, name) in self.ext_repo_names.iter().enumerate() {
-            if tcb::ext_repo_matches(name, changed_repo) {
-                out.extend_from_slice(self.ext_repo_targets.neighbors(i));
-                matched_any = true;
-            }
-        }
-        if matched_any { Some(out) } else { None }
-    }
-    fn include_root_targets_for_path(&self, path: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (i, root) in self.include_root_dirs.iter().enumerate() {
-            if root.is_empty()
-                || (path.starts_with(root.as_str())
-                    && path.as_bytes().get(root.len()) == Some(&b'/'))
-            {
-                out.extend_from_slice(self.include_root_targets.neighbors(i));
-            }
-        }
-        out
     }
 }
 
@@ -2640,12 +2207,20 @@ pub fn publish_baseline_skr1(
     Ok(final_dir.join(filename))
 }
 
-/// Unified reverse-index loader supporting both collapsed `TGR1` v1 (preferred, ~50x smaller)
-/// and legacy `SKR1` v2, auto-detected by magic bytes (`TGR1` vs `SKR1`, raw or zstd).
+/// Original wire format detected when loading a reverse index from disk/bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWireFormat {
+    Tgr1,
+    Skr1,
+}
+
+/// Unified reverse-index loader: decodes `TGR1` v1 directly and auto-converts legacy `SKR1` v2
+/// into `Tgr1Index` via `Tgr1Index::from_skr1(&skr1)` at load time so all runtime evaluation
+/// executes on the single `Tgr1Index` engine.
 #[derive(Debug, Clone)]
-pub enum ReverseIndex {
-    Tgr1(Tgr1Index),
-    Skr1(Skr1Index),
+pub struct ReverseIndex {
+    pub index: Tgr1Index,
+    pub source_format: IndexWireFormat,
 }
 
 impl ReverseIndex {
@@ -2661,9 +2236,16 @@ impl ReverseIndex {
             bail!("reverse index truncated ({} bytes)", raw.len());
         };
         if magic == TGR1_MAGIC {
-            Ok(Self::Tgr1(Tgr1Index::from_bytes(raw)?))
+            Ok(Self {
+                index: Tgr1Index::from_bytes(raw)?,
+                source_format: IndexWireFormat::Tgr1,
+            })
         } else if magic == SKR1_MAGIC {
-            Ok(Self::Skr1(Skr1Index::from_bytes(raw)?))
+            let skr1 = Skr1Index::from_bytes(raw)?;
+            Ok(Self {
+                index: Tgr1Index::from_skr1(&skr1),
+                source_format: IndexWireFormat::Skr1,
+            })
         } else {
             bail!("unrecognized reverse index magic: {magic:?}");
         }
@@ -2678,38 +2260,50 @@ impl ReverseIndex {
     }
 
     pub fn format_name(&self) -> &'static str {
-        match self {
-            Self::Tgr1(_) => "TGR1",
-            Self::Skr1(_) => "SKR1",
+        match self.source_format {
+            IndexWireFormat::Tgr1 => "TGR1",
+            IndexWireFormat::Skr1 => "SKR1",
         }
+    }
+
+    pub fn as_tgr1(&self) -> &Tgr1Index {
+        &self.index
     }
 
     pub fn baseline_sha(&self) -> &str {
-        match self {
-            Self::Tgr1(i) => &i.baseline_sha,
-            Self::Skr1(i) => &i.baseline_sha,
-        }
+        &self.index.baseline_sha
     }
 
     pub fn flags_hash(&self) -> &str {
-        match self {
-            Self::Tgr1(i) => &i.flags_hash,
-            Self::Skr1(i) => &i.flags_hash,
-        }
+        &self.index.flags_hash
     }
 
     pub fn has_workspace_complete(&self) -> bool {
-        match self {
-            Self::Tgr1(i) => (i.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) != 0,
-            Self::Skr1(i) => (i.feature_flags & FEAT_WORKSPACE_COMPLETE) != 0,
-        }
+        (self.index.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) != 0
     }
 
     pub fn has_target_meta(&self) -> bool {
-        match self {
-            Self::Tgr1(i) => (i.feature_flags & TGR1_FEAT_TARGET_META) != 0,
-            Self::Skr1(i) => (i.feature_flags & FEAT_TARGET_META) != 0,
-        }
+        (self.index.feature_flags & TGR1_FEAT_TARGET_META) != 0
+    }
+
+    pub fn evaluate_diff(
+        &self,
+        base_sha: &str,
+        pr_flags_hash: &str,
+        drift_changes: &[FileChange],
+        pr_changes: &[FileChange],
+        changed_ext_repos: &[String],
+        opts: &Skr1EvalOptions,
+    ) -> Skr1EvalOutcome {
+        evaluate_diff_tgr1(
+            &self.index,
+            base_sha,
+            pr_flags_hash,
+            drift_changes,
+            pr_changes,
+            changed_ext_repos,
+            opts,
+        )
     }
 
     pub fn evaluate_mq_batch(
@@ -2720,14 +2314,14 @@ impl ReverseIndex {
         changes: &[ImpactChange],
         expected_flags_hash: Option<&str>,
     ) -> Result<BTreeMap<String, ItemImpact>> {
-        match self {
-            Self::Tgr1(idx) => {
-                evaluate_mq_batch_tgr1(idx, workspace, base_sha, cfg, changes, expected_flags_hash)
-            }
-            Self::Skr1(idx) => {
-                idx.evaluate_mq_batch(workspace, base_sha, cfg, changes, expected_flags_hash)
-            }
-        }
+        evaluate_mq_batch_tgr1(
+            &self.index,
+            workspace,
+            base_sha,
+            cfg,
+            changes,
+            expected_flags_hash,
+        )
     }
 }
 
@@ -2897,11 +2491,9 @@ pub fn evaluate_mq_batch_tgr1(
         }
     }
 
-    let module_paths = crate::mq_impact::extract_module_bazel_paths(workspace);
-    let extra_globals: Vec<String> = discover_default_seeds(workspace)
-        .into_iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .collect();
+    let seeds = discover_global_seeds(workspace);
+    let module_paths = &seeds.module_ref_paths;
+    let extra_globals = &seeds.posix_paths;
 
     let always_verify: BTreeSet<String> = idx
         .targets
@@ -2938,20 +2530,7 @@ pub fn evaluate_mq_batch_tgr1(
         Vec::new()
     };
 
-    let explicit_suites: Vec<String> = cfg
-        .universe
-        .iter()
-        .map(|u| u.trim())
-        .filter(|u| {
-            u.starts_with("//")
-                && *u != "//..."
-                && *u != "//...:*"
-                && !u.ends_with("/...")
-                && !u.ends_with(":all")
-                && !u.ends_with(":*")
-        })
-        .map(ToOwned::to_owned)
-        .collect();
+    let explicit_suites = extract_explicit_universe_suites(&cfg.universe);
     for suite in &explicit_suites {
         if !idx.has_suite(suite) {
             bail!("requested universe suite {suite} is not indexed in TGR1");
@@ -3002,7 +2581,7 @@ pub fn evaluate_mq_batch_tgr1(
         let mut precheck_hit = None;
         for &norm in &all_paths {
             if let Some(hit) =
-                precheck_mq_path(norm, &extra_globals, &cfg.barrier_paths, &module_paths, known_pkg)
+                precheck_mq_path(norm, extra_globals, &cfg.barrier_paths, module_paths, known_pkg)
             {
                 precheck_hit = Some(hit);
                 break;
@@ -3110,7 +2689,7 @@ pub fn evaluate_mq_batch_tgr1(
             drift: DriftInput::Available(&canon_drift),
             pr_changes: &file_changes,
             lock: &no_lock,
-            extra_full_globs: &extra_globals,
+            extra_full_globs: extra_globals,
             include_suites: &explicit_suites,
             needs_exact_patterns: false,
             base_sha_mq_mode: true,
@@ -3273,34 +2852,17 @@ pub fn changed_bzlmod_repos_between_strict(
     base: &str,
     head: &str,
 ) -> Option<Vec<String>> {
-    let base_bytes = git_show_file(workspace, base, "MODULE.bazel.lock")?;
-    let head_bytes = if head.is_empty() {
-        fs::read(workspace.join("MODULE.bazel.lock")).ok()?
-    } else {
-        git_show_file(workspace, head, "MODULE.bazel.lock")?
-    };
-    let d1 = BzlmodDigests::try_from_lockfile_bytes(&base_bytes).ok()?;
-    let d2 = BzlmodDigests::try_from_lockfile_bytes(&head_bytes).ok()?;
-    d1.diff_changed_repos_strict(&d2)
+    let head_opt = (!head.is_empty()).then_some(head);
+    match crate::git::diff_bzlmod_lockfile_strict(workspace, base, head_opt).ok()? {
+        LockChange::Unchanged => Some(Vec::new()),
+        LockChange::ChangedExact(repos) => Some(repos),
+        LockChange::Global => None,
+    }
 }
 
 /// Backwards-compatible wrapper returning empty `Vec` on failure (prefer `_strict`).
 pub fn changed_bzlmod_repos_between(workspace: &Path, base: &str, head: &str) -> Vec<String> {
     changed_bzlmod_repos_between_strict(workspace, base, head).unwrap_or_default()
-}
-
-fn git_show_file(workspace: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
-    let rel_spec = if path.starts_with("./") {
-        path.to_string()
-    } else {
-        format!("./{path}")
-    };
-    let out = std::process::Command::new("git")
-        .current_dir(workspace)
-        .args(["show", &format!("{rev}:{rel_spec}")])
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
 }
 
 // ---------------------------------------------------------------------------
