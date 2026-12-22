@@ -63,11 +63,27 @@ fn file_exec_bit(meta: &std::fs::Metadata) -> u8 {
     }
 }
 
+#[inline(never)]
+fn hash_dir_entries_digest(entries: &[(String, [u8; 32])]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"DIR\0");
+    hasher.update(&(entries.len() as u64).to_le_bytes());
+    for (name, child_hash) in entries {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(child_hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn hash_dir_contents(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     if depth > MAX_SYMLINK_DIR_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("directory/symlink nesting exceeded {MAX_SYMLINK_DIR_DEPTH}: {}", path.display()),
+            format!(
+                "directory/symlink nesting exceeded {MAX_SYMLINK_DIR_DEPTH}: {}",
+                path.display()
+            ),
         ));
     }
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
@@ -80,14 +96,66 @@ fn hash_dir_contents(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"DIR\0");
-    hasher.update(&(entries.len() as u64).to_le_bytes());
+    let mut hashed_entries: Vec<(String, [u8; 32])> = Vec::with_capacity(entries.len());
     for (name, child_path) in entries {
         let child_hash = hash_file_bounded(&child_path, depth + 1)?;
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&child_hash);
+        hashed_entries.push((name, child_hash));
+    }
+    Ok(hash_dir_entries_digest(&hashed_entries))
+}
+
+#[inline(never)]
+fn hash_file_stream(path: &Path, hasher: &mut blake3::Hasher) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn hash_regular_file(path: &Path, exec_bit: u8) -> io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"FILE\0");
+    hasher.update(&[exec_bit]);
+    hash_file_stream(path, &mut hasher)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+enum SymlinkReferent<'a> {
+    Dangling,
+    File { path: &'a Path, exec_bit: u8 },
+    Dir([u8; 32]),
+    Other,
+}
+
+#[inline(never)]
+fn hash_symlink_leaf(target: &Path, referent: SymlinkReferent<'_>) -> io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"SYMLINK\0");
+    let target_str = target.to_string_lossy();
+    hasher.update(&(target_str.len() as u64).to_le_bytes());
+    hasher.update(target_str.as_bytes());
+    match referent {
+        SymlinkReferent::Dangling => {
+            hasher.update(&[0u8]);
+        }
+        SymlinkReferent::File { path, exec_bit } => {
+            hasher.update(&[1u8, exec_bit]);
+            hash_file_stream(path, &mut hasher)?;
+        }
+        SymlinkReferent::Dir(dir_hash) => {
+            hasher.update(&[2u8]);
+            hasher.update(&dir_hash);
+        }
+        SymlinkReferent::Other => {
+            hasher.update(&[3u8]);
+        }
     }
     Ok(*hasher.finalize().as_bytes())
 }
@@ -98,58 +166,26 @@ fn hash_file_bounded(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
 
     if ft.is_symlink() {
         let target = std::fs::read_link(path)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"SYMLINK\0");
-        let target_str = target.to_string_lossy();
-        hasher.update(&(target_str.len() as u64).to_le_bytes());
-        hasher.update(target_str.as_bytes());
-        match std::fs::metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                hasher.update(&[0u8]); // dangling symlink
-            }
+        let referent = match std::fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => SymlinkReferent::Dangling,
             Err(e) => return Err(e),
-            Ok(resolved_meta) if resolved_meta.is_file() => {
-                let mut file = File::open(path)?;
-                hasher.update(&[1u8, file_exec_bit(&resolved_meta)]);
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = file.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                }
-            }
+            Ok(resolved_meta) if resolved_meta.is_file() => SymlinkReferent::File {
+                path,
+                exec_bit: file_exec_bit(&resolved_meta),
+            },
             Ok(resolved_meta) if resolved_meta.is_dir() => {
-                let dir_hash = hash_dir_contents(path, depth + 1)?;
-                hasher.update(&[2u8]);
-                hasher.update(&dir_hash);
+                SymlinkReferent::Dir(hash_dir_contents(path, depth + 1)?)
             }
-            Ok(_) => {
-                hasher.update(&[3u8]);
-            }
-        }
-        return Ok(*hasher.finalize().as_bytes());
+            Ok(_) => SymlinkReferent::Other,
+        };
+        return hash_symlink_leaf(&target, referent);
     }
 
     if ft.is_dir() {
         return hash_dir_contents(path, depth);
     }
 
-    let exec_bit = file_exec_bit(&meta);
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"FILE\0");
-    hasher.update(&[exec_bit]);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finalize().as_bytes())
+    hash_regular_file(path, file_exec_bit(&meta))
 }
 
 /// Computes the combined BLAKE3 digest of all seed files (sorted by path for determinism).

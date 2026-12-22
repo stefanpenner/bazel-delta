@@ -71,19 +71,23 @@ pub fn read_file_at_ref(
         return Ok(Some(output.stdout));
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // Git reports one of these messages when the ref is valid but the path is absent in that tree.
-    if stderr.contains("does not exist in") || stderr.contains("exists on disk, but not in") {
-        return Ok(None);
-    }
-    // Verify whether the commit/ref itself is valid; if not, fail closed with an error!
+    // Verify whether the commit/ref itself is valid FIRST: Git emits "does not exist in" /
+    // "exists on disk, but not in" even for nonexistent 40-hex SHAs!
     let ref_ok = Command::new("git")
         .current_dir(workspace)
         .args(["cat-file", "-e", &format!("{git_ref}^{{tree}}")])
-        .status()
-        .map(|s| s.success())
+        .output()
+        .map(|o| o.status.success())
         .unwrap_or(false);
     if !ref_ok {
-        bail!("git show `{spec}` failed (invalid ref `{git_ref}`): {}", stderr.trim());
+        bail!(
+            "git show `{spec}` failed (invalid ref `{git_ref}`): {}",
+            stderr.trim()
+        );
+    }
+    // Ref is valid; return Ok(None) only when Git confirms the path is absent in that tree.
+    if stderr.contains("does not exist in") || stderr.contains("exists on disk, but not in") {
+        return Ok(None);
     }
     bail!("git show `{spec}` failed: {}", stderr.trim());
 }
