@@ -70,6 +70,7 @@ rust_test(
 
 rust_test(
     name = "proto_schema_lock_test",
+    size = "small",
     srcs = ["tests/proto_schema_lock.rs"],
     data = [
         "proto/analysis_v2.proto",
@@ -85,6 +86,7 @@ rust_test(
 
 rust_test(
     name = "axiom_boundary_contracts_test",
+    size = "small",
     srcs = ["tests/axiom_boundary_contracts.rs"],
     data = [
         "spec/AXIOMS.md",

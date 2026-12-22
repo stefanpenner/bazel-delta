@@ -1526,19 +1526,19 @@ fn ax_fs_04_atomic_write_durability_no_temp_leak() {
     let skr1_path = dir.join("rdeps.skr1");
     skr1.write_atomic(&skr1_path, true).unwrap();
     skr1.write_atomic(&skr1_path, true).unwrap();
-    assert!(matches!(
-        ReverseIndex::read_from_path(&skr1_path).unwrap(),
-        ReverseIndex::Skr1(_)
-    ));
+    assert_eq!(
+        ReverseIndex::read_from_path(&skr1_path).unwrap().format_name(),
+        "SKR1"
+    );
 
     let tgr1 = Tgr1Index::from_skr1(&skr1);
     let tgr1_path = dir.join("rdeps.tgr1");
     write_tgr1_atomic(&tgr1, &tgr1_path, true).unwrap();
     write_tgr1_atomic(&tgr1, &tgr1_path, true).unwrap();
-    assert!(matches!(
-        ReverseIndex::read_from_path(&tgr1_path).unwrap(),
-        ReverseIndex::Tgr1(_)
-    ));
+    assert_eq!(
+        ReverseIndex::read_from_path(&tgr1_path).unwrap().format_name(),
+        "TGR1"
+    );
     assert_no_tmp_files(dir);
 
     // 4. Failed rename onto an existing directory MUST return Err AND clean up temp file.
@@ -1597,10 +1597,9 @@ fn ax_cfg_01_order_sensitive_bazel_arg_fingerprinting() {
                 "index-skr1 failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            match ReverseIndex::read_from_path(&out_path).unwrap() {
-                ReverseIndex::Tgr1(t) => t,
-                _ => panic!("expected TGR1 output"),
-            }
+            let rev = ReverseIndex::read_from_path(&out_path).unwrap();
+            assert_eq!(rev.format_name(), "TGR1", "expected TGR1 output");
+            rev.index
         };
 
         let t_opt_dbg = run_index("opt_dbg.tgr1", &["-c", "opt", "-c", "dbg"]);
