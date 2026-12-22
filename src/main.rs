@@ -8,15 +8,15 @@ use tracing::info;
 
 use bazel_delta::aquery::query_action_index;
 use bazel_delta::baseline::{
-    IndexWireFormat, ReverseIndex, publish_baseline_skr1, publish_baseline_tgr1,
-    resolve_all_skr1_paths, write_tgr1_atomic,
+    IndexWireFormat, ReverseIndex, publish_baseline_tgr1, resolve_all_skr1_paths, write_tgr1_atomic,
 };
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
 use bazel_delta::git::{canonicalize_file_changes, git_name_status};
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::mq_impact::{
-    ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package, run_mq_impact,
+    ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package,
+    run_mq_impact as query_mq_impact,
 };
 use bazel_delta::policy::{
     discover_global_seeds, index_flags_fingerprint, is_workspace_complete_query,
@@ -44,7 +44,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum FormatArg {
     Binary,
     Json,
@@ -59,864 +59,879 @@ impl From<FormatArg> for SnapshotFormat {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum IndexFormatArg {
     /// Collapsed target reverse graph (`TGR1` v1 — ~50x smaller, <2 ms lookup).
     Tgr1,
-    /// Full action/DepSetOfFiles reverse index (`SKR1` v2 — legacy).
+    /// Retired legacy format flag; writes `TGR1` v1 instead.
     Skr1,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum CacheKeyKind {
     Snapshot,
     Stat,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Commands {
     /// Generate BLAKE3 Merkle-DAG target hashes for the current workspace state.
-    GenerateHashes {
-        /// Output snapshot file path.
-        output: PathBuf,
-
-        /// Path to the Bazel workspace root.
-        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
-        workspace_path: PathBuf,
-
-        /// Path to the bazel binary.
-        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
-        bazel_path: String,
-
-        /// Bazel query expression to hash.
-        #[arg(short = 'q', long, default_value = "//...:*")]
-        query: String,
-
-        /// Use `bazel cquery` (configuration & platform-aware `select()` resolution).
-        #[arg(long)]
-        cquery: bool,
-
-        /// Target platform label for `--cquery` (passed as `--platforms=<label>`).
-        #[arg(long)]
-        platforms: Option<String>,
-
-        /// Optional `--universe_scope` for `--cquery`.
-        #[arg(long = "universe-scope")]
-        universe_scope: Option<String>,
-
-        /// Optional path to persistent `(mtime, size, ino)` file hash cache.
-        #[arg(long)]
-        cache: Option<PathBuf>,
-
-        /// Output snapshot format (`binary` is zstd-compressed BDLT; `json` is bazel-diff compatible).
-        #[arg(long, value_enum, default_value_t = FormatArg::Binary)]
-        format: FormatArg,
-
-        /// Additional seed files whose changes invalidate all targets.
-        #[arg(long = "seed-filepaths", value_delimiter = ',')]
-        seed_filepaths: Vec<PathBuf>,
-
-        /// Disable automatic inclusion of MODULE.bazel / MODULE.bazel.lock / .bazelrc as seed files.
-        #[arg(long)]
-        no_default_seeds: bool,
-
-        /// Include non-rule targets (source files, generated files, etc.) in the snapshot.
-        #[arg(long)]
-        include_all_targets: bool,
-
-        /// Pass `--keep_going` to `bazel query`.
-        #[arg(long)]
-        keep_going: bool,
-
-        /// Pass `--noimplicit_deps` to `bazel query`.
-        #[arg(long)]
-        noimplicit_deps: bool,
-
-        /// Optional HTTP(S) PUT URL to automatically upload the generated snapshot
-        /// (also configurable via `BAZEL_DELTA_UPLOAD_URL`).
-        #[arg(long = "upload-url", env = "BAZEL_DELTA_UPLOAD_URL")]
-        upload_url: Option<String>,
-
-        /// Skip automatic snapshot upload even if `BAZEL_DELTA_UPLOAD_URL` is set.
-        #[arg(long)]
-        no_upload: bool,
-
-        /// Extra Bazel startup flags.
-        #[arg(long = "bazelStartupOptions", value_delimiter = ' ')]
-        startup_flags: Vec<String>,
-
-        /// Extra Bazel query command flags.
-        #[arg(long = "bazelCommandOptions", value_delimiter = ' ')]
-        command_flags: Vec<String>,
-    },
+    GenerateHashes(GenerateHashesArgs),
 
     /// Compute impacted targets by diffing two hash snapshots.
-    GetImpactedTargets {
-        /// Starting (baseline) hash snapshot file.
-        #[arg(short = 's', long = "startingHashes")]
-        starting_hashes: PathBuf,
-
-        /// Final (target) hash snapshot file.
-        #[arg(short = 'f', long = "finalHashes")]
-        final_hashes: PathBuf,
-
-        /// Optional output file (prints to stdout if omitted).
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Filter by rule class (supports leading/trailing `*`, e.g. `*_test`).
-        #[arg(long = "rule-class", value_delimiter = ',')]
-        rule_classes: Vec<String>,
-
-        /// Only include targets with at least one of these tags.
-        #[arg(long = "include-tag", value_delimiter = ',')]
-        include_tags: Vec<String>,
-
-        /// Exclude targets with any of these tags (e.g. `manual`).
-        #[arg(long = "exclude-tag", value_delimiter = ',')]
-        exclude_tags: Vec<String>,
-
-        /// Include targets tagged `manual` (excluded by default to match Bazel `//...` semantics).
-        #[arg(long)]
-        include_manual: bool,
-
-        /// Output as JSON object (`{ "added": [...], "modified": [...], "removed": [...] }`).
-        #[arg(long)]
-        json: bool,
-    },
+    GetImpactedTargets(GetImpactedTargetsArgs),
 
     /// Fast single-query reverse-dependency target determinator from changed files or a git ref.
-    Rdeps {
-        /// Path to the Bazel workspace root.
-        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
-        workspace_path: PathBuf,
-
-        /// Path to the bazel binary.
-        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
-        bazel_path: String,
-
-        /// Bazel query expression for the target universe.
-        #[arg(short = 'q', long, default_value = "//...:*")]
-        query: String,
-
-        /// Explicit workspace-relative changed file paths.
-        #[arg(long = "changed-files", value_delimiter = ',')]
-        changed_files: Vec<String>,
-
-        /// Git base ref to diff against (e.g. `origin/main` or `HEAD~1`).
-        #[arg(long = "git-base")]
-        git_base: Option<String>,
-
-        /// Optional git head ref (defaults to working tree if omitted).
-        #[arg(long = "git-head")]
-        git_head: Option<String>,
-
-        /// Exclude targets with any of these tags.
-        #[arg(long = "exclude-tag", value_delimiter = ',')]
-        exclude_tags: Vec<String>,
-
-        /// Repeatable `test_suite` label(s) whose transitive member targets bypass default `manual` exclusion.
-        #[arg(long = "include-suite")]
-        include_suites: Vec<String>,
-    },
+    Rdeps(RdepsArgs),
 
     /// Git-aware PR target determinator: diffs HEAD (or working tree) against `--base <ref>`,
     /// narrows changed files + changed `MODULE.bazel.lock` external repos, and returns impacted targets.
     Diff(cli_diff::DiffArgs),
 
     /// Single-query `git-mq` batch impact plugin (`ImpactRequest` JSON v1 on stdin -> `ImpactResponse` JSON v1 on stdout).
-    MqImpact {
-        /// Path to the Bazel workspace root.
-        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
-        workspace_path: PathBuf,
-
-        /// Path to the bazel binary.
-        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
-        bazel_path: String,
-
-        /// Bazel query expression used to ingest the build graph.
-        #[arg(short = 'q', long, default_value = "//...:*")]
-        query: String,
-
-        /// Repeatable universe patterns (e.g. `//...`, `//rbe:verify_matrix`).
-        #[arg(long = "universe")]
-        universe: Vec<String>,
-
-        /// Repeatable target labels always included in every scoped `verify` set.
-        #[arg(long = "always-verify")]
-        always_verify: Vec<String>,
-
-        /// Repeatable target labels ignored for scoped `affected`/`verify` (same semantics as `mq-ignore-affected` tag).
-        #[arg(long = "exclude-affected")]
-        exclude_affected: Vec<String>,
-
-        /// Repeatable workspace-relative path globs that force a `structural` barrier.
-        #[arg(long = "barrier-path")]
-        barrier_paths: Vec<String>,
-
-        /// Optional SKR1 reverse-index file or `.git/mq/cache` directory for `< 1 ms` zero-Bazel batch impact.
-        #[arg(long = "skr1")]
-        skr1: Option<PathBuf>,
-
-        /// Optional expected SKR1 flags fingerprint (defaults to `MQ_SKR1_FLAGS_HASH` if set).
-        #[arg(long = "flags-hash")]
-        flags_hash: Option<String>,
-    },
+    MqImpact(MqImpactArgs),
 
     /// Build a zero-Bazel `SKR1` inverted action/dependency index from Bazel `aquery` (+ optional `query` metadata).
-    IndexSkr1 {
-        /// Path to the Bazel workspace root.
-        #[arg(short = 'w', long = "workspacePath", default_value = ".")]
-        workspace_path: PathBuf,
-
-        /// Path to the bazel binary.
-        #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
-        bazel_path: String,
-
-        /// Bazel `aquery` target expression (default `//...`).
-        #[arg(short = 'q', long, default_value = "//...")]
-        query: String,
-
-        /// Direct output `.skr1` or `.skr1.zst` file path.
-        #[arg(short = 'o', long)]
-        output: Option<PathBuf>,
-
-        /// Unified `.git/mq/cache` directory to atomically publish into `baselines/<id>/rdeps.skr1`
-        /// and update `baselines/latest/<branch>-<flags>`.
-        #[arg(long = "cache-dir")]
-        cache_dir: Option<PathBuf>,
-
-        /// Branch name used for `baselines/latest/<branch>-<flags>` symlink.
-        #[arg(long, default_value = "master")]
-        branch: String,
-
-        /// Flags/platform fingerprint embedded in the `SKR1` header.
-        #[arg(long = "flags-hash", default_value = "default")]
-        flags_hash: String,
-
-        /// Also run `aquery --include_pruned_inputs` to attach the declared overlay for C++ Stale-Drift Widening.
-        #[arg(long)]
-        with_declared_overlay: bool,
-
-        /// Skip `bazel query` metadata enrichment (tags, `manual`, `mq-barrier`, `.bzl` FileDeps).
-        #[arg(long)]
-        no_query_meta: bool,
-
-        /// Repeatable extra Bazel flag passed to `bazel aquery` (e.g. `--bazel-arg=--config=rbe-verify`).
-        #[arg(long = "bazel-arg", allow_hyphen_values = true)]
-        bazel_args: Vec<String>,
-
-        /// Output reverse-index format (`tgr1` collapsed target graph or legacy `skr1`).
-        #[arg(long, value_enum, default_value_t = IndexFormatArg::Tgr1)]
-        format: IndexFormatArg,
-
-        /// Zstd-compress the output (`rdeps.skr1.zst`).
-        #[arg(long)]
-        compress: bool,
-    },
+    IndexSkr1(IndexSkr1Args),
 
     /// Print a deterministic, self-versioning CI cache key for snapshots or stat caches.
-    CacheKey {
-        /// Cache kind (`snapshot` or `stat`).
-        #[arg(long, value_enum, default_value_t = CacheKeyKind::Snapshot)]
-        kind: CacheKeyKind,
-
-        /// Platform label or slug (e.g. `//:linux_x86_64` or `linux-x86_64`).
-        #[arg(long, default_value = "default")]
-        platform: String,
-
-        /// Git commit SHA or ref to embed in the key (auto-inferred from `GITHUB_SHA` when `--gha` is set).
-        #[arg(long = "ref")]
-        git_ref: Option<String>,
-
-        /// GitHub Actions mode: auto-infer `--ref` from `GITHUB_SHA`.
-        #[arg(long)]
-        gha: bool,
-    },
+    CacheKey(CacheKeyArgs),
 
     /// Inspect metadata and statistics of a snapshot (`BDLT`) or reverse index (`TGR1`/`SKR1`).
-    Inspect {
-        /// Snapshot or reverse-index file path (or `.git/mq/cache` directory).
-        snapshot: PathBuf,
+    Inspect(InspectArgs),
+}
 
-        /// Optional source file path to trace in a `TGR1` index (paired with `--explain-target`).
-        #[arg(long = "explain-file")]
-        explain_file: Option<String>,
+#[derive(clap::Args, Debug)]
+struct GenerateHashesArgs {
+    /// Output snapshot file path.
+    output: PathBuf,
 
-        /// Optional target label to trace in a `TGR1` index (paired with `--explain-file`).
-        #[arg(long = "explain-target")]
-        explain_target: Option<String>,
-    },
+    /// Path to the Bazel workspace root.
+    #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+    workspace_path: PathBuf,
+
+    /// Path to the bazel binary.
+    #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+    bazel_path: String,
+
+    /// Bazel query expression to hash.
+    #[arg(short = 'q', long, default_value = "//...:*")]
+    query: String,
+
+    /// Use `bazel cquery` (configuration & platform-aware `select()` resolution).
+    #[arg(long)]
+    cquery: bool,
+
+    /// Target platform label for `--cquery` (passed as `--platforms=<label>`).
+    #[arg(long)]
+    platforms: Option<String>,
+
+    /// Optional `--universe_scope` for `--cquery`.
+    #[arg(long = "universe-scope")]
+    universe_scope: Option<String>,
+
+    /// Optional path to persistent `(mtime, size, ino)` file hash cache.
+    #[arg(long)]
+    cache: Option<PathBuf>,
+
+    /// Output snapshot format (`binary` is zstd-compressed BDLT; `json` is bazel-diff compatible).
+    #[arg(long, value_enum, default_value_t = FormatArg::Binary)]
+    format: FormatArg,
+
+    /// Additional seed files whose changes invalidate all targets.
+    #[arg(long = "seed-filepaths", value_delimiter = ',')]
+    seed_filepaths: Vec<PathBuf>,
+
+    /// Disable automatic inclusion of MODULE.bazel / MODULE.bazel.lock / .bazelrc as seed files.
+    #[arg(long)]
+    no_default_seeds: bool,
+
+    /// Include non-rule targets (source files, generated files, etc.) in the snapshot.
+    #[arg(long)]
+    include_all_targets: bool,
+
+    /// Pass `--keep_going` to `bazel query`.
+    #[arg(long)]
+    keep_going: bool,
+
+    /// Pass `--noimplicit_deps` to `bazel query`.
+    #[arg(long)]
+    noimplicit_deps: bool,
+
+    /// Optional HTTP(S) PUT URL to automatically upload the generated snapshot
+    /// (also configurable via `BAZEL_DELTA_UPLOAD_URL`).
+    #[arg(long = "upload-url", env = "BAZEL_DELTA_UPLOAD_URL")]
+    upload_url: Option<String>,
+
+    /// Skip automatic snapshot upload even if `BAZEL_DELTA_UPLOAD_URL` is set.
+    #[arg(long)]
+    no_upload: bool,
+
+    /// Extra Bazel startup flags.
+    #[arg(long = "bazelStartupOptions", value_delimiter = ' ')]
+    startup_flags: Vec<String>,
+
+    /// Extra Bazel query command flags.
+    #[arg(long = "bazelCommandOptions", value_delimiter = ' ')]
+    command_flags: Vec<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct GetImpactedTargetsArgs {
+    /// Starting (baseline) hash snapshot file.
+    #[arg(short = 's', long = "startingHashes")]
+    starting_hashes: PathBuf,
+
+    /// Final (target) hash snapshot file.
+    #[arg(short = 'f', long = "finalHashes")]
+    final_hashes: PathBuf,
+
+    /// Optional output file (prints to stdout if omitted).
+    #[arg(short = 'o', long = "output")]
+    output: Option<PathBuf>,
+
+    /// Filter by rule class (supports leading/trailing `*`, e.g. `*_test`).
+    #[arg(long = "rule-class", value_delimiter = ',')]
+    rule_classes: Vec<String>,
+
+    /// Only include targets with at least one of these tags.
+    #[arg(long = "include-tag", value_delimiter = ',')]
+    include_tags: Vec<String>,
+
+    /// Exclude targets with any of these tags (e.g. `manual`).
+    #[arg(long = "exclude-tag", value_delimiter = ',')]
+    exclude_tags: Vec<String>,
+
+    /// Include targets tagged `manual` (excluded by default to match Bazel `//...` semantics).
+    #[arg(long)]
+    include_manual: bool,
+
+    /// Output as JSON object (`{ "added": [...], "modified": [...], "removed": [...] }`).
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct RdepsArgs {
+    /// Path to the Bazel workspace root.
+    #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+    workspace_path: PathBuf,
+
+    /// Path to the bazel binary.
+    #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+    bazel_path: String,
+
+    /// Bazel query expression for the target universe.
+    #[arg(short = 'q', long, default_value = "//...:*")]
+    query: String,
+
+    /// Explicit workspace-relative changed file paths.
+    #[arg(long = "changed-files", value_delimiter = ',')]
+    changed_files: Vec<String>,
+
+    /// Git base ref to diff against (e.g. `origin/main` or `HEAD~1`).
+    #[arg(long = "git-base")]
+    git_base: Option<String>,
+
+    /// Optional git head ref (defaults to working tree if omitted).
+    #[arg(long = "git-head")]
+    git_head: Option<String>,
+
+    /// Exclude targets with any of these tags.
+    #[arg(long = "exclude-tag", value_delimiter = ',')]
+    exclude_tags: Vec<String>,
+
+    /// Repeatable `test_suite` label(s) whose transitive member targets bypass default `manual` exclusion.
+    #[arg(long = "include-suite")]
+    include_suites: Vec<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct MqImpactArgs {
+    /// Path to the Bazel workspace root.
+    #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+    workspace_path: PathBuf,
+
+    /// Path to the bazel binary.
+    #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+    bazel_path: String,
+
+    /// Bazel query expression used to ingest the build graph.
+    #[arg(short = 'q', long, default_value = "//...:*")]
+    query: String,
+
+    /// Repeatable universe patterns (e.g. `//...`, `//rbe:verify_matrix`).
+    #[arg(long = "universe")]
+    universe: Vec<String>,
+
+    /// Repeatable target labels always included in every scoped `verify` set.
+    #[arg(long = "always-verify")]
+    always_verify: Vec<String>,
+
+    /// Repeatable target labels ignored for scoped `affected`/`verify` (same semantics as `mq-ignore-affected` tag).
+    #[arg(long = "exclude-affected")]
+    exclude_affected: Vec<String>,
+
+    /// Repeatable workspace-relative path globs that force a `structural` barrier.
+    #[arg(long = "barrier-path")]
+    barrier_paths: Vec<String>,
+
+    /// Optional SKR1 reverse-index file or `.git/mq/cache` directory for `< 1 ms` zero-Bazel batch impact.
+    #[arg(long = "skr1")]
+    skr1: Option<PathBuf>,
+
+    /// Optional expected SKR1 flags fingerprint (defaults to `MQ_SKR1_FLAGS_HASH` if set).
+    #[arg(long = "flags-hash")]
+    flags_hash: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct IndexSkr1Args {
+    /// Path to the Bazel workspace root.
+    #[arg(short = 'w', long = "workspacePath", default_value = ".")]
+    workspace_path: PathBuf,
+
+    /// Path to the bazel binary.
+    #[arg(short = 'b', long = "bazelPath", default_value = "bazel")]
+    bazel_path: String,
+
+    /// Bazel `aquery` target expression (default `//...`).
+    #[arg(short = 'q', long, default_value = "//...")]
+    query: String,
+
+    /// Direct output `.skr1` or `.skr1.zst` file path.
+    #[arg(short = 'o', long)]
+    output: Option<PathBuf>,
+
+    /// Unified `.git/mq/cache` directory to atomically publish into `baselines/<id>/rdeps.skr1`
+    /// and update `baselines/latest/<branch>-<flags>`.
+    #[arg(long = "cache-dir")]
+    cache_dir: Option<PathBuf>,
+
+    /// Branch name used for `baselines/latest/<branch>-<flags>` symlink.
+    #[arg(long, default_value = "master")]
+    branch: String,
+
+    /// Flags/platform fingerprint embedded in the `SKR1` header.
+    #[arg(long = "flags-hash", default_value = "default")]
+    flags_hash: String,
+
+    /// Also run `aquery --include_pruned_inputs` to attach the declared overlay for C++ Stale-Drift Widening.
+    #[arg(long)]
+    with_declared_overlay: bool,
+
+    /// Skip `bazel query` metadata enrichment (tags, `manual`, `mq-barrier`, `.bzl` FileDeps).
+    #[arg(long)]
+    no_query_meta: bool,
+
+    /// Repeatable extra Bazel flag passed to `bazel aquery` (e.g. `--bazel-arg=--config=rbe-verify`).
+    #[arg(long = "bazel-arg", allow_hyphen_values = true)]
+    bazel_args: Vec<String>,
+
+    /// Output reverse-index format (`tgr1` collapsed target graph or legacy `skr1`).
+    #[arg(long, value_enum, default_value_t = IndexFormatArg::Tgr1)]
+    format: IndexFormatArg,
+
+    /// Zstd-compress the output (`rdeps.skr1.zst`).
+    #[arg(long)]
+    compress: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct CacheKeyArgs {
+    /// Cache kind (`snapshot` or `stat`).
+    #[arg(long, value_enum, default_value_t = CacheKeyKind::Snapshot)]
+    kind: CacheKeyKind,
+
+    /// Platform label or slug (e.g. `//:linux_x86_64` or `linux-x86_64`).
+    #[arg(long, default_value = "default")]
+    platform: String,
+
+    /// Git commit SHA or ref to embed in the key (auto-inferred from `GITHUB_SHA` when `--gha` is set).
+    #[arg(long = "ref")]
+    git_ref: Option<String>,
+
+    /// GitHub Actions mode: auto-infer `--ref` from `GITHUB_SHA`.
+    #[arg(long)]
+    gha: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct InspectArgs {
+    /// Snapshot or reverse-index file path (or `.git/mq/cache` directory).
+    snapshot: PathBuf,
+
+    /// Optional source file path to trace in a `TGR1` index (paired with `--explain-target`).
+    #[arg(long = "explain-file")]
+    explain_file: Option<String>,
+
+    /// Optional target label to trace in a `TGR1` index (paired with `--explain-file`).
+    #[arg(long = "explain-target")]
+    explain_target: Option<String>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-
     let filter = match cli.verbose {
         0 => "warn",
         1 => "info",
         _ => "debug",
     };
     tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+        )
         .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_target(false)
         .init();
 
     match cli.command {
-        Commands::GenerateHashes {
-            output,
-            workspace_path,
-            bazel_path,
-            query,
-            cquery,
-            platforms,
-            universe_scope,
-            cache,
-            format,
-            mut seed_filepaths,
-            no_default_seeds,
-            include_all_targets,
-            keep_going,
-            noimplicit_deps,
-            upload_url,
-            no_upload,
-            startup_flags,
-            command_flags,
-        } => {
-            let t0 = Instant::now();
-            if !no_default_seeds {
-                seed_filepaths.extend(discover_global_seeds(&workspace_path).paths);
-            }
-            let rev = observe_git_revision_state(&workspace_path, None, None);
-            let base_sha = rev.checkout_head_sha.unwrap_or_default();
-            let workspace_clean = rev.workspace_clean;
-            let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
-            let query_for_prov = query.clone();
-            let opts = BazelQueryOptions {
-                bazel_bin: bazel_path,
-                workspace_path: workspace_path.clone(),
-                query_expression: query,
-                mode: if cquery {
-                    QueryMode::Cquery
-                } else {
-                    QueryMode::Query
-                },
-                platforms,
-                universe_scope,
-                startup_flags,
-                command_flags,
-                keep_going,
-                noimplicit_deps,
-            };
-            let graph = query_build_graph(&opts)?;
-            let hashes = compute_graph_hashes(
-                &graph,
-                &HashConfig {
-                    seed_filepaths,
-                    workspace_root: Some(workspace_path),
-                    bzlmod_digests: None,
-                    cache_path: cache,
-                },
-            )?;
-            let mut snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
-            snapshot.provenance = Some(SnapshotProvenance {
-                base_sha,
-                query_expr: query_for_prov,
-                flags_hash: snap_flags_hash,
-                workspace_clean,
-                partial_keep_going: graph.partial_keep_going,
-            });
-            snapshot
-                .write_to_path_atomic(&output, format.into())
-                .with_context(|| format!("failed to write snapshot to {}", output.display()))?;
+        Commands::GenerateHashes(args) => run_generate_hashes(args),
+        Commands::GetImpactedTargets(args) => run_get_impacted_targets(args),
+        Commands::Rdeps(args) => run_rdeps(args),
+        Commands::Diff(args) => cli_diff::run_diff(args),
+        Commands::MqImpact(args) => run_mq_impact(args),
+        Commands::IndexSkr1(args) => run_index_skr1(args),
+        Commands::CacheKey(args) => run_cache_key(args),
+        Commands::Inspect(args) => run_inspect(args),
+    }
+}
 
-            info!(
-                targets = snapshot.entries.len(),
-                files_hashed = hashes.files_hashed,
-                files_cached = hashes.files_cached,
-                elapsed_ms = t0.elapsed().as_millis(),
-                "wrote target hash snapshot"
-            );
+fn run_generate_hashes(args: GenerateHashesArgs) -> Result<()> {
+    let GenerateHashesArgs {
+        output,
+        workspace_path,
+        bazel_path,
+        query,
+        cquery,
+        platforms,
+        universe_scope,
+        cache,
+        format,
+        mut seed_filepaths,
+        no_default_seeds,
+        include_all_targets,
+        keep_going,
+        noimplicit_deps,
+        upload_url,
+        no_upload,
+        startup_flags,
+        command_flags,
+    } = args;
+    let t0 = Instant::now();
+    if !no_default_seeds {
+        seed_filepaths.extend(discover_global_seeds(&workspace_path).paths);
+    }
+    let rev = observe_git_revision_state(&workspace_path, None, None);
+    let base_sha = rev.checkout_head_sha.unwrap_or_default();
+    let workspace_clean = rev.workspace_clean;
+    let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
+    let query_for_prov = query.clone();
+    let opts = BazelQueryOptions {
+        bazel_bin: bazel_path,
+        workspace_path: workspace_path.clone(),
+        query_expression: query,
+        mode: if cquery {
+            QueryMode::Cquery
+        } else {
+            QueryMode::Query
+        },
+        platforms,
+        universe_scope,
+        startup_flags,
+        command_flags,
+        keep_going,
+        noimplicit_deps,
+    };
+    let graph = query_build_graph(&opts)?;
+    let hashes = compute_graph_hashes(
+        &graph,
+        &HashConfig {
+            seed_filepaths,
+            workspace_root: Some(workspace_path),
+            bzlmod_digests: None,
+            cache_path: cache,
+        },
+    )?;
+    let mut snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
+    snapshot.provenance = Some(SnapshotProvenance {
+        base_sha,
+        query_expr: query_for_prov,
+        flags_hash: snap_flags_hash,
+        workspace_clean,
+        partial_keep_going: graph.partial_keep_going,
+    });
+    snapshot
+        .write_to_path_atomic(&output, format.into())
+        .with_context(|| format!("failed to write snapshot to {}", output.display()))?;
 
-            if !no_upload {
-                if let Some(url) = upload_url {
-                    upload_snapshot_to_url(&output, &url)?;
-                    info!(url = %url, "uploaded target hash snapshot");
-                }
-            }
-        }
+    info!(
+        targets = snapshot.entries.len(),
+        files_hashed = hashes.files_hashed,
+        files_cached = hashes.files_cached,
+        elapsed_ms = t0.elapsed().as_millis(),
+        "wrote target hash snapshot"
+    );
 
-        Commands::GetImpactedTargets {
-            starting_hashes,
-            final_hashes,
-            output,
-            rule_classes,
-            include_tags,
-            mut exclude_tags,
-            include_manual,
-            json,
-        } => {
-            let t0 = Instant::now();
-            let s1 = Snapshot::read_from_path(&starting_hashes)
-                .with_context(|| format!("failed to read {}", starting_hashes.display()))?;
-            let s2 = Snapshot::read_from_path(&final_hashes)
-                .with_context(|| format!("failed to read {}", final_hashes.display()))?;
-
-            // Only apply the implicit default `manual` tag exclusion when both snapshots carry
-            // target metadata (so metadata-less `bazel-diff`-compatible JSON snapshots work out
-            // of the box, while explicit `--exclude-tag` / `--rule-class` / `--include-tag`
-            // flags still fail closed with `MissingSnapshotMetadata`).
-            let both_have_metadata = s1.has_metadata && s2.has_metadata;
-            if both_have_metadata && !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
-                exclude_tags.push("manual".to_string());
-            }
-
-            let filter = DiffFilter {
-                target_kinds: if both_have_metadata {
-                    vec![TargetKind::Rule]
-                } else {
-                    Vec::new()
-                },
-                rule_classes,
-                include_tags,
-                exclude_tags,
-                allow_manual_labels: Default::default(),
-            };
-            let diff = try_diff_snapshots(&s1, &s2, &filter)
-                .context("snapshot merge-diff failed validation")?;
-            info!(
-                added = diff.added.len(),
-                modified = diff.modified.len(),
-                removed = diff.removed.len(),
-                elapsed_ms = t0.elapsed().as_millis(),
-                "computed impacted targets"
-            );
-
-            let rendered = if json {
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "added": diff.added,
-                    "modified": diff.modified,
-                    "removed": diff.removed,
-                }))?
-            } else {
-                diff.impacted().join("\n")
-            };
-
-            if let Some(out_path) = output {
-                std::fs::write(&out_path, format!("{rendered}\n"))?;
-            } else if !rendered.is_empty() {
-                println!("{rendered}");
-            }
-        }
-
-        Commands::Rdeps {
-            workspace_path,
-            bazel_path,
-            query,
-            mut changed_files,
-            git_base,
-            git_head,
-            exclude_tags,
-            include_suites,
-        } => {
-            let seeds = discover_global_seeds(&workspace_path);
-            let mut full_rebuild = false;
-            if let Some(base) = git_base {
-                let rev = observe_git_revision_state(&workspace_path, Some(&base), git_head.as_deref());
-                let raw = git_name_status(&workspace_path, &base, git_head.as_deref().unwrap_or(""))?;
-                let canon = canonicalize_file_changes(&raw)?;
-                if git_head.is_some() && !rev.head_matches_checkout && !canon.is_empty() {
-                    full_rebuild = true;
-                }
-                changed_files.extend(canon.into_iter().map(|c| c.path.as_str().to_owned()));
-            }
-            let opts = BazelQueryOptions {
-                bazel_bin: bazel_path,
-                workspace_path,
-                query_expression: query,
-                ..Default::default()
-            };
-            let graph = query_build_graph(&opts)?;
-            let suite_member_ids = graph.expand_suites(&include_suites);
-            let suite_member_labels: rustc_hash::FxHashSet<String> = suite_member_ids
-                .iter()
-                .map(|&id| graph.label_of(id).to_owned())
-                .collect();
-            let impacted = if full_rebuild
-                || changed_files.iter().any(|f| {
-                    let norm = f.replace('\\', "/");
-                    let norm = norm.trim_start_matches("./");
-                    tcb::is_root_global(norm, &seeds.posix_paths)
-                })
-            {
-                (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
-            } else {
-                let mut seed_nodes = Vec::new();
-                for f in &changed_files {
-                    let norm = f.replace('\\', "/");
-                    let norm = norm.trim_start_matches("./");
-                    seed_nodes.extend(graph.source_nodes_for_path(norm));
-                    if let Some(pkg) = build_file_package(norm) {
-                        seed_nodes.extend(graph.rules_in_package(pkg));
-                    }
-                }
-                graph.reverse_deps(&seed_nodes)
-            };
-            let allow_manual = |lbl: &str| suite_member_labels.contains(lbl);
-            let tcb_filter = TargetFilter {
-                rule_classes: &[],
-                include_tags: &[],
-                exclude_tags: &exclude_tags,
-                allow_manual_label: &allow_manual,
-                drop_test_suites: false,
-            };
-            let mut labels: Vec<&str> = impacted
-                .into_iter()
-                .filter_map(|id| {
-                    let node = &graph.nodes[id.0 as usize];
-                    if node.kind != TargetKind::Rule {
-                        return None;
-                    }
-                    let label = graph.label_of(id);
-                    let rc = node
-                        .rule_class
-                        .map(|s| graph.interner.resolve(s))
-                        .unwrap_or("");
-                    let tags: Vec<String> = node
-                        .tags
-                        .iter()
-                        .map(|&t| graph.interner.resolve(t).to_owned())
-                        .collect();
-                    target_matches_filter(label, rc, &tags, &tcb_filter).then_some(label)
-                })
-                .collect();
-            labels.sort_unstable();
-            for l in labels {
-                println!("{l}");
-            }
-        }
-
-        Commands::Diff(args) => cli_diff::run_diff(args)?,
-        Commands::MqImpact {
-            workspace_path,
-            bazel_path,
-            query,
-            universe,
-            always_verify,
-            exclude_affected,
-            barrier_paths,
-            skr1,
-            flags_hash,
-        } => {
-            let t0 = Instant::now();
-            let req: ImpactRequest = serde_json::from_reader(std::io::stdin())
-                .context("failed to parse git-mq ImpactRequest JSON from stdin")?;
-            if req.schema_version != 1 {
-                anyhow::bail!(
-                    "unsupported ImpactRequest schema_version {}; expected 1",
-                    req.schema_version
-                );
-            }
-            let cfg = MqImpactConfig {
-                universe: if universe.is_empty() {
-                    vec!["//...".to_string()]
-                } else {
-                    universe
-                },
-                always_verify,
-                exclude_affected,
-                barrier_paths,
-                query_expression: query,
-            };
-
-            let skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
-                let all = resolve_all_skr1_paths(&p);
-                if all.is_empty() { vec![p] } else { all }
-            } else {
-                cli_diff::discover_mq_skr1_candidates(&workspace_path)
-            };
-            let effective_flags_hash = flags_hash
-                .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()));
-            let mut skr1_resp = None;
-            for p in &skr1_candidates {
-                let Ok(idx) = ReverseIndex::read_from_path(p) else {
-                    continue;
-                };
-                match idx.evaluate_mq_batch(
-                    &workspace_path,
-                    &req.base_sha,
-                    &cfg,
-                    &req.changes,
-                    effective_flags_hash.as_deref(),
-                ) {
-                    Ok(results) => {
-                        info!(
-                            items = results.len(),
-                            elapsed_us = t0.elapsed().as_micros(),
-                            format = idx.format_name(),
-                            skr1 = %p.display(),
-                            "computed git-mq batch impact via reverse index (0 Bazel calls)"
-                        );
-                        skr1_resp = Some(ImpactResponse {
-                            schema_version: 1,
-                            results,
-                        });
-                        break;
-                    }
-                    Err(err) => {
-                        info!(
-                            skr1 = %p.display(),
-                            format = idx.format_name(),
-                            reason = %err,
-                            "reverse-index mq-impact candidate fell back"
-                        );
-                    }
-                }
-            }
-            let resp = match skr1_resp {
-                Some(r) => r,
-                None => {
-                    let r = run_mq_impact(&bazel_path, &workspace_path, &cfg, &req)?;
-                    info!(
-                        items = r.results.len(),
-                        elapsed_ms = t0.elapsed().as_millis(),
-                        "computed git-mq batch impact via Bazel query"
-                    );
-                    r
-                }
-            };
-            println!("{}", serde_json::to_string(&resp)?);
-        }
-
-        Commands::IndexSkr1 {
-            workspace_path,
-            bazel_path,
-            query,
-            output,
-            cache_dir,
-            branch,
-            flags_hash,
-            with_declared_overlay,
-            no_query_meta,
-            bazel_args,
-            format,
-            compress,
-        } => {
-            let t0 = Instant::now();
-            let rev = observe_git_revision_state(&workspace_path, None, None);
-            let baseline_sha = if rev.workspace_clean {
-                rev.checkout_head_sha.unwrap_or_else(|| "HEAD".to_string())
-            } else {
-                tracing::warn!(
-                    workspace = %workspace_path.display(),
-                    "workspace has uncommitted edits during index-skr1; refusing clean HEAD SHA attribution"
-                );
-                String::new()
-            };
-            // R4-#5: Derive deterministic fingerprint from config-affecting `--bazel-arg` flags
-            // when `--flags-hash` was left at `"default"`.
-            let effective_flags_hash = index_flags_fingerprint(&flags_hash, &bazel_args);
-            // R4-#6: Include transitive external action intermediaries (`deps(query)`) so
-            // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
-            let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
-                query.clone()
-            } else {
-                format!("deps({query})")
-            };
-            // When `--with-declared-overlay` is NOT separating pruned vs declared inputs, pass
-            // `--include_pruned_inputs` on the single `aquery` pass so `FEAT_DECLARED_OVERLAY`
-            // is guaranteed at zero extra Bazel cost (unblocking stale-drift widening).
-            let mut aquery_idx = query_action_index(
-                &bazel_path,
-                &workspace_path,
-                &aquery_expr,
-                !with_declared_overlay,
-                &bazel_args,
-                &baseline_sha,
-                &effective_flags_hash,
-            )?;
-            if with_declared_overlay {
-                let declared = query_action_index(
-                    &bazel_path,
-                    &workspace_path,
-                    &aquery_expr,
-                    true,
-                    &bazel_args,
-                    &baseline_sha,
-                    &effective_flags_hash,
-                )?;
-                aquery_idx.attach_declared_overlay(&declared);
-            }
-            let query_graph = if no_query_meta {
-                None
-            } else {
-                let q_expr = if query.contains("//...") && !query.contains("//...:*") {
-                    query.replace("//...", "//...:*")
-                } else {
-                    query.clone()
-                };
-                let query_flags: Vec<String> = bazel_args
-                    .iter()
-                    .filter(|f| {
-                        f.starts_with("--lockfile_mode")
-                            || f.starts_with("--repo_env")
-                            || f.starts_with("--override_module")
-                            || f.starts_with("--enable_bzlmod")
-                            || f.starts_with("--noenable_bzlmod")
-                            || f.starts_with("--incompatible_")
-                            || f.starts_with("--noincompatible_")
-                    })
-                    .cloned()
-                    .collect();
-                let qopts = BazelQueryOptions {
-                    bazel_bin: bazel_path.clone(),
-                    workspace_path: workspace_path.clone(),
-                    query_expression: q_expr,
-                    mode: QueryMode::Query,
-                    command_flags: query_flags,
-                    ..Default::default()
-                };
-                Some(query_build_graph(&qopts)?)
-            };
-            let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
-            if is_workspace_complete_query(&query) {
-                skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
-            }
-            match format {
-                IndexFormatArg::Tgr1 => {
-                    let tgr1 = Tgr1Index::from_skr1(&skr1);
-                    if let Some(ref out_path) = output {
-                        write_tgr1_atomic(&tgr1, out_path, compress)?;
-                        println!("{}", out_path.display());
-                    }
-                    if let Some(ref dir) = cache_dir {
-                        let published = publish_baseline_tgr1(dir, &branch, &tgr1, compress)?;
-                        println!("{}", published.display());
-                    }
-                    if output.is_none() && cache_dir.is_none() {
-                        let default_cache = cli_diff::discover_mq_cache_dir(&workspace_path)
-                            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
-                        let published =
-                            publish_baseline_tgr1(&default_cache, &branch, &tgr1, compress)?;
-                        println!("{}", published.display());
-                    }
-                    info!(
-                        targets = tgr1.targets.len(),
-                        rdeps_edges = tgr1.target_rdeps.edges.len(),
-                        files = tgr1.file_paths.len(),
-                        ext_repos = tgr1.ext_repo_names.len(),
-                        elapsed_ms = t0.elapsed().as_millis(),
-                        "indexed TGR1 collapsed target baseline"
-                    );
-                }
-                IndexFormatArg::Skr1 => {
-                    if let Some(ref out_path) = output {
-                        skr1.write_atomic(out_path, compress)?;
-                        println!("{}", out_path.display());
-                    }
-                    if let Some(ref dir) = cache_dir {
-                        let published = publish_baseline_skr1(dir, &branch, &skr1, compress)?;
-                        println!("{}", published.display());
-                    }
-                    if output.is_none() && cache_dir.is_none() {
-                        let default_cache = cli_diff::discover_mq_cache_dir(&workspace_path)
-                            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
-                        let published =
-                            publish_baseline_skr1(&default_cache, &branch, &skr1, compress)?;
-                        println!("{}", published.display());
-                    }
-                    info!(
-                        targets = skr1.targets.len(),
-                        actions = skr1.actions.len(),
-                        artifacts = skr1.artifacts.len(),
-                        ext_repos = skr1.ext_repo_names.len(),
-                        elapsed_ms = t0.elapsed().as_millis(),
-                        "indexed SKR1 baseline"
-                    );
-                }
-            }
-        }
-
-        Commands::CacheKey {
-            kind,
-            platform,
-            git_ref,
-            gha,
-        } => {
-            let ver = env!("CARGO_PKG_VERSION");
-            let resolved_ref = match git_ref {
-                Some(r) => r,
-                None if gha => std::env::var("GITHUB_SHA")
-                    .context("--gha requires --ref or GITHUB_SHA")?,
-                None => "head".to_string(),
-            };
-            let slug: String = platform
-                .trim_start_matches("//")
-                .trim_start_matches(':')
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let (prefix, schema) = match kind {
-                CacheKeyKind::Snapshot => ("snap", "bdlt4"),
-                CacheKeyKind::Stat => ("stat", "bdlc3"),
-            };
-            println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
-        }
-
-        Commands::Inspect {
-            snapshot,
-            explain_file,
-            explain_target,
-        } => {
-            if let Ok(rev) = ReverseIndex::read_from_path(&snapshot) {
-                let t = &rev.index;
-                let fmt_label = match rev.source_format {
-                    IndexWireFormat::Tgr1 => "TGR1 v1",
-                    IndexWireFormat::Skr1 => "SKR1 v2 -> TGR1 v1",
-                };
-                println!("Reverse Index: {} ({fmt_label})", snapshot.display());
-                println!("Baseline SHA:  {}", t.baseline_sha);
-                println!("Flags hash:    {}", t.flags_hash);
-                println!("Features:      0x{:02x}", t.feature_flags);
-                println!("Packages:      {}", t.packages.len());
-                println!("Targets:       {}", t.targets.len());
-                println!("Target edges:  {}", t.target_rdeps.edges.len());
-                println!("Pruned edges:  {}", t.pruned_rdeps.edges.len());
-                println!("Files:         {}", t.file_paths.len());
-                println!("FileDeps:      {}", t.file_dep_paths.len());
-                println!("DirDeps:       {}", t.dir_paths.len());
-                println!("ExtRepos:      {}", t.ext_repo_names.len());
-                if let (Some(f), Some(tgt)) = (explain_file.as_deref(), explain_target.as_deref()) {
-                    match t.explain_path(f, tgt) {
-                        Some(chain) => println!("Explain:       {}", chain.join(" -> ")),
-                        None => println!("Explain:       no collapsed path from `{f}` to `{tgt}`"),
-                    }
-                }
-            } else {
-                let snap = Snapshot::read_from_path(&snapshot)?;
-                let rules = snap
-                    .entries
-                    .iter()
-                    .filter(|e| e.kind == TargetKind::Rule)
-                    .count();
-                println!("Snapshot: {}", snapshot.display());
-                println!("Total targets: {}", snap.entries.len());
-                println!("Rule targets:  {rules}");
-            }
+    if !no_upload {
+        if let Some(url) = upload_url {
+            upload_snapshot_to_url(&output, &url)?;
+            info!(url = %url, "uploaded target hash snapshot");
         }
     }
-
     Ok(())
 }
 
-/// Discovers `<git-common-dir>/mq/cache` for worktrees and primary checkouts alike.
+fn run_get_impacted_targets(args: GetImpactedTargetsArgs) -> Result<()> {
+    let GetImpactedTargetsArgs {
+        starting_hashes,
+        final_hashes,
+        output,
+        rule_classes,
+        include_tags,
+        mut exclude_tags,
+        include_manual,
+        json,
+    } = args;
+    let t0 = Instant::now();
+    let s1 = Snapshot::read_from_path(&starting_hashes)
+        .with_context(|| format!("failed to read {}", starting_hashes.display()))?;
+    let s2 = Snapshot::read_from_path(&final_hashes)
+        .with_context(|| format!("failed to read {}", final_hashes.display()))?;
+
+    // Only apply the implicit default `manual` tag exclusion when both snapshots carry
+    // target metadata (so metadata-less `bazel-diff`-compatible JSON snapshots work out
+    // of the box, while explicit `--exclude-tag` / `--rule-class` / `--include-tag`
+    // flags still fail closed with `MissingSnapshotMetadata`).
+    let both_have_metadata = s1.has_metadata && s2.has_metadata;
+    if both_have_metadata && !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
+        exclude_tags.push("manual".to_string());
+    }
+
+    let filter = DiffFilter {
+        target_kinds: if both_have_metadata {
+            vec![TargetKind::Rule]
+        } else {
+            Vec::new()
+        },
+        rule_classes,
+        include_tags,
+        exclude_tags,
+        allow_manual_labels: Default::default(),
+    };
+    let diff = try_diff_snapshots(&s1, &s2, &filter)
+        .context("snapshot merge-diff failed validation")?;
+    info!(
+        added = diff.added.len(),
+        modified = diff.modified.len(),
+        removed = diff.removed.len(),
+        elapsed_ms = t0.elapsed().as_millis(),
+        "computed impacted targets"
+    );
+
+    let rendered = if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "added": diff.added,
+            "modified": diff.modified,
+            "removed": diff.removed,
+        }))?
+    } else {
+        diff.impacted().join("\n")
+    };
+
+    if let Some(out_path) = output {
+        std::fs::write(&out_path, format!("{rendered}\n"))?;
+    } else if !rendered.is_empty() {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+fn run_rdeps(args: RdepsArgs) -> Result<()> {
+    let RdepsArgs {
+        workspace_path,
+        bazel_path,
+        query,
+        mut changed_files,
+        git_base,
+        git_head,
+        exclude_tags,
+        include_suites,
+    } = args;
+    let seeds = discover_global_seeds(&workspace_path);
+    let mut full_rebuild = false;
+    if let Some(base) = git_base {
+        let rev = observe_git_revision_state(&workspace_path, Some(&base), git_head.as_deref());
+        let raw = git_name_status(&workspace_path, &base, git_head.as_deref().unwrap_or(""))?;
+        let canon = canonicalize_file_changes(&raw)?;
+        if git_head.is_some() && !rev.head_matches_checkout && !canon.is_empty() {
+            full_rebuild = true;
+        }
+        changed_files.extend(canon.into_iter().map(|c| c.path.as_str().to_owned()));
+    }
+    let opts = BazelQueryOptions {
+        bazel_bin: bazel_path,
+        workspace_path,
+        query_expression: query,
+        ..Default::default()
+    };
+    let graph = query_build_graph(&opts)?;
+    let suite_member_ids = graph.expand_suites(&include_suites);
+    let suite_member_labels: rustc_hash::FxHashSet<String> = suite_member_ids
+        .iter()
+        .map(|&id| graph.label_of(id).to_owned())
+        .collect();
+    let impacted = if full_rebuild
+        || changed_files.iter().any(|f| {
+            let norm = f.replace('\\', "/");
+            let norm = norm.trim_start_matches("./");
+            tcb::is_root_global(norm, &seeds.posix_paths)
+        })
+    {
+        (0..graph.nodes.len()).map(|i| NodeId(i as u32)).collect()
+    } else {
+        let mut seed_nodes = Vec::new();
+        for f in &changed_files {
+            let norm = f.replace('\\', "/");
+            let norm = norm.trim_start_matches("./");
+            seed_nodes.extend(graph.source_nodes_for_path(norm));
+            if let Some(pkg) = build_file_package(norm) {
+                seed_nodes.extend(graph.rules_in_package(pkg));
+            }
+        }
+        graph.reverse_deps(&seed_nodes)
+    };
+    let allow_manual = |lbl: &str| suite_member_labels.contains(lbl);
+    let tcb_filter = TargetFilter {
+        rule_classes: &[],
+        include_tags: &[],
+        exclude_tags: &exclude_tags,
+        allow_manual_label: &allow_manual,
+        drop_test_suites: false,
+    };
+    let mut labels: Vec<&str> = impacted
+        .into_iter()
+        .filter_map(|id| {
+            let node = &graph.nodes[id.0 as usize];
+            if node.kind != TargetKind::Rule {
+                return None;
+            }
+            let label = graph.label_of(id);
+            let rc = node
+                .rule_class
+                .map(|s| graph.interner.resolve(s))
+                .unwrap_or("");
+            let tags: Vec<String> = node
+                .tags
+                .iter()
+                .map(|&t| graph.interner.resolve(t).to_owned())
+                .collect();
+            target_matches_filter(label, rc, &tags, &tcb_filter).then_some(label)
+        })
+        .collect();
+    labels.sort_unstable();
+    for l in labels {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+fn run_mq_impact(args: MqImpactArgs) -> Result<()> {
+    let MqImpactArgs {
+        workspace_path,
+        bazel_path,
+        query,
+        universe,
+        always_verify,
+        exclude_affected,
+        barrier_paths,
+        skr1,
+        flags_hash,
+    } = args;
+    let t0 = Instant::now();
+    let req: ImpactRequest = serde_json::from_reader(std::io::stdin())
+        .context("failed to parse git-mq ImpactRequest JSON from stdin")?;
+    if req.schema_version != 1 {
+        anyhow::bail!(
+            "unsupported ImpactRequest schema_version {}; expected 1",
+            req.schema_version
+        );
+    }
+    let cfg = MqImpactConfig {
+        universe: if universe.is_empty() {
+            vec!["//...".to_string()]
+        } else {
+            universe
+        },
+        always_verify,
+        exclude_affected,
+        barrier_paths,
+        query_expression: query,
+    };
+
+    let skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
+        let all = resolve_all_skr1_paths(&p);
+        if all.is_empty() { vec![p] } else { all }
+    } else {
+        cli_diff::discover_mq_skr1_candidates(&workspace_path)
+    };
+    let effective_flags_hash = flags_hash
+        .or_else(|| std::env::var("MQ_SKR1_FLAGS_HASH").ok().filter(|s| !s.is_empty()));
+    let mut skr1_resp = None;
+    for p in &skr1_candidates {
+        let Ok(idx) = ReverseIndex::read_from_path(p) else {
+            continue;
+        };
+        match idx.evaluate_mq_batch(
+            &workspace_path,
+            &req.base_sha,
+            &cfg,
+            &req.changes,
+            effective_flags_hash.as_deref(),
+        ) {
+            Ok(results) => {
+                info!(
+                    items = results.len(),
+                    elapsed_us = t0.elapsed().as_micros(),
+                    format = idx.format_name(),
+                    skr1 = %p.display(),
+                    "computed git-mq batch impact via reverse index (0 Bazel calls)"
+                );
+                skr1_resp = Some(ImpactResponse {
+                    schema_version: 1,
+                    results,
+                });
+                break;
+            }
+            Err(err) => {
+                info!(
+                    skr1 = %p.display(),
+                    format = idx.format_name(),
+                    reason = %err,
+                    "reverse-index mq-impact candidate fell back"
+                );
+            }
+        }
+    }
+    let resp = match skr1_resp {
+        Some(r) => r,
+        None => {
+            let r = query_mq_impact(&bazel_path, &workspace_path, &cfg, &req)?;
+            info!(
+                items = r.results.len(),
+                elapsed_ms = t0.elapsed().as_millis(),
+                "computed git-mq batch impact via Bazel query"
+            );
+            r
+        }
+    };
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(())
+}
+
+fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
+    let IndexSkr1Args {
+        workspace_path,
+        bazel_path,
+        query,
+        output,
+        cache_dir,
+        branch,
+        flags_hash,
+        with_declared_overlay,
+        no_query_meta,
+        bazel_args,
+        format,
+        compress,
+    } = args;
+    let t0 = Instant::now();
+    let rev = observe_git_revision_state(&workspace_path, None, None);
+    let baseline_sha = if rev.workspace_clean {
+        rev.checkout_head_sha.unwrap_or_else(|| "HEAD".to_string())
+    } else {
+        tracing::warn!(
+            workspace = %workspace_path.display(),
+            "workspace has uncommitted edits during index-skr1; refusing clean HEAD SHA attribution"
+        );
+        String::new()
+    };
+    // Derive deterministic fingerprint from config-affecting `--bazel-arg` flags
+    // when `--flags-hash` was left at `"default"`.
+    let effective_flags_hash = index_flags_fingerprint(&flags_hash, &bazel_args);
+    // Include transitive external action intermediaries (`deps(query)`) so
+    // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
+    let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
+        query.clone()
+    } else {
+        format!("deps({query})")
+    };
+    // When `--with-declared-overlay` is NOT separating pruned vs declared inputs, pass
+    // `--include_pruned_inputs` on the single `aquery` pass so `FEAT_DECLARED_OVERLAY`
+    // is guaranteed at zero extra Bazel cost (unblocking stale-drift widening).
+    let mut aquery_idx = query_action_index(
+        &bazel_path,
+        &workspace_path,
+        &aquery_expr,
+        !with_declared_overlay,
+        &bazel_args,
+        &baseline_sha,
+        &effective_flags_hash,
+    )?;
+    if with_declared_overlay {
+        let declared = query_action_index(
+            &bazel_path,
+            &workspace_path,
+            &aquery_expr,
+            true,
+            &bazel_args,
+            &baseline_sha,
+            &effective_flags_hash,
+        )?;
+        aquery_idx.attach_declared_overlay(&declared);
+    }
+    let query_graph = if no_query_meta {
+        None
+    } else {
+        let q_expr = if query.contains("//...") && !query.contains("//...:*") {
+            query.replace("//...", "//...:*")
+        } else {
+            query.clone()
+        };
+        let query_flags: Vec<String> = bazel_args
+            .iter()
+            .filter(|f| {
+                f.starts_with("--lockfile_mode")
+                    || f.starts_with("--repo_env")
+                    || f.starts_with("--override_module")
+                    || f.starts_with("--enable_bzlmod")
+                    || f.starts_with("--noenable_bzlmod")
+                    || f.starts_with("--incompatible_")
+                    || f.starts_with("--noincompatible_")
+            })
+            .cloned()
+            .collect();
+        let qopts = BazelQueryOptions {
+            bazel_bin: bazel_path.clone(),
+            workspace_path: workspace_path.clone(),
+            query_expression: q_expr,
+            mode: QueryMode::Query,
+            command_flags: query_flags,
+            ..Default::default()
+        };
+        Some(query_build_graph(&qopts)?)
+    };
+    let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+    if is_workspace_complete_query(&query) {
+        skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
+    }
+    if matches!(format, IndexFormatArg::Skr1) {
+        tracing::warn!("--format skr1 is retired; writing TGR1 v1 index instead");
+    }
+    let tgr1 = Tgr1Index::from_skr1(&skr1);
+    if let Some(ref out_path) = output {
+        write_tgr1_atomic(&tgr1, out_path, compress)?;
+        println!("{}", out_path.display());
+    }
+    if let Some(ref dir) = cache_dir {
+        let published = publish_baseline_tgr1(dir, &branch, &tgr1, compress)?;
+        println!("{}", published.display());
+    }
+    if output.is_none() && cache_dir.is_none() {
+        let default_cache = cli_diff::discover_mq_cache_dir(&workspace_path)
+            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
+        let published =
+            publish_baseline_tgr1(&default_cache, &branch, &tgr1, compress)?;
+        println!("{}", published.display());
+    }
+    info!(
+        targets = tgr1.targets().len(),
+        rdeps_edges = tgr1.target_rdeps().edges.len(),
+        files = tgr1.file_paths().len(),
+        ext_repos = tgr1.ext_repo_names().len(),
+        elapsed_ms = t0.elapsed().as_millis(),
+        "indexed TGR1 collapsed target baseline"
+    );
+    Ok(())
+}
+
+fn run_cache_key(args: CacheKeyArgs) -> Result<()> {
+    let CacheKeyArgs {
+        kind,
+        platform,
+        git_ref,
+        gha,
+    } = args;
+    let ver = env!("CARGO_PKG_VERSION");
+    let resolved_ref = match git_ref {
+        Some(r) => r,
+        None if gha => std::env::var("GITHUB_SHA")
+            .context("--gha requires --ref or GITHUB_SHA")?,
+        None => "head".to_string(),
+    };
+    let slug: String = platform
+        .trim_start_matches("//")
+        .trim_start_matches(':')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let (prefix, schema) = match kind {
+        CacheKeyKind::Snapshot => ("snap", "bdlt4"),
+        CacheKeyKind::Stat => ("stat", "bdlc3"),
+    };
+    println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
+    Ok(())
+}
+
+fn run_inspect(args: InspectArgs) -> Result<()> {
+    let InspectArgs {
+        snapshot,
+        explain_file,
+        explain_target,
+    } = args;
+    if let Ok(rev) = ReverseIndex::read_from_path(&snapshot) {
+        let t = &rev.index;
+        let fmt_label = match rev.source_format {
+            IndexWireFormat::Tgr1 => "TGR1 v1",
+            IndexWireFormat::Skr1 => "SKR1 v2 -> TGR1 v1",
+        };
+        println!("Reverse Index: {} ({fmt_label})", snapshot.display());
+        println!("Baseline SHA:  {}", t.baseline_sha());
+        println!("Flags hash:    {}", t.flags_hash());
+        println!("Features:      0x{:02x}", t.feature_flags());
+        println!("Packages:      {}", t.packages().len());
+        println!("Targets:       {}", t.targets().len());
+        println!("Target edges:  {}", t.target_rdeps().edges.len());
+        println!("Pruned edges:  {}", t.pruned_rdeps().edges.len());
+        println!("Files:         {}", t.file_paths().len());
+        println!("FileDeps:      {}", t.file_dep_paths().len());
+        println!("DirDeps:       {}", t.dir_paths().len());
+        println!("ExtRepos:      {}", t.ext_repo_names().len());
+        if let (Some(f), Some(tgt)) = (explain_file.as_deref(), explain_target.as_deref()) {
+            match t.explain_path(f, tgt) {
+                Some(chain) => println!("Explain:       {}", chain.join(" -> ")),
+                None => println!("Explain:       no collapsed path from `{f}` to `{tgt}`"),
+            }
+        }
+    } else {
+        let snap = Snapshot::read_from_path(&snapshot)?;
+        let rules = snap
+            .entries
+            .iter()
+            .filter(|e| e.kind == TargetKind::Rule)
+            .count();
+        println!("Snapshot: {}", snapshot.display());
+        println!("Total targets: {}", snap.entries.len());
+        println!("Rule targets:  {rules}");
+    }
+    Ok(())
+}
+
 fn upload_snapshot_to_url(path: &std::path::Path, url: &str) -> Result<()> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-fsSL", "-T"]).arg(path);

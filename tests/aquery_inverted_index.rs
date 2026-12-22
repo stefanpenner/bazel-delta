@@ -22,10 +22,10 @@ use std::process::Command;
 use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 
-use bazel_delta::aquery::{
-    FallbackReason, FastPathPolicy, FastPathResult, FileChange, FileChangeKind,
-    query_action_index,
-};
+use bazel_delta::aquery::{FileChange, FileChangeKind, query_action_index};
+use bazel_delta::skr1::{Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, evaluate_diff_tgr1};
+use bazel_delta::tcb::{CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, Skr1RawOutcome};
+use bazel_delta::tgr1::{Tgr1EvalRequest, Tgr1Index};
 
 fn write_file(dir: &Path, rel: &str, contents: &str) {
     let p = dir.join(rel);
@@ -197,150 +197,126 @@ cc_test(
         "expected Bazel 9 --noinclude_pruned_inputs to prune lib/big_table.h from //app:add_test, got {post_big_table:?}"
     );
 
-    // Attach declared overlay for Stale-Drift Widening.
+    // Attach declared overlay and compile to TGR1 for Stale-Drift Widening.
     m0_pruned.attach_declared_overlay(&m0_declared);
-    let policy = FastPathPolicy::default();
+    let tgr1 = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&m0_pruned, None));
+    let eval_labels = |base: &str, drift: &[FileChange], pr: &[FileChange]| -> BTreeSet<String> {
+        let dc: Vec<CanonicalChange> = drift
+            .iter()
+            .map(|c| CanonicalChange {
+                kind: match c.kind {
+                    FileChangeKind::Added => ChangeKind::Added,
+                    FileChangeKind::Deleted => ChangeKind::Deleted,
+                    FileChangeKind::TypeChanged => ChangeKind::TypeChanged,
+                    _ => ChangeKind::Modified,
+                },
+                path: CanonicalPath::parse(&c.path).unwrap(),
+            })
+            .collect();
+        let pc: Vec<CanonicalChange> = pr
+            .iter()
+            .map(|c| CanonicalChange {
+                kind: match c.kind {
+                    FileChangeKind::Added => ChangeKind::Added,
+                    FileChangeKind::Deleted => ChangeKind::Deleted,
+                    FileChangeKind::TypeChanged => ChangeKind::TypeChanged,
+                    _ => ChangeKind::Modified,
+                },
+                path: CanonicalPath::parse(&c.path).unwrap(),
+            })
+            .collect();
+        match tgr1.eval_raw(&Tgr1EvalRequest {
+            base_sha: base,
+            pr_flags_hash: "plat=host",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&dc),
+            pr_changes: &pc,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        }) {
+            Skr1RawOutcome::Resolved { raw_target_ids, .. } => raw_target_ids
+                .into_iter()
+                .map(|id| tgr1.targets()[id as usize].label.clone())
+                .collect(),
+            other => panic!("expected TGR1 Resolved, got {other:?}"),
+        }
+    };
 
     // Fresh M0 fast path: editing lib/fast_math.h hits ONLY //app:add_test.
-    match m0_pruned.evaluate_pr(
-        "M0",
-        "plat=host",
-        &[],
-        &[change(FileChangeKind::Modified, "lib/fast_math.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath {
-            targets,
-            widened_actions,
-        } => {
-            assert_eq!(widened_actions, 0);
-            assert!(targets.contains("//app:add_test"));
-            assert!(!targets.contains("//app:table_test"));
-        }
-        other => panic!("expected fresh FastPath, got {other:?}"),
-    }
+    let fresh = eval_labels("M0", &[], &[change(FileChangeKind::Modified, "lib/fast_math.h")]);
+    assert!(fresh.contains("//app:add_test"));
+    assert!(!fresh.contains("//app:table_test"));
 
-    // ------------------------------------------------------------------
-    // 3. Stale-Drift Widening (DIRECT `#include` added in M0..M1):
-    //    Suppose M1 edits `app/add_test.cc` to `#include "lib/big_table.h"`,
-    //    WITHOUT updating M0.bdla. A PR on M1 editing `lib/big_table.h` MUST
-    //    still hit the 0-ms fast path and catch BOTH add_test AND table_test,
-    //    while editing `lib/fast_math.h` STILL prunes table_test!
-    // ------------------------------------------------------------------
-    match m0_pruned.evaluate_pr(
+    // Stale-Drift Widening (direct `#include` added in M0..M1):
+    let direct = eval_labels(
         "M1",
-        "plat=host",
         &[change(FileChangeKind::Modified, "app/add_test.cc")],
         &[change(FileChangeKind::Modified, "lib/big_table.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath {
-            targets,
-            widened_actions,
-        } => {
-            assert!(widened_actions >= 1, "expected A_add_c to be widened");
-            assert!(
-                targets.contains("//app:add_test") && targets.contains("//app:table_test"),
-                "widened fast path must catch both tests on big_table.h: {targets:?}"
-            );
-        }
-        other => panic!("expected widened FastPath on direct drift, got {other:?}"),
-    }
-
+    );
+    assert!(
+        direct.contains("//app:add_test") && direct.contains("//app:table_test"),
+        "widened TGR1 fast path must catch both tests on big_table.h: {direct:?}"
+    );
     // Same drift, PR edits `lib/fast_math.h`: untouched `table_test` stays pruned!
-    match m0_pruned.evaluate_pr(
+    let pruned_still = eval_labels(
         "M1",
-        "plat=host",
         &[change(FileChangeKind::Modified, "app/add_test.cc")],
         &[change(FileChangeKind::Modified, "lib/fast_math.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath { targets, .. } => {
-            assert!(targets.contains("//app:add_test"));
-            assert!(
-                !targets.contains("//app:table_test"),
-                "untouched table_test must remain pruned under direct drift: {targets:?}"
-            );
-        }
-        other => panic!("expected widened FastPath, got {other:?}"),
-    }
+    );
+    assert!(pruned_still.contains("//app:add_test"));
+    assert!(
+        !pruned_still.contains("//app:table_test"),
+        "untouched table_test must remain pruned under direct drift: {pruned_still:?}"
+    );
 
-    // ------------------------------------------------------------------
-    // 4. Stale-Drift Widening (TRANSITIVE `#include` added inside `fast_math.h`!):
-    //    M1 modifies `lib/fast_math.h` to `#include "lib/big_table.h"`.
-    //    PR on M1 modifies `lib/big_table.h`. Widening MUST catch `//app:add_test`!
-    // ------------------------------------------------------------------
-    match m0_pruned.evaluate_pr(
+    // Stale-Drift Widening (transitive `#include` added inside `fast_math.h`):
+    let trans = eval_labels(
         "M1_trans",
-        "plat=host",
         &[change(FileChangeKind::Modified, "lib/fast_math.h")],
         &[change(FileChangeKind::Modified, "lib/big_table.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath {
-            targets,
-            widened_actions,
-        } => {
-            assert!(widened_actions >= 1);
-            assert!(
-                targets.contains("//app:add_test") && targets.contains("//app:table_test"),
-                "transitive header drift widening must catch add_test: {targets:?}"
-            );
-        }
-        other => panic!("expected widened FastPath on transitive drift, got {other:?}"),
-    }
+    );
+    assert!(
+        trans.contains("//app:add_test") && trans.contains("//app:table_test"),
+        "transitive header drift widening must catch add_test: {trans:?}"
+    );
 
-    // ------------------------------------------------------------------
-    // 5. Real Scoped Incremental Patch (git-mq style):
-    //    Actually edit `app/add_test.cc` to `#include "lib/big_table.h"`,
-    //    run `bazel test //app:add_test` + scoped `aquery //app:add_test`,
-    //    and patch `m0_pruned -> M1` in place!
-    // ------------------------------------------------------------------
+    // Real rebuild at M1 after actually adding `#include "lib/big_table.h"` to `add_test.cc`:
     write_file(
         ws,
         "app/add_test.cc",
         "#include \"lib/fast_math.h\"\n#include \"lib/big_table.h\"\nint main() { return fast_add(1, table_val()) == 43 ? 0 : 1; }\n",
     );
     run_bazel(ws, &["test", "--noshow_progress", "//app:add_test"]);
-
-    let scoped =
-        query_action_index("bazel", ws, "//app:add_test", false, &[], "M1", "plat=host").unwrap();
-    m0_pruned.patch_from_scoped(&scoped, "M1");
-
-    // Now on fresh M1 (0 widening!), editing `lib/big_table.h` catches BOTH tests,
-    // while editing `lib/fast_math.h` STILL hits ONLY `//app:add_test`!
-    match m0_pruned.evaluate_pr(
-        "M1",
-        "plat=host",
-        &[],
-        &[change(FileChangeKind::Modified, "lib/big_table.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath {
-            targets,
-            widened_actions,
-        } => {
-            assert_eq!(widened_actions, 0);
-            assert!(
-                targets.contains("//app:add_test") && targets.contains("//app:table_test"),
-                "patched M1 index must include add_test for big_table.h: {targets:?}"
-            );
-        }
-        other => panic!("expected fresh patched FastPath, got {other:?}"),
-    }
-    match m0_pruned.evaluate_pr(
-        "M1",
-        "plat=host",
-        &[],
-        &[change(FileChangeKind::Modified, "lib/fast_math.h")],
-        &policy,
-    ) {
-        FastPathResult::FastPath { targets, .. } => {
-            assert!(targets.contains("//app:add_test"));
-            assert!(!targets.contains("//app:table_test"));
-        }
-        other => panic!("expected fresh patched FastPath, got {other:?}"),
-    }
+    let m1_pruned =
+        query_action_index("bazel", ws, "//...", false, &[], "M1", "plat=host").unwrap();
+    let tgr1_m1 = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&m1_pruned, None));
+    let m1_big = match tgr1_m1.eval_raw(&Tgr1EvalRequest {
+        base_sha: "M1",
+        pr_flags_hash: "plat=host",
+        require_flags_match: true,
+        allow_stale_drift_widening: true,
+        drift: DriftInput::Available(&[]),
+        pr_changes: &[CanonicalChange {
+            kind: ChangeKind::Modified,
+            path: CanonicalPath::parse("lib/big_table.h").unwrap(),
+        }],
+        lock: &LockChange::Unchanged,
+        extra_full_globs: &[],
+        include_suites: &[],
+        needs_exact_patterns: false,
+        base_sha_mq_mode: false,
+    }) {
+        Skr1RawOutcome::Resolved { raw_target_ids, .. } => raw_target_ids
+            .into_iter()
+            .map(|id| tgr1_m1.targets()[id as usize].label.clone())
+            .collect::<BTreeSet<_>>(),
+        other => panic!("expected fresh M1 TGR1 Resolved, got {other:?}"),
+    };
+    assert!(m1_big.contains("//app:add_test") && m1_big.contains("//app:table_test"));
 }
 
 /// Real Bazel 9 non-spawn actions (`TemplateExpand`, `FileWrite`, `Symlink`),
@@ -536,130 +512,93 @@ nocache_rule(name = "task", src = "input.txt")
     let nc_targets = idx.query_impacted(&["nc/input.txt"], &empty).1;
     assert_eq!(nc_targets, BTreeSet::from(["//nc:task".to_string()]));
 
+    // Compile to TGR1 and verify docs, structural drift, flags mismatch, and widening guards.
+    let mut skr1_g = Skr1Index::from_action_index(&idx, None);
+    skr1_g.feature_flags |=
+        bazel_delta::skr1::FEAT_TARGET_META | bazel_delta::skr1::FEAT_WORKSPACE_COMPLETE;
+    let tgr1_g = Tgr1Index::from_skr1(&skr1_g);
+    let opts = Skr1EvalOptions::default();
+
     // Docs / non-build file: 0 targets!
-    let policy = FastPathPolicy::default();
-    assert_eq!(
-        idx.evaluate_pr(
+    assert!(matches!(
+        evaluate_diff_tgr1(
+            &tgr1_g,
             "M0",
             "plat=host",
             &[],
             &[change(FileChangeKind::Modified, "README.md")],
-            &policy
+            &[],
+            &opts
         ),
-        FastPathResult::FastPath {
-            targets: BTreeSet::new(),
-            widened_actions: 0
-        }
-    );
+        Skr1EvalOutcome::Resolved {
+            targets,
+            wildcards,
+            full_rebuild: false,
+            ..
+        } if targets.is_empty() && wildcards.is_empty()
+    ));
 
-    // Guard 1: Structural file in PR (BUILD.bazel / .bzl / MODULE.bazel / .bazelrc)
-    for sf in [
-        "gen/BUILD.bazel",
-        "rules/defs.bzl",
-        "MODULE.bazel",
-        ".bazelrc",
-    ] {
-        assert_eq!(
-            idx.evaluate_pr(
+    // Guard 1: Root-global file in PR -> full_rebuild!
+    for sf in ["MODULE.bazel", ".bazelrc"] {
+        assert!(matches!(
+            evaluate_diff_tgr1(
+                &tgr1_g,
                 "M0",
                 "plat=host",
                 &[],
                 &[change(FileChangeKind::Modified, sf)],
-                &policy
+                &[],
+                &opts
             ),
-            FastPathResult::Fallback(FallbackReason::StructuralFileInPr(sf.to_string()))
-        );
+            Skr1EvalOutcome::Resolved { full_rebuild: true, .. }
+        ));
     }
 
-    // Guard 2: Structural file in drift (M0..M1)
-    assert_eq!(
-        idx.evaluate_pr(
+    // Guard 2: Structural file in drift (M0..M1) -> Fallback!
+    assert!(matches!(
+        evaluate_diff_tgr1(
+            &tgr1_g,
             "M1",
             "plat=host",
             &[change(FileChangeKind::Modified, "gen/BUILD.bazel")],
             &[change(FileChangeKind::Modified, "sym/raw.txt")],
-            &policy
-        ),
-        FastPathResult::Fallback(FallbackReason::StructuralFileInDrift(
-            "gen/BUILD.bazel".to_string()
-        ))
-    );
-
-    // Guard 3: Added file inside a Bazel package (glob / header shadowing) -> Fallback!
-    assert_eq!(
-        idx.evaluate_pr(
-            "M0",
-            "plat=host",
             &[],
-            &[change(FileChangeKind::Added, "gen/shadow.h")],
-            &policy
+            &opts
         ),
-        FastPathResult::Fallback(FallbackReason::NonModifyInPr(
-            FileChangeKind::Added,
-            "gen/shadow.h".to_string()
-        ))
-    );
+        Skr1EvalOutcome::Fallback(_)
+    ));
 
-    // Guard 3b: Non-package Added file (`docs/rfc.md`) allowed ONLY when exemption enabled.
-    let relaxed = FastPathPolicy {
-        allow_non_package_add_delete: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        idx.evaluate_pr(
-            "M0",
-            "plat=host",
-            &[],
-            &[change(FileChangeKind::Added, "docs/rfc.md")],
-            &relaxed
-        ),
-        FastPathResult::FastPath {
-            targets: BTreeSet::new(),
-            widened_actions: 0
-        }
-    );
-    // Still falls back if added inside known package `gen/` even with relaxed policy!
-    assert_eq!(
-        idx.evaluate_pr(
-            "M0",
-            "plat=host",
-            &[],
-            &[change(FileChangeKind::Added, "gen/new_file.tpl")],
-            &relaxed
-        ),
-        FastPathResult::Fallback(FallbackReason::NonModifyInPr(
-            FileChangeKind::Added,
-            "gen/new_file.tpl".to_string()
-        ))
-    );
-
-    // Guard 4: Flag / platform mismatch -> Fallback!
-    assert_eq!(
-        idx.evaluate_pr(
+    // Guard 3: Flag / platform mismatch -> Fallback!
+    assert!(matches!(
+        evaluate_diff_tgr1(
+            &tgr1_g,
             "M0",
             "plat=linux_x86_64",
             &[],
             &[change(FileChangeKind::Modified, "sym/raw.txt")],
-            &policy
+            &[],
+            &opts
         ),
-        FastPathResult::Fallback(FallbackReason::FlagsMismatch)
-    );
+        Skr1EvalOutcome::Fallback(_)
+    ));
 
-    // Guard 5: Stale index with widening disabled -> Fallback!
-    let no_widen = FastPathPolicy {
+    // Guard 4: Stale index with widening disabled -> Fallback!
+    let no_widen = Skr1EvalOptions {
         allow_stale_drift_widening: false,
         ..Default::default()
     };
-    assert_eq!(
-        idx.evaluate_pr(
+    assert!(matches!(
+        evaluate_diff_tgr1(
+            &tgr1_g,
             "M1",
             "plat=host",
             &[change(FileChangeKind::Modified, "README.md")],
             &[change(FileChangeKind::Modified, "sym/raw.txt")],
+            &[],
             &no_widen
         ),
-        FastPathResult::Fallback(FallbackReason::StaleIndexWithoutWidening)
-    );
+        Skr1EvalOutcome::Fallback(_)
+    ));
 }
 
 /// Real end-to-end CLI test for `bazel-delta index-skr1` -> `baselines/latest/.../rdeps.skr1`
@@ -990,18 +929,23 @@ genrule(
             .is_empty()
     );
 
-    // Switching flags to `--define=mode=alt` MUST trigger FlagsMismatch fallback!
-    let policy = FastPathPolicy::default();
-    assert_eq!(
-        idx_default.evaluate_pr(
+    // Switching flags to `--define=mode=alt` MUST trigger flags-hash Fallback in TGR1!
+    let mut skr1_def = Skr1Index::from_action_index(&idx_default, None);
+    skr1_def.feature_flags |=
+        bazel_delta::skr1::FEAT_TARGET_META | bazel_delta::skr1::FEAT_WORKSPACE_COMPLETE;
+    let tgr1_def = Tgr1Index::from_skr1(&skr1_def);
+    assert!(matches!(
+        evaluate_diff_tgr1(
+            &tgr1_def,
             "M0",
             "define:mode=alt",
             &[],
             &[change(FileChangeKind::Modified, "pkg/alt.txt")],
-            &policy
+            &[],
+            &Skr1EvalOptions::default(),
         ),
-        FastPathResult::Fallback(FallbackReason::FlagsMismatch)
-    );
+        Skr1EvalOutcome::Fallback(_)
+    ));
 
     // Indexing under `--define=mode=alt` sees `alt.txt` and NOT `default.txt`.
     let idx_alt = query_action_index(
@@ -1851,7 +1795,7 @@ genrule(
 
     let out_dir = TempDir::new().unwrap();
     let bin = env!("CARGO_BIN_EXE_bazel-delta");
-    for (fmt_arg, expected_fmt) in [("tgr1", "TGR1"), ("skr1", "SKR1")] {
+    for (fmt_arg, expected_fmt) in [("tgr1", "TGR1"), ("skr1", "TGR1")] {
         let idx_path = out_dir.path().join(format!("rdeps.{fmt_arg}"));
         let idx_out = Command::new(bin)
             .args([
@@ -1880,7 +1824,7 @@ genrule(
         assert_eq!(
             idx.format_name(),
             expected_fmt,
-            "index-skr1 --format {fmt_arg} must actually emit {expected_fmt} magic"
+            "index-skr1 --format {fmt_arg} must emit {expected_fmt} magic (retired skr1 writes TGR1)"
         );
         let cfg = bazel_delta::mq_impact::MqImpactConfig {
             universe: vec!["//...".into(), "//lib:verify_matrix".into()],

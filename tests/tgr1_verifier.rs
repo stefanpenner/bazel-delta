@@ -15,7 +15,7 @@ use bazel_delta::tcb::{CanonicalChange, CanonicalPath, ChangeKind, DriftInput, L
 use bazel_delta::tgr1::{
     TGR1_FEAT_DECLARED_EXTRA, TGR1_FEAT_FILE_DEPS, TGR1_FEAT_INCLUDE_ROOTS,
     TGR1_FEAT_LISTING_DEPS, TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE,
-    TGR1_TARGET_DISCOVERS_INPUTS, TGR1_TARGET_IS_MQ_BARRIER, Tgr1EvalRequest, Tgr1Index,
+    TGR1_TARGET_DISCOVERS_INPUTS, TGR1_TARGET_IS_MQ_BARRIER, Tgr1EvalRequest, Tgr1Index, Tgr1IndexRaw,
     Tgr1Target,
 };
 
@@ -50,7 +50,7 @@ fn tgr1_static_isolation_lock() {
 
 #[test]
 fn p0_1_pruned_generated_header_reaches_dirty_consumer_via_pruned_rdeps() {
-    let mut idx = Tgr1Index {
+    let idx = Tgr1Index::admit(Tgr1IndexRaw {
         feature_flags: TGR1_FEAT_DECLARED_EXTRA
             | TGR1_FEAT_FILE_DEPS
             | TGR1_FEAT_LISTING_DEPS
@@ -82,14 +82,14 @@ fn p0_1_pruned_generated_header_reaches_dirty_consumer_via_pruned_rdeps() {
         file_paths: vec!["app/a.cc".into(), "proto/a.proto".into()],
         file_targets: Csr::from_adj(&[vec![1], vec![0]]),
         ..Default::default()
-    };
-    idx.rebuild_derived();
+    })
+    .expect("valid TGR1");
 
     let raw = idx.to_bytes();
     let decoded = Tgr1Index::from_bytes(&raw).expect("roundtrip TGR1");
     let zst = zstd::encode_all(&raw[..], 3).unwrap();
     let decoded_zst = Tgr1Index::from_bytes(&zst).expect("roundtrip TGR1 zstd");
-    assert_eq!(decoded.targets, decoded_zst.targets);
+    assert_eq!(decoded.targets(), decoded_zst.targets());
 
     let pr = [CanonicalChange {
         kind: ChangeKind::Modified,
@@ -135,8 +135,24 @@ fn p0_1_pruned_generated_header_reaches_dirty_consumer_via_pruned_rdeps() {
     }
 
     // Without FEAT_DECLARED_EXTRA, stale drift hitting DISCOVERS_INPUTS MUST Fallback!
-    let mut no_extra = decoded.clone();
-    no_extra.feature_flags &= !TGR1_FEAT_DECLARED_EXTRA;
+    let no_extra = Tgr1Index::admit(Tgr1IndexRaw {
+        feature_flags: TGR1_FEAT_FILE_DEPS
+            | TGR1_FEAT_LISTING_DEPS
+            | TGR1_FEAT_INCLUDE_ROOTS
+            | TGR1_FEAT_TARGET_META
+            | TGR1_FEAT_WORKSPACE_COMPLETE,
+        baseline_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        flags_hash: "linux".into(),
+        packages: vec!["app".into(), "proto".into()],
+        targets: decoded.targets().to_vec(),
+        suite_members: decoded.suite_members().clone(),
+        target_rdeps: decoded.target_rdeps().clone(),
+        pruned_rdeps: decoded.pruned_rdeps().clone(),
+        file_paths: decoded.file_paths().to_vec(),
+        file_targets: decoded.file_targets().clone(),
+        ..Default::default()
+    })
+    .expect("valid TGR1 without declared extra");
     assert!(matches!(no_extra.eval_raw(&req_stale), Skr1RawOutcome::Fallback(_)));
 }
 
@@ -196,7 +212,7 @@ fn p0_3_external_contraction_preserves_source_seeds_and_cross_external_chains() 
     skr1.rebuild_lookups();
 
     let tgr1 = Tgr1Index::from_skr1(&skr1);
-    assert_eq!(tgr1.targets.len(), 2, "external @@ext//:mid must be contracted out");
+    assert_eq!(tgr1.targets().len(), 2, "external @@ext//:mid must be contracted out");
 
     let chain_x = tgr1
         .explain_path("p/x.txt", "//app:test")
@@ -211,7 +227,7 @@ fn p0_3_external_contraction_preserves_source_seeds_and_cross_external_chains() 
 
 #[test]
 fn added_file_in_subpackage_stops_dir_listing_at_subpackage_boundary_but_keeps_cpp_include_roots() {
-    let mut idx = Tgr1Index {
+    let idx = Tgr1Index::admit(Tgr1IndexRaw {
         feature_flags: TGR1_FEAT_FILE_DEPS
             | TGR1_FEAT_LISTING_DEPS
             | TGR1_FEAT_INCLUDE_ROOTS
@@ -252,8 +268,8 @@ fn added_file_in_subpackage_stops_dir_listing_at_subpackage_boundary_but_keeps_c
         dir_include_targets: Csr::from_adj(&[vec![1], vec![]]),
         dir_tree_targets: Csr::from_adj(&[vec![], vec![]]),
         ..Default::default()
-    };
-    idx.rebuild_derived();
+    })
+    .expect("valid TGR1");
 
     let add_rs = [CanonicalChange {
         kind: ChangeKind::Added,
@@ -283,4 +299,42 @@ fn added_file_in_subpackage_stops_dir_listing_at_subpackage_boundary_but_keeps_c
         }
         other => panic!("expected Resolved, got {other:?}"),
     }
+}
+
+#[test]
+fn tgr1_admit_rejects_unsorted_keys_reserved_bits_and_bad_csrs() {
+    let base_valid = || Tgr1IndexRaw {
+        feature_flags: TGR1_FEAT_TARGET_META | TGR1_FEAT_WORKSPACE_COMPLETE,
+        baseline_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        flags_hash: "linux".into(),
+        packages: vec!["a".into(), "b".into()],
+        targets: vec![Tgr1Target {
+            label: "//a:t".into(),
+            pkg_id: 0,
+            rule_class: "rust_test".into(),
+            flags: 0,
+            tags: vec![],
+        }],
+        suite_members: Csr::empty(1),
+        target_rdeps: Csr::empty(1),
+        pruned_rdeps: Csr::empty(1),
+        ..Default::default()
+    };
+    assert!(Tgr1Index::admit(base_valid()).is_ok());
+
+    let mut bad_feat = base_valid();
+    bad_feat.feature_flags |= 1 << 30;
+    assert!(Tgr1Index::admit(bad_feat).is_err(), "reserved feature bits must fail admission");
+
+    let mut bad_order = base_valid();
+    bad_order.packages = vec!["b".into(), "a".into()];
+    assert!(Tgr1Index::admit(bad_order).is_err(), "unsorted packages must fail admission");
+
+    let mut bad_pkg = base_valid();
+    bad_pkg.targets[0].pkg_id = 99;
+    assert!(Tgr1Index::admit(bad_pkg).is_err(), "out-of-bounds pkg_id must fail admission");
+
+    let mut bad_csr = base_valid();
+    bad_csr.target_rdeps = Csr { offsets: vec![0, 1], edges: vec![42] };
+    assert!(Tgr1Index::admit(bad_csr).is_err(), "out-of-bounds CSR edge must fail admission");
 }

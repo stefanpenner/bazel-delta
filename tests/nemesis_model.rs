@@ -201,7 +201,7 @@ fn n01_n02_tgr1_cross_package_glob_forwarding_and_barrier() {
     let s_labels: BTreeSet<String> = match s_out {
         Skr1RawOutcome::Resolved { raw_target_ids, .. } => raw_target_ids
             .into_iter()
-            .map(|id| skr1_rev.index.targets[id as usize].label.clone())
+            .map(|id| skr1_rev.index.targets()[id as usize].label.clone())
             .collect(),
         other => panic!("N01 SKR1->TGR1 unexpected: {other:?}"),
     };
@@ -225,7 +225,7 @@ fn n01_n02_tgr1_cross_package_glob_forwarding_and_barrier() {
     let t_labels: BTreeSet<String> = match t_out {
         Skr1RawOutcome::Resolved { raw_target_ids, .. } => raw_target_ids
             .into_iter()
-            .map(|id| tgr1_dec.targets[id as usize].label.clone())
+            .map(|id| tgr1_dec.targets()[id as usize].label.clone())
             .collect(),
         other => panic!("N01 TGR1 unexpected: {other:?}"),
     };
@@ -331,9 +331,9 @@ fn n14_n15_pruned_tree_artifact_and_partial_overlay_contraction() {
             Skr1RawOutcome::Resolved { raw_target_ids: st, .. },
             Skr1RawOutcome::Resolved { raw_target_ids: tt, .. },
         ) => {
-            assert!(st.iter().any(|&i| skr1_full_rev.index.targets[i as usize].label == "//p:cc_a"));
+            assert!(st.iter().any(|&i| skr1_full_rev.index.targets()[i as usize].label == "//p:cc_a"));
             assert!(
-                tt.iter().any(|&i| tgr1_full.targets[i as usize].label == "//p:cc_a"),
+                tt.iter().any(|&i| tgr1_full.targets()[i as usize].label == "//p:cc_a"),
                 "N15: TGR1 dropped pruned TreeArtifact consumer //p:cc_a!"
             );
         }
@@ -997,20 +997,20 @@ fn nemesis_structured_binary_corruption_all_formats() {
     assert!(Tgr1Index::from_bytes(&t_trail).is_err(), "TGR1 must reject trailing bytes even with valid CRC");
 
     // Reserved feature & target bits
-    let mut t_bad_feat = tgr1.clone();
+    let mut t_bad_feat = tgr1.to_raw();
     t_bad_feat.feature_flags |= 1 << 29;
     assert!(Tgr1Index::from_bytes(&t_bad_feat.to_bytes()).is_err());
-    let mut t_bad_tflag = tgr1.clone();
+    let mut t_bad_tflag = tgr1.to_raw();
     t_bad_tflag.targets[0].flags |= 1 << 30;
     assert!(Tgr1Index::from_bytes(&t_bad_tflag.to_bytes()).is_err());
 
     // Unsorted packages
-    let mut t_unsorted = tgr1.clone();
+    let mut t_unsorted = tgr1.to_raw();
     t_unsorted.packages = vec!["z".into(), "a".into()];
     assert!(Tgr1Index::from_bytes(&t_unsorted.to_bytes()).is_err());
 
     // OOB CSR in TGR1
-    let mut t_oob = tgr1.clone();
+    let mut t_oob = tgr1.to_raw();
     t_oob.target_rdeps = Csr { offsets: vec![0, 1], edges: vec![99] };
     assert!(Tgr1Index::from_bytes(&t_oob.to_bytes()).is_err());
 
@@ -1371,7 +1371,7 @@ fn run_model_history(
                         cov.record("skr1_resolved");
                         let mut concrete: BTreeSet<String> = raw_target_ids
                             .iter()
-                            .map(|&id| skr1_as_tgr1.targets[id as usize].label.clone())
+                            .map(|&id| skr1_as_tgr1.targets()[id as usize].label.clone())
                             .collect();
                         if *full_rebuild {
                             for p in bazel_delta::tcb::full_rebuild_patterns(&suites) {
@@ -1380,7 +1380,7 @@ fn run_model_history(
                         }
                         let barrier_hit = *full_rebuild
                             || raw_target_ids.iter().any(|&id| {
-                                (skr1_as_tgr1.targets[id as usize].flags & TGR1_TARGET_IS_MQ_BARRIER) != 0
+                                (skr1_as_tgr1.targets()[id as usize].flags & TGR1_TARGET_IS_MQ_BARRIER) != 0
                             });
                         if barrier_hit {
                             cov.record("barriers_hit");
@@ -1420,7 +1420,7 @@ fn run_model_history(
                         cov.record("tgr1_resolved");
                         let mut concrete: BTreeSet<String> = raw_target_ids
                             .iter()
-                            .map(|&id| tgr1.targets[id as usize].label.clone())
+                            .map(|&id| tgr1.targets()[id as usize].label.clone())
                             .collect();
                         if *full_rebuild {
                             for p in bazel_delta::tcb::full_rebuild_patterns(&suites) {
@@ -1429,7 +1429,7 @@ fn run_model_history(
                         }
                         let barrier_hit = *full_rebuild
                             || raw_target_ids.iter().any(|&id| {
-                                (tgr1.targets[id as usize].flags
+                                (tgr1.targets()[id as usize].flags
                                     & bazel_delta::tgr1::TGR1_TARGET_IS_MQ_BARRIER)
                                     != 0
                             });
@@ -2188,9 +2188,9 @@ fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob
         };
         s.rebuild_lookups();
         let tgr1 = Tgr1Index::from_skr1(&s);
-        assert_eq!(tgr1.targets.len(), 1);
+        assert_eq!(tgr1.targets().len(), 1);
         assert_ne!(
-            tgr1.targets[0].flags & TGR1_TARGET_DISCOVERS_INPUTS,
+            tgr1.targets()[0].flags & TGR1_TARGET_DISCOVERS_INPUTS,
             0,
             "B3: contracted main target must inherit TGR1_TARGET_DISCOVERS_INPUTS from eliminated external target"
         );
@@ -2390,29 +2390,6 @@ fn nemesis_r2_cyclic_depsets_external_discovers_nested_suites_mq_aquery_and_glob
             !base.actions[0].declared_extra_dep_set_ids.is_empty()
                 && !base.actions[1].declared_extra_dep_set_ids.is_empty(),
             "B7: attach_declared_overlay must attach to ALL actions sharing primary_output_path"
-        );
-
-        let mut scoped = InvertedActionIndex::default();
-        scoped.artifact_paths.insert(5, "p/tree_dir".into());
-        scoped.path_to_artifacts.insert("p/tree_dir".into(), vec![5]);
-        scoped.tree_artifact_prefixes.push(("p/tree_dir".into(), 5));
-        scoped.artifact_to_depsets.insert(5, vec![30]);
-        scoped.actions.push(IndexedAction {
-            target_label: "//p:tree_user".into(),
-            mnemonic: "Copy".into(),
-            action_key: "t".into(),
-            discovers_inputs: false,
-            is_no_cache: false,
-            primary_output_path: "bazel-out/t.out".into(),
-            input_dep_set_ids: vec![30],
-            declared_extra_dep_set_ids: vec![],
-            output_artifact_ids: vec![],
-        });
-        base.patch_from_scoped(&scoped, SHA_B);
-        let (_, hits) = base.query_impacted(&["p/tree_dir/sub/leaf.txt"], &Default::default());
-        assert!(
-            hits.contains("//p:tree_user"),
-            "B7: patch_from_scoped must preserve TreeArtifact prefixes from scoped index, got {hits:?}"
         );
     }
 
@@ -2879,8 +2856,8 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
         assert_eq!(skr1.targets.len(), 1);
         assert_eq!(skr1.targets[0].label, "//p:t");
         let tgr1 = Tgr1Index::from_skr1(&skr1);
-        assert_eq!(tgr1.targets.len(), 1);
-        assert_eq!(tgr1.targets[0].label, "//p:t");
+        assert_eq!(tgr1.targets().len(), 1);
+        assert_eq!(tgr1.targets()[0].label, "//p:t");
     }
 
     // R4 decoder hardening: empty `packages` with non-empty `targets` + unknown SKR1 target flags
@@ -2909,7 +2886,7 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
             "R4: SKR1 decoder must reject unknown reserved target flag bits"
         );
 
-        let mut empty_pkgs = Tgr1Index {
+        let empty_pkgs = bazel_delta::tgr1::Tgr1IndexRaw {
             feature_flags: TGR1_FEAT_TARGET_META | TGR1_FEAT_WORKSPACE_COMPLETE,
             baseline_sha: SHA_A.into(),
             flags_hash: "linux".into(),
@@ -2926,11 +2903,9 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
             pruned_rdeps: Csr::empty(1),
             ..Default::default()
         };
-        empty_pkgs.rebuild_derived();
-        let raw_tgr = empty_pkgs.to_bytes();
         assert!(
-            Tgr1Index::from_bytes(&raw_tgr).is_err(),
-            "R4: TGR1 decoder must reject non-empty targets when packages is empty"
+            Tgr1Index::admit(empty_pkgs).is_err(),
+            "TGR1 admission boundary must reject non-empty targets when packages is empty"
         );
     }
 }

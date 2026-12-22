@@ -65,54 +65,67 @@ pub struct Tgr1Target {
     pub tags: Vec<String>,
 }
 
-/// Pure, self-contained `TGR1` collapsed target reverse graph.
+/// Unvalidated `TGR1` tables prior to passing through `Tgr1Index::admit`.
 #[derive(Debug, Clone, Default)]
-pub struct Tgr1Index {
+pub struct Tgr1IndexRaw {
     pub feature_flags: u32,
     pub created_at_secs: u64,
     pub baseline_sha: String,
     pub flags_hash: String,
-
-    /// UTF-8 strictly sorted unique main-repo package paths (`""`, `"crates/foo"`, ...).
     pub packages: Vec<String>,
-    /// Main-repo targets (unique labels).
     pub targets: Vec<Tgr1Target>,
-    /// Direct `suite_tid -> [member_tids]` (includes nested suites & `$implicit_tests`, S4).
     pub suite_members: Csr,
-    /// Collapsed active reverse edges: `producer_tid -> [direct_consumer_tids]`.
     pub target_rdeps: Csr,
-    /// Collapsed pruned reverse edges: `producer_tid -> [discovering_consumer_tids]` (P0-1).
     pub pruned_rdeps: Csr,
-
-    /// UTF-8 sorted source files (discovered + FilesToBuild + symlinks) -> direct target IDs.
     pub file_paths: Vec<String>,
     pub file_targets: Csr,
-
-    /// UTF-8 sorted pruned source files (`declared \ discovered`) -> discovering target IDs.
     pub pruned_file_paths: Vec<String>,
     pub pruned_file_targets: Csr,
-
-    /// UTF-8 sorted `BUILD`/`.bzl` paths -> loading packages & targets.
     pub file_dep_paths: Vec<String>,
     pub file_dep_pkgs: Csr,
     pub file_dep_targets: Csr,
-
-    /// UTF-8 sorted canonical directories (no trailing `/`, root `""`) ->
-    /// `glob()` listing pkgs/targets, C++ include-root targets, and TreeArtifact targets.
     pub dir_paths: Vec<String>,
     pub dir_listing_pkgs: Csr,
     pub dir_listing_targets: Csr,
     pub dir_include_targets: Csr,
     pub dir_tree_targets: Csr,
-
-    /// UTF-8 sorted external repository names -> first retained main-repo target IDs.
     pub ext_repo_names: Vec<String>,
     pub ext_repo_targets: Csr,
+}
 
-    // Derived in-memory indices (computed on decode via `rebuild_derived`, never serialized — S3).
-    pub pkg_targets: Csr,
-    pub member_to_suites: Csr,
-    pub label_to_target: FxHashMap<String, u32>,
+/// Immutable, validated `TGR1` collapsed target reverse graph.
+///
+/// Construct exclusively via `Tgr1Index::admit` or `Tgr1Index::from_bytes` so structural
+/// invariants and derived reverse maps (`pkg_targets`, `member_to_suites`, `label_to_target`)
+/// cannot be corrupted post-admission.
+#[derive(Debug, Clone, Default)]
+pub struct Tgr1Index {
+    feature_flags: u32,
+    created_at_secs: u64,
+    baseline_sha: String,
+    flags_hash: String,
+    packages: Vec<String>,
+    targets: Vec<Tgr1Target>,
+    suite_members: Csr,
+    target_rdeps: Csr,
+    pruned_rdeps: Csr,
+    file_paths: Vec<String>,
+    file_targets: Csr,
+    pruned_file_paths: Vec<String>,
+    pruned_file_targets: Csr,
+    file_dep_paths: Vec<String>,
+    file_dep_pkgs: Csr,
+    file_dep_targets: Csr,
+    dir_paths: Vec<String>,
+    dir_listing_pkgs: Csr,
+    dir_listing_targets: Csr,
+    dir_include_targets: Csr,
+    dir_tree_targets: Csr,
+    ext_repo_names: Vec<String>,
+    ext_repo_targets: Csr,
+    pkg_targets: Csr,
+    member_to_suites: Csr,
+    label_to_target: FxHashMap<String, u32>,
 }
 
 /// Evaluation request for `Tgr1Index::eval_raw`.
@@ -133,8 +146,170 @@ pub struct Tgr1EvalRequest<'a> {
 }
 
 impl Tgr1Index {
+    /// Single admission boundary: validates feature/target flags, strict UTF-8 key ordering,
+    /// cross-table CSR bounds, and unique target labels, then derives reverse lookup maps.
+    pub fn admit(raw: Tgr1IndexRaw) -> Result<Self> {
+        if (raw.feature_flags & !TGR1_KNOWN_FEATURES) != 0 {
+            bail!(
+                "TGR1 has unknown reserved feature bits: 0x{:x}",
+                raw.feature_flags & !TGR1_KNOWN_FEATURES
+            );
+        }
+        validate_utf8_strictly_sorted("TGR1", "packages", &raw.packages)?;
+        validate_utf8_strictly_sorted("TGR1", "files", &raw.file_paths)?;
+        validate_utf8_strictly_sorted("TGR1", "pruned_files", &raw.pruned_file_paths)?;
+        validate_utf8_strictly_sorted("TGR1", "file_deps", &raw.file_dep_paths)?;
+        validate_utf8_strictly_sorted("TGR1", "dir_deps", &raw.dir_paths)?;
+        validate_utf8_strictly_sorted("TGR1", "ext_repos", &raw.ext_repo_names)?;
+
+        let pkg_count = raw.packages.len();
+        let tgt_count = raw.targets.len();
+        if tgt_count > 0 && pkg_count == 0 {
+            bail!("TGR1 has {tgt_count} targets but 0 packages");
+        }
+        for (i, t) in raw.targets.iter().enumerate() {
+            if (t.pkg_id as usize) >= pkg_count {
+                bail!("TGR1 target[{i}] pkg_id {} >= {pkg_count}", t.pkg_id);
+            }
+            if (t.flags & !TGR1_KNOWN_TARGET_FLAGS) != 0 {
+                bail!(
+                    "TGR1 target[{i}] has unknown reserved flags 0x{:x}",
+                    t.flags & !TGR1_KNOWN_TARGET_FLAGS
+                );
+            }
+        }
+        raw.suite_members.validate("suite_members", tgt_count, tgt_count)?;
+        raw.target_rdeps.validate("target_rdeps", tgt_count, tgt_count)?;
+        raw.pruned_rdeps.validate("pruned_rdeps", tgt_count, tgt_count)?;
+        raw.file_targets.validate("file_targets", raw.file_paths.len(), tgt_count)?;
+        raw.pruned_file_targets
+            .validate("pruned_file_targets", raw.pruned_file_paths.len(), tgt_count)?;
+        raw.file_dep_pkgs.validate("file_dep_pkgs", raw.file_dep_paths.len(), pkg_count)?;
+        raw.file_dep_targets
+            .validate("file_dep_targets", raw.file_dep_paths.len(), tgt_count)?;
+        raw.dir_listing_pkgs.validate("dir_listing_pkgs", raw.dir_paths.len(), pkg_count)?;
+        raw.dir_listing_targets
+            .validate("dir_listing_targets", raw.dir_paths.len(), tgt_count)?;
+        raw.dir_include_targets
+            .validate("dir_include_targets", raw.dir_paths.len(), tgt_count)?;
+        raw.dir_tree_targets.validate("dir_tree_targets", raw.dir_paths.len(), tgt_count)?;
+        raw.ext_repo_targets
+            .validate("ext_repo_targets", raw.ext_repo_names.len(), tgt_count)?;
+
+        let mut idx = Self {
+            feature_flags: raw.feature_flags,
+            created_at_secs: raw.created_at_secs,
+            baseline_sha: raw.baseline_sha,
+            flags_hash: raw.flags_hash,
+            packages: raw.packages,
+            targets: raw.targets,
+            suite_members: raw.suite_members,
+            target_rdeps: raw.target_rdeps,
+            pruned_rdeps: raw.pruned_rdeps,
+            file_paths: raw.file_paths,
+            file_targets: raw.file_targets,
+            pruned_file_paths: raw.pruned_file_paths,
+            pruned_file_targets: raw.pruned_file_targets,
+            file_dep_paths: raw.file_dep_paths,
+            file_dep_pkgs: raw.file_dep_pkgs,
+            file_dep_targets: raw.file_dep_targets,
+            dir_paths: raw.dir_paths,
+            dir_listing_pkgs: raw.dir_listing_pkgs,
+            dir_listing_targets: raw.dir_listing_targets,
+            dir_include_targets: raw.dir_include_targets,
+            dir_tree_targets: raw.dir_tree_targets,
+            ext_repo_names: raw.ext_repo_names,
+            ext_repo_targets: raw.ext_repo_targets,
+            pkg_targets: Csr::default(),
+            member_to_suites: Csr::default(),
+            label_to_target: FxHashMap::default(),
+        };
+        idx.rebuild_derived();
+        Ok(idx)
+    }
+
+    #[inline]
+    pub fn feature_flags(&self) -> u32 {
+        self.feature_flags
+    }
+
+    #[inline]
+    pub fn created_at_secs(&self) -> u64 {
+        self.created_at_secs
+    }
+
+    #[inline]
+    pub fn baseline_sha(&self) -> &str {
+        &self.baseline_sha
+    }
+
+    #[inline]
+    pub fn flags_hash(&self) -> &str {
+        &self.flags_hash
+    }
+
+    #[inline]
+    pub fn packages(&self) -> &[String] {
+        &self.packages
+    }
+
+    #[inline]
+    pub fn targets(&self) -> &[Tgr1Target] {
+        &self.targets
+    }
+
+    #[inline]
+    pub fn suite_members(&self) -> &Csr {
+        &self.suite_members
+    }
+
+    #[inline]
+    pub fn target_rdeps(&self) -> &Csr {
+        &self.target_rdeps
+    }
+
+    #[inline]
+    pub fn pruned_rdeps(&self) -> &Csr {
+        &self.pruned_rdeps
+    }
+
+    #[inline]
+    pub fn file_paths(&self) -> &[String] {
+        &self.file_paths
+    }
+
+    #[inline]
+    pub fn file_targets(&self) -> &Csr {
+        &self.file_targets
+    }
+
+    #[inline]
+    pub fn pruned_file_paths(&self) -> &[String] {
+        &self.pruned_file_paths
+    }
+
+    #[inline]
+    pub fn file_dep_paths(&self) -> &[String] {
+        &self.file_dep_paths
+    }
+
+    #[inline]
+    pub fn dir_paths(&self) -> &[String] {
+        &self.dir_paths
+    }
+
+    #[inline]
+    pub fn ext_repo_names(&self) -> &[String] {
+        &self.ext_repo_names
+    }
+
+    #[inline]
+    pub fn target_id(&self, label: &str) -> Option<u32> {
+        self.label_to_target.get(label).copied()
+    }
+
     /// Recomputes derived lookup structures (`pkg_targets`, `member_to_suites`, `label_to_target`).
-    pub fn rebuild_derived(&mut self) {
+    fn rebuild_derived(&mut self) {
         let mut pkg_adj: Vec<Vec<u32>> = vec![Vec::new(); self.packages.len()];
         let mut lbl_map =
             FxHashMap::with_capacity_and_hasher(self.targets.len(), Default::default());
@@ -206,7 +381,7 @@ impl Tgr1Index {
         out
     }
 
-    /// P0-7: Transitively expands reached target IDs to any containing `mq-barrier` `test_suite`
+    /// Transitively expands reached target IDs to any containing `mq-barrier` `test_suite`
     /// (including nested suites and implicit suite members) BEFORE stripping `manual`.
     pub fn expand_barrier_suites(&self, raw_ids: &mut BTreeSet<u32>) {
         let mut q: VecDeque<u32> = raw_ids.iter().copied().collect();
@@ -323,7 +498,7 @@ impl Tgr1Index {
         if let Some(fi) = Self::find_sorted(&self.file_paths, path) {
             out.extend(self.file_targets.neighbors(fi));
         }
-        // P0-11: Check exact path PLUS component-wise ancestors for TreeArtifacts!
+        // Check exact path PLUS component-wise ancestors for TreeArtifacts!
         if let Some(di) = Self::find_sorted(&self.dir_paths, path) {
             out.extend(self.dir_tree_targets.neighbors(di));
         }
@@ -404,7 +579,7 @@ impl Tgr1Index {
             }
         }
 
-        // I2: Stale-drift widening without Action IDs (Codex Astra exact least fixed point).
+        // I2: Stale-drift widening without Action IDs.
         let is_stale = self.baseline_sha != req.base_sha;
         let dirty_targets: Option<FxHashSet<u32>> = if is_stale {
             if !req.allow_stale_drift_widening {
@@ -494,7 +669,7 @@ impl Tgr1Index {
         let mut seeds = BTreeSet::new();
         let mut wildcards = BTreeSet::new();
 
-        // Layer 4: Strict external repo invalidation (P0-12).
+        // Layer 4: Strict external repo invalidation.
         let lockfile_in_pr = req
             .pr_changes
             .iter()
@@ -561,7 +736,7 @@ impl Tgr1Index {
                     self.seed_pkg_build_file_deps(anc, &mut seeds);
                 }
             }
-            // R4-#7: Always consult `file_dep_paths` regardless of filename extension so
+            // Always consult `file_dep_paths` regardless of filename extension so
             // symlinked `.bzl`/`BUILD` referents (e.g. `shared/rules.star`) seed loading packages!
             if is_bzl_file(p) && !has_file_deps {
                 return fb(format!("no FileDeps layer for .bzl: {p}"));
@@ -621,7 +796,7 @@ impl Tgr1Index {
                     seeds.extend(self.pkg_targets.neighbors(pid as usize));
                     self.seed_pkg_build_file_deps(pkg, &mut seeds);
                 }
-                // P0-10: Without FEAT_INCLUDE_ROOTS, conservatively seed discovering targets.
+                // Without FEAT_INCLUDE_ROOTS, conservatively seed discovering targets.
                 if !has_include_roots {
                     for (i, t) in self.targets.iter().enumerate() {
                         if (t.flags & TGR1_TARGET_DISCOVERS_INPUTS) != 0 {
@@ -654,7 +829,7 @@ impl Tgr1Index {
         }
     }
 
-    /// P0.1: Seeds enriched package BUILD `file_dep_targets` so cross-package consumers of
+    /// Seeds enriched package BUILD `file_dep_targets` so cross-package consumers of
     /// zero-action forwarding rules (`filegroup`/`alias`/header-only `cc_library`) are never lost.
     fn seed_pkg_build_file_deps(&self, pkg: &str, seeds: &mut BTreeSet<u32>) {
         for base in ["BUILD.bazel", "BUILD"] {
@@ -669,88 +844,38 @@ impl Tgr1Index {
         }
     }
 
+    /// Exports a mutable unvalidated copy of the underlying tables (for offline serialization/tests).
+    pub fn to_raw(&self) -> Tgr1IndexRaw {
+        Tgr1IndexRaw {
+            feature_flags: self.feature_flags,
+            created_at_secs: self.created_at_secs,
+            baseline_sha: self.baseline_sha.clone(),
+            flags_hash: self.flags_hash.clone(),
+            packages: self.packages.clone(),
+            targets: self.targets.clone(),
+            suite_members: self.suite_members.clone(),
+            target_rdeps: self.target_rdeps.clone(),
+            pruned_rdeps: self.pruned_rdeps.clone(),
+            file_paths: self.file_paths.clone(),
+            file_targets: self.file_targets.clone(),
+            pruned_file_paths: self.pruned_file_paths.clone(),
+            pruned_file_targets: self.pruned_file_targets.clone(),
+            file_dep_paths: self.file_dep_paths.clone(),
+            file_dep_pkgs: self.file_dep_pkgs.clone(),
+            file_dep_targets: self.file_dep_targets.clone(),
+            dir_paths: self.dir_paths.clone(),
+            dir_listing_pkgs: self.dir_listing_pkgs.clone(),
+            dir_listing_targets: self.dir_listing_targets.clone(),
+            dir_include_targets: self.dir_include_targets.clone(),
+            dir_tree_targets: self.dir_tree_targets.clone(),
+            ext_repo_names: self.ext_repo_names.clone(),
+            ext_repo_targets: self.ext_repo_targets.clone(),
+        }
+    }
+
     /// Serializes `TGR1` to uncompressed little-endian bytes with CRC32 over `header[0..12] || payload`.
-    pub fn to_bytes<'a>(&'a self) -> Vec<u8> {
-        let mut strings: Vec<&'a str> = Vec::new();
-        let mut str_map: FxHashMap<&'a str, u32> = FxHashMap::default();
-        let mut intern = |s: &'a str| -> u32 {
-            if let Some(&id) = str_map.get(s) {
-                id
-            } else {
-                let id = strings.len() as u32;
-                strings.push(s);
-                str_map.insert(s, id);
-                id
-            }
-        };
-
-        let pkg_sids: Vec<u32> = self.packages.iter().map(|s| intern(s)).collect();
-        let mut tgt_lbl_sids = Vec::with_capacity(self.targets.len());
-        let mut tgt_rc_sids = Vec::with_capacity(self.targets.len());
-        let mut tgt_tag_adj = Vec::with_capacity(self.targets.len());
-        for t in &self.targets {
-            tgt_lbl_sids.push(intern(&t.label));
-            tgt_rc_sids.push(intern(&t.rule_class));
-            tgt_tag_adj.push(t.tags.iter().map(|tag| intern(tag)).collect::<Vec<u32>>());
-        }
-        let tgt_tags_csr = Csr::from_adj(&tgt_tag_adj);
-
-        let file_sids: Vec<u32> = self.file_paths.iter().map(|s| intern(s)).collect();
-        let pruned_file_sids: Vec<u32> = self.pruned_file_paths.iter().map(|s| intern(s)).collect();
-        let fd_sids: Vec<u32> = self.file_dep_paths.iter().map(|s| intern(s)).collect();
-        let dir_sids: Vec<u32> = self.dir_paths.iter().map(|s| intern(s)).collect();
-        let er_sids: Vec<u32> = self.ext_repo_names.iter().map(|s| intern(s)).collect();
-
-        let mut payload = Vec::with_capacity(64 * 1024);
-        write_u64(&mut payload, self.created_at_secs);
-        write_lp_str(&mut payload, &self.baseline_sha);
-        write_lp_str(&mut payload, &self.flags_hash);
-
-        write_u32(&mut payload, strings.len() as u32);
-        for s in &strings {
-            write_lp_str(&mut payload, s);
-        }
-        write_u32_slice(&mut payload, &pkg_sids);
-
-        write_u32(&mut payload, self.targets.len() as u32);
-        for (i, t) in self.targets.iter().enumerate() {
-            write_u32(&mut payload, tgt_lbl_sids[i]);
-            write_u32(&mut payload, t.pkg_id);
-            write_u32(&mut payload, tgt_rc_sids[i]);
-            write_u32(&mut payload, t.flags);
-        }
-        write_csr(&mut payload, &tgt_tags_csr);
-        write_csr(&mut payload, &self.suite_members);
-        write_csr(&mut payload, &self.target_rdeps);
-        write_csr(&mut payload, &self.pruned_rdeps);
-
-        write_u32_slice(&mut payload, &file_sids);
-        write_csr(&mut payload, &self.file_targets);
-
-        write_u32_slice(&mut payload, &pruned_file_sids);
-        write_csr(&mut payload, &self.pruned_file_targets);
-
-        write_u32_slice(&mut payload, &fd_sids);
-        write_csr(&mut payload, &self.file_dep_pkgs);
-        write_csr(&mut payload, &self.file_dep_targets);
-
-        write_u32_slice(&mut payload, &dir_sids);
-        write_csr(&mut payload, &self.dir_listing_pkgs);
-        write_csr(&mut payload, &self.dir_listing_targets);
-        write_csr(&mut payload, &self.dir_include_targets);
-        write_csr(&mut payload, &self.dir_tree_targets);
-
-        write_u32_slice(&mut payload, &er_sids);
-        write_csr(&mut payload, &self.ext_repo_targets);
-
-        let mut out = Vec::with_capacity(16 + payload.len());
-        out.extend_from_slice(TGR1_MAGIC);
-        write_u32(&mut out, TGR1_VERSION);
-        write_u32(&mut out, self.feature_flags);
-        let crc = crc32_ieee_two_part(&out[0..12], &payload);
-        write_u32(&mut out, crc);
-        out.extend_from_slice(&payload);
-        out
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_raw().to_bytes()
     }
 
     /// Decodes and strictly validates `TGR1` bytes (raw or zstd-compressed).
@@ -912,7 +1037,7 @@ impl Tgr1Index {
             );
         }
 
-        let mut idx = Self {
+        Self::admit(Tgr1IndexRaw {
             feature_flags,
             created_at_secs,
             baseline_sha,
@@ -936,12 +1061,7 @@ impl Tgr1Index {
             dir_tree_targets,
             ext_repo_names,
             ext_repo_targets,
-            pkg_targets: Csr::default(),
-            member_to_suites: Csr::default(),
-            label_to_target: FxHashMap::default(),
-        };
-        idx.rebuild_derived();
-        Ok(idx)
+        })
     }
 
 }
@@ -951,5 +1071,91 @@ fn pkg_wildcard(pkg: &str) -> String {
         "//:all".to_string()
     } else {
         format!("//{pkg}:all")
+    }
+}
+
+impl Tgr1IndexRaw {
+    /// Serializes raw `TGR1` tables into wire bytes with CRC32 over `header[0..12] || payload`.
+    pub fn to_bytes<'a>(&'a self) -> Vec<u8> {
+        let mut strings: Vec<&'a str> = Vec::new();
+        let mut str_map: FxHashMap<&'a str, u32> = FxHashMap::default();
+        let mut intern = |s: &'a str| -> u32 {
+            if let Some(&id) = str_map.get(s) {
+                id
+            } else {
+                let id = strings.len() as u32;
+                strings.push(s);
+                str_map.insert(s, id);
+                id
+            }
+        };
+
+        let pkg_sids: Vec<u32> = self.packages.iter().map(|s| intern(s)).collect();
+        let mut tgt_lbl_sids = Vec::with_capacity(self.targets.len());
+        let mut tgt_rc_sids = Vec::with_capacity(self.targets.len());
+        let mut tgt_tag_adj = Vec::with_capacity(self.targets.len());
+        for t in &self.targets {
+            tgt_lbl_sids.push(intern(&t.label));
+            tgt_rc_sids.push(intern(&t.rule_class));
+            tgt_tag_adj.push(t.tags.iter().map(|tag| intern(tag)).collect::<Vec<u32>>());
+        }
+        let tgt_tags_csr = Csr::from_adj(&tgt_tag_adj);
+
+        let file_sids: Vec<u32> = self.file_paths.iter().map(|s| intern(s)).collect();
+        let pruned_file_sids: Vec<u32> = self.pruned_file_paths.iter().map(|s| intern(s)).collect();
+        let fd_sids: Vec<u32> = self.file_dep_paths.iter().map(|s| intern(s)).collect();
+        let dir_sids: Vec<u32> = self.dir_paths.iter().map(|s| intern(s)).collect();
+        let er_sids: Vec<u32> = self.ext_repo_names.iter().map(|s| intern(s)).collect();
+
+        let mut payload = Vec::with_capacity(64 * 1024);
+        write_u64(&mut payload, self.created_at_secs);
+        write_lp_str(&mut payload, &self.baseline_sha);
+        write_lp_str(&mut payload, &self.flags_hash);
+
+        write_u32(&mut payload, strings.len() as u32);
+        for s in &strings {
+            write_lp_str(&mut payload, s);
+        }
+        write_u32_slice(&mut payload, &pkg_sids);
+
+        write_u32(&mut payload, self.targets.len() as u32);
+        for (i, t) in self.targets.iter().enumerate() {
+            write_u32(&mut payload, tgt_lbl_sids[i]);
+            write_u32(&mut payload, t.pkg_id);
+            write_u32(&mut payload, tgt_rc_sids[i]);
+            write_u32(&mut payload, t.flags);
+        }
+        write_csr(&mut payload, &tgt_tags_csr);
+        write_csr(&mut payload, &self.suite_members);
+        write_csr(&mut payload, &self.target_rdeps);
+        write_csr(&mut payload, &self.pruned_rdeps);
+
+        write_u32_slice(&mut payload, &file_sids);
+        write_csr(&mut payload, &self.file_targets);
+
+        write_u32_slice(&mut payload, &pruned_file_sids);
+        write_csr(&mut payload, &self.pruned_file_targets);
+
+        write_u32_slice(&mut payload, &fd_sids);
+        write_csr(&mut payload, &self.file_dep_pkgs);
+        write_csr(&mut payload, &self.file_dep_targets);
+
+        write_u32_slice(&mut payload, &dir_sids);
+        write_csr(&mut payload, &self.dir_listing_pkgs);
+        write_csr(&mut payload, &self.dir_listing_targets);
+        write_csr(&mut payload, &self.dir_include_targets);
+        write_csr(&mut payload, &self.dir_tree_targets);
+
+        write_u32_slice(&mut payload, &er_sids);
+        write_csr(&mut payload, &self.ext_repo_targets);
+
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(TGR1_MAGIC);
+        write_u32(&mut out, TGR1_VERSION);
+        write_u32(&mut out, self.feature_flags);
+        let crc = crc32_ieee_two_part(&out[0..12], &payload);
+        write_u32(&mut out, crc);
+        out.extend_from_slice(&payload);
+        out
     }
 }

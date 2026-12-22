@@ -15,8 +15,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use bazel_delta::aquery::{
-    FastPathPolicy, FastPathResult, FallbackReason, FileChange, FileChangeKind,
-    IndexedAction, InvertedActionIndex, query_action_index,
+    FileChange, FileChangeKind, IndexedAction, InvertedActionIndex, query_action_index,
 };
 use bazel_delta::bazel::discover_default_seeds;
 use bazel_delta::bzlmod::{BzlmodDigests, build_external_pushdown_query};
@@ -1144,27 +1143,40 @@ fn a20b_metadata_less_json_snapshot_rejects_metadata_filters() {
 }
 
 #[test]
-fn aquery_evaluate_pr_enforces_revision_auth_and_declared_overlay() {
-    let mut idx = InvertedActionIndex::default();
-    idx.index_sha = "".into();
-    idx.flags_fingerprint = "linux".into();
-    let res = idx.evaluate_pr(
-        "abc123",
-        "linux",
-        &[],
-        &[FileChange { kind: FileChangeKind::Modified, path: "p/a.cc".into() }],
-        &FastPathPolicy::default(),
-    );
-    assert_eq!(res, FastPathResult::Fallback(FallbackReason::UnauthenticatedRevision));
+fn tgr1_eval_raw_enforces_revision_auth_and_declared_overlay() {
+    let mut aidx = InvertedActionIndex::default();
+    aidx.index_sha = "".into();
+    aidx.flags_fingerprint = "linux".into();
+    let tgr_unauth = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&aidx, None));
+    let pr = [CanonicalChange {
+        kind: ChangeKind::Modified,
+        path: CanonicalPath::parse("p/a.cc").unwrap(),
+    }];
+    assert!(matches!(
+        tgr_unauth.eval_raw(&Tgr1EvalRequest {
+            base_sha: "abc123",
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&[]),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        }),
+        Skr1RawOutcome::Fallback(_)
+    ));
 
-    // Also actually exercise missing declared overlay on stale drift hitting a discovering action!
-    idx.index_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
-    idx.includes_declared_inputs = false;
-    idx.artifact_paths.insert(1, "p/a.cc".into());
-    idx.path_to_artifacts.insert("p/a.cc".into(), vec![1]);
-    idx.artifact_to_depsets.insert(1, vec![1]);
-    idx.depset_to_actions.insert(1, vec![0]);
-    idx.actions.push(IndexedAction {
+    // Stale drift hitting a discovering action without declared overlay MUST fail closed!
+    aidx.index_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    aidx.includes_declared_inputs = false;
+    aidx.artifact_paths.insert(1, "p/a.cc".into());
+    aidx.path_to_artifacts.insert("p/a.cc".into(), vec![1]);
+    aidx.artifact_to_depsets.insert(1, vec![1]);
+    aidx.depset_to_actions.insert(1, vec![0]);
+    aidx.actions.push(IndexedAction {
         target_label: "//p:cc".into(),
         mnemonic: "CppCompile".into(),
         action_key: "k0".into(),
@@ -1175,14 +1187,23 @@ fn aquery_evaluate_pr_enforces_revision_auth_and_declared_overlay() {
         declared_extra_dep_set_ids: vec![],
         output_artifact_ids: vec![],
     });
-    let res_ov = idx.evaluate_pr(
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "linux",
-        &[FileChange { kind: FileChangeKind::Modified, path: "p/a.cc".into() }],
-        &[FileChange { kind: FileChangeKind::Modified, path: "p/a.cc".into() }],
-        &FastPathPolicy::default(),
-    );
-    assert_eq!(res_ov, FastPathResult::Fallback(FallbackReason::MissingDeclaredOverlay));
+    let tgr_no_ov = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&aidx, None));
+    assert!(matches!(
+        tgr_no_ov.eval_raw(&Tgr1EvalRequest {
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&pr),
+            pr_changes: &pr,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        }),
+        Skr1RawOutcome::Fallback(_)
+    ));
 }
 
 // ===========================================================================
@@ -1278,17 +1299,6 @@ fn r2_05_06_aquery_conflicting_pruned_flag_and_patch_overlay_downgrade() {
     assert!(
         err.to_string().contains("noinclude_pruned_inputs"),
         "R2-#5: expected conflict error, got: {err}"
-    );
-
-    // R2-#6: `patch_from_scoped` from a pruned index MUST downgrade `includes_declared_inputs`!
-    let mut base = InvertedActionIndex::default();
-    base.includes_declared_inputs = true;
-    let mut pruned_scoped = InvertedActionIndex::default();
-    pruned_scoped.includes_declared_inputs = false;
-    base.patch_from_scoped(&pruned_scoped, "def456");
-    assert!(
-        !base.includes_declared_inputs,
-        "R2-#6: patching from pruned scoped index must clear includes_declared_inputs"
     );
 }
 

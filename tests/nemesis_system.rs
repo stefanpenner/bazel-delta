@@ -35,7 +35,7 @@ use bazel_delta::proto::{
     Attribute, Rule, SourceFile, Target, encode_streamed_target, target_type,
 };
 use bazel_delta::baseline::{
-    ReverseIndex, publish_baseline_skr1, publish_baseline_tgr1, resolve_all_skr1_paths,
+    ReverseIndex, publish_baseline_tgr1, resolve_all_skr1_paths,
 };
 use bazel_delta::git::git_name_status;
 use bazel_delta::skr1::{
@@ -835,7 +835,8 @@ fn n17_n24_concurrent_publish_and_corruption_recovery_convergence() {
             publish_baseline_tgr1(&cache_root, "main", &Tgr1Index::from_skr1(&s), g % 4 == 0)
                 .unwrap();
         } else {
-            publish_baseline_skr1(&cache_root, "main", &s, g % 3 == 0).unwrap();
+            publish_baseline_tgr1(&cache_root, "main", &Tgr1Index::from_skr1(&s), g % 3 == 0)
+                .unwrap();
         }
         let snap = Snapshot {
             entries: vec![SnapshotEntry {
@@ -1067,7 +1068,7 @@ fn r3_try_import_missing_symlink_bzl_subtraction_query_and_rdeps_build() {
             Skr1RawOutcome::Resolved { raw_target_ids, wildcards, .. } => {
                 let labels: BTreeSet<&str> = raw_target_ids
                     .iter()
-                    .map(|&tid| tgr1.targets[tid as usize].label.as_str())
+                    .map(|&tid| tgr1.targets()[tid as usize].label.as_str())
                     .collect();
                 assert!(
                     labels.contains("//other:t_other") && labels.contains("//p:t_p"),

@@ -134,7 +134,7 @@ pub fn run_mq_impact(
         });
     }
 
-    // R4-#12: When falling back to live Bazel query in a Git workspace, verify checked-out `HEAD`
+    // When falling back to live Bazel query in a Git workspace, verify checked-out `HEAD`
     // matches `req.base_sha` (failing closed if `req.base_sha` is empty, resolves differently, OR
     // cannot be resolved at all) so we never silently analyze the wrong revision's target graph.
     let rev = observe_git_revision_state(
@@ -344,7 +344,7 @@ fn analyze_single_change(
         );
     }
 
-    // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural
+    // Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural
     // (matches TGR1 so corrupting TGR1 and falling back to query MQ never weakens conservatism).
     for ch in &canon_fcs {
         if tcb::is_build_file(ch.path.as_str()) && ch.kind != tcb::ChangeKind::Modified {
@@ -368,7 +368,7 @@ fn analyze_single_change(
     let mut wildcards: BTreeSet<String> = BTreeSet::new();
 
     for &rel in &effective_paths {
-        // Always seed exact source file AND any symlink nodes referencing `rel` (R2-#9).
+        // Always seed exact source file AND any symlink nodes referencing `rel`.
         let src_nodes = graph.source_nodes_for_path(rel);
         let has_src_match = !src_nodes.is_empty();
         seeds.extend(src_nodes);
@@ -506,10 +506,10 @@ pub fn evaluate_mq_batch_tgr1(
     changes: &[ImpactChange],
     expected_flags_hash: Option<&str>,
 ) -> Result<BTreeMap<String, ItemImpact>> {
-    if (idx.feature_flags & TGR1_FEAT_TARGET_META) == 0 {
+    if (idx.feature_flags() & TGR1_FEAT_TARGET_META) == 0 {
         bail!("TGR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
     }
-    if (idx.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
+    if (idx.feature_flags() & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
         bail!("TGR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel for mq-impact");
     }
     let mut seen_ids = HashSet::with_capacity(changes.len());
@@ -524,14 +524,14 @@ pub fn evaluate_mq_batch_tgr1(
     let extra_globals = &seeds.posix_paths;
 
     let always_verify: BTreeSet<String> = idx
-        .targets
+        .targets()
         .iter()
         .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
         .map(|t| t.label.clone())
         .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .collect();
     let ignore_affected: HashSet<String> = idx
-        .targets
+        .targets()
         .iter()
         .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
         .map(|t| t.label.clone())
@@ -539,18 +539,18 @@ pub fn evaluate_mq_batch_tgr1(
         .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .collect();
 
-    if idx.baseline_sha.is_empty()
+    if idx.baseline_sha().is_empty()
         || base_sha.is_empty()
-        || idx.baseline_sha == "HEAD"
+        || idx.baseline_sha() == "HEAD"
         || base_sha == "HEAD"
     {
         bail!("unauthenticated baseline_sha or base_sha for TGR1 mq-impact");
     }
-    let canon_drift = if idx.baseline_sha != base_sha {
-        let raw_drift = crate::git::git_name_status(workspace, &idx.baseline_sha, base_sha).with_context(|| {
+    let canon_drift = if idx.baseline_sha() != base_sha {
+        let raw_drift = crate::git::git_name_status(workspace, &idx.baseline_sha(), base_sha).with_context(|| {
             format!(
                 "failed to compute drift {}..{base_sha}; refusing stale TGR1",
-                idx.baseline_sha
+                idx.baseline_sha()
             )
         })?;
         crate::git::canonicalize_file_changes(&raw_drift)?
@@ -567,7 +567,7 @@ pub fn evaluate_mq_batch_tgr1(
     let suite_members = idx.expand_suites(&explicit_suites);
     let pr_flags = expected_flags_hash.unwrap_or("");
     let no_lock = LockChange::Unchanged;
-    let has_file_deps = (idx.feature_flags & TGR1_FEAT_FILE_DEPS) != 0;
+    let has_file_deps = (idx.feature_flags() & TGR1_FEAT_FILE_DEPS) != 0;
 
     let mut results = BTreeMap::new();
     for item in changes {
@@ -614,11 +614,10 @@ pub fn evaluate_mq_batch_tgr1(
                 precheck_hit = Some(hit);
                 break;
             }
-            // P0-9: Barrier `.bzl` when FileDeps is absent or the `.bzl` isn't indexed.
             if tcb::is_bzl_file(norm)
                 && (!has_file_deps
                     || idx
-                        .file_dep_paths
+                        .file_dep_paths()
                         .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
                         .is_err())
             {
@@ -631,17 +630,17 @@ pub fn evaluate_mq_batch_tgr1(
             if !tcb::is_build_file(norm)
                 && !tcb::is_bzl_file(norm)
                 && idx
-                    .file_paths
+                    .file_paths()
                     .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
                     .is_err()
                 && idx
-                    .file_dep_paths
+                    .file_dep_paths()
                     .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
                     .is_err()
             {
                 let in_nonroot_pkg = idx
                     .containing_pkg_id(norm)
-                    .is_some_and(|pid| !idx.packages[pid as usize].is_empty());
+                    .is_some_and(|pid| !idx.packages()[pid as usize].is_empty());
                 if !in_nonroot_pkg {
                     precheck_hit = Some((
                         BarrierClass::Untracked,
@@ -651,7 +650,7 @@ pub fn evaluate_mq_batch_tgr1(
                 }
             }
         }
-        // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
+        // Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
         if precheck_hit.is_none() {
             for ch in &explicit_fcs {
                 if tcb::is_build_file(ch.path.as_str()) && ch.kind != ChangeKind::Modified {
@@ -675,11 +674,11 @@ pub fn evaluate_mq_batch_tgr1(
             for cp in &canon_paths {
                 let norm = cp.as_str();
                 let in_index = idx
-                    .file_paths
+                    .file_paths()
                     .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
                     .is_ok()
                     || idx
-                        .file_dep_paths
+                        .file_dep_paths()
                         .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
                         .is_ok();
                 let exists_at_base = workspace.join(norm).exists();
@@ -734,7 +733,7 @@ pub fn evaluate_mq_batch_tgr1(
                 ..
             } => {
                 let reached = raw_target_ids.into_iter().map(|tid| {
-                    let t = &idx.targets[tid as usize];
+                    let t = &idx.targets()[tid as usize];
                     let is_suite = (t.flags & TGR1_TARGET_IS_TEST_SUITE) != 0
                         || t.rule_class == "test_suite";
                     MqTargetMeta {

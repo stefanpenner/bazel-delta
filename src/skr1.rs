@@ -894,12 +894,12 @@ pub fn evaluate_diff_tgr1(
     opts: &Skr1EvalOptions,
 ) -> Skr1EvalOutcome {
     // R2-#13 & R4-#16: `evaluate_diff` requires complete target metadata AND workspace coverage.
-    if (idx.feature_flags & TGR1_FEAT_TARGET_META) == 0 {
+    if (idx.feature_flags() & TGR1_FEAT_TARGET_META) == 0 {
         return Skr1EvalOutcome::Fallback(
             "TGR1 index lacks FEAT_TARGET_META; falling back to Bazel".into(),
         );
     }
-    if (idx.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
+    if (idx.feature_flags() & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
         return Skr1EvalOutcome::Fallback(
             "TGR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel".into(),
         );
@@ -945,7 +945,7 @@ pub fn evaluate_diff_tgr1(
             // Check `mq-barrier` BEFORE filtering out `manual` targets!
             // (`Tgr1Index::eval_raw` already ran `expand_barrier_suites`.)
             let barrier_hit = raw_target_ids.iter().find_map(|&tid| {
-                let t = &idx.targets[tid as usize];
+                let t = &idx.targets()[tid as usize];
                 if t.label.starts_with("//") && (t.flags & TGR1_TARGET_IS_MQ_BARRIER) != 0 {
                     Some(t.label.clone())
                 } else {
@@ -968,9 +968,8 @@ pub fn evaluate_diff_tgr1(
                 vec!["manual".to_string()]
             };
             let allow_manual = |lbl: &str| {
-                idx.label_to_target
-                    .get(lbl)
-                    .is_some_and(|tid| suite_members.contains(tid))
+                idx.target_id(lbl)
+                    .is_some_and(|tid| suite_members.contains(&tid))
             };
             let filter = TargetFilter {
                 rule_classes: &[],
@@ -981,7 +980,7 @@ pub fn evaluate_diff_tgr1(
             };
             let mut target_labels = BTreeSet::new();
             for tid in raw_target_ids {
-                let t = &idx.targets[tid as usize];
+                let t = &idx.targets()[tid as usize];
                 if !t.label.starts_with("//") {
                     continue;
                 }

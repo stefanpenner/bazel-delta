@@ -9,9 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::git::FileChange;
-use crate::skr1::{
-    SKR1_MAGIC, SKR1_VERSION, Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, evaluate_diff_tgr1,
-};
+use crate::skr1::{SKR1_MAGIC, Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, evaluate_diff_tgr1};
 use crate::tgr1::{
     TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE, TGR1_MAGIC, TGR1_VERSION, Tgr1Index,
 };
@@ -73,98 +71,6 @@ pub fn resolve_skr1_path(path: &Path) -> Result<PathBuf> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no SKR1 index found at {}", path.display()))
-}
-
-/// Publishes `rdeps.skr1` + `manifest.json` atomically into `.git/mq/cache/baselines/<id>/`
-/// and updates the `baselines/latest/<branch>-<flags_hash>` symlink.
-pub fn publish_baseline_skr1(
-    cache_root: &Path,
-    branch: &str,
-    index: &Skr1Index,
-    compress: bool,
-) -> Result<PathBuf> {
-    let baselines_dir = cache_root.join("baselines");
-    let latest_dir = baselines_dir.join("latest");
-    let tmp_dir = cache_root.join("tmp");
-    fs::create_dir_all(&baselines_dir)?;
-    fs::create_dir_all(&latest_dir)?;
-    fs::create_dir_all(&tmp_dir)?;
-
-    let safe_flags = if index.flags_hash.is_empty() {
-        "default".to_string()
-    } else {
-        index
-            .flags_hash
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(16)
-            .collect()
-    };
-    let short_sha: String = index.baseline_sha.chars().take(12).collect();
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let manifest_id = format!(
-        "{}-{}-{}-{}-{}",
-        if short_sha.is_empty() {
-            "head"
-        } else {
-            &short_sha
-        },
-        safe_flags,
-        index.created_at_secs,
-        std::process::id(),
-        seq,
-    );
-
-    let stage_dir = tmp_dir.join(format!("{manifest_id}.stage"));
-    fs::create_dir_all(&stage_dir)?;
-    let filename = if compress {
-        "rdeps.skr1.zst"
-    } else {
-        "rdeps.skr1"
-    };
-    let staged_skr1 = stage_dir.join(filename);
-    index.write_atomic(&staged_skr1, compress)?;
-
-    let manifest = serde_json::json!({
-        "format": "SKR1",
-        "version": SKR1_VERSION,
-        "manifest_id": manifest_id,
-        "branch": branch,
-        "baseline_sha": index.baseline_sha,
-        "flags_hash": index.flags_hash,
-        "created_at_secs": index.created_at_secs,
-        "rdeps_file": filename,
-        "targets": index.targets.len(),
-        "actions": index.actions.len(),
-        "artifacts": index.artifacts.len(),
-        "packages": index.packages.len(),
-    });
-    {
-        let mut mf = File::create(stage_dir.join("manifest.json"))?;
-        mf.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-        mf.sync_all()?;
-    }
-
-    let final_dir = baselines_dir.join(&manifest_id);
-    // Immutable per-publish directory: never delete a live directory in place before rename!
-    fs::rename(&stage_dir, &final_dir)?;
-
-    // Atomic symlink flip in `baselines/latest/<branch>-<flags>`.
-    let safe_branch: String = branch
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let link_name = format!("{safe_branch}-{safe_flags}");
-    let link_path = latest_dir.join(&link_name);
-    let tmp_link = latest_dir.join(format!(".{link_name}.tmp.{}.{seq}", std::process::id()));
-    let _ = fs::remove_file(&tmp_link);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(format!("../{manifest_id}"), &tmp_link)?;
-    #[cfg(not(unix))]
-    fs::write(&tmp_link, format!("../{manifest_id}"))?;
-    fs::rename(&tmp_link, &link_path)?;
-
-    Ok(final_dir.join(filename))
 }
 
 /// Original wire format detected when loading a reverse index from disk/bytes.
@@ -232,19 +138,19 @@ impl ReverseIndex {
     }
 
     pub fn baseline_sha(&self) -> &str {
-        &self.index.baseline_sha
+        &self.index.baseline_sha()
     }
 
     pub fn flags_hash(&self) -> &str {
-        &self.index.flags_hash
+        &self.index.flags_hash()
     }
 
     pub fn has_workspace_complete(&self) -> bool {
-        (self.index.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) != 0
+        (self.index.feature_flags() & TGR1_FEAT_WORKSPACE_COMPLETE) != 0
     }
 
     pub fn has_target_meta(&self) -> bool {
-        (self.index.feature_flags & TGR1_FEAT_TARGET_META) != 0
+        (self.index.feature_flags() & TGR1_FEAT_TARGET_META) != 0
     }
 
     pub fn evaluate_diff(
@@ -312,17 +218,17 @@ pub fn publish_baseline_tgr1(
     fs::create_dir_all(&latest_dir)?;
     fs::create_dir_all(&tmp_dir)?;
 
-    let safe_flags = if index.flags_hash.is_empty() {
+    let safe_flags = if index.flags_hash().is_empty() {
         "default".to_string()
     } else {
         index
-            .flags_hash
+            .flags_hash()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(16)
             .collect()
     };
-    let short_sha: String = index.baseline_sha.chars().take(12).collect();
+    let short_sha: String = index.baseline_sha().chars().take(12).collect();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let manifest_id = format!(
         "{}-{}-{}-{}-{}",
@@ -332,7 +238,7 @@ pub fn publish_baseline_tgr1(
             &short_sha
         },
         safe_flags,
-        index.created_at_secs,
+        index.created_at_secs(),
         std::process::id(),
         seq,
     );
@@ -352,14 +258,14 @@ pub fn publish_baseline_tgr1(
         "version": TGR1_VERSION,
         "manifest_id": manifest_id,
         "branch": branch,
-        "baseline_sha": index.baseline_sha,
-        "flags_hash": index.flags_hash,
-        "created_at_secs": index.created_at_secs,
+        "baseline_sha": index.baseline_sha(),
+        "flags_hash": index.flags_hash(),
+        "created_at_secs": index.created_at_secs(),
         "rdeps_file": filename,
-        "targets": index.targets.len(),
-        "edges": index.target_rdeps.edges.len(),
-        "files": index.file_paths.len(),
-        "packages": index.packages.len(),
+        "targets": index.targets().len(),
+        "edges": index.target_rdeps().edges.len(),
+        "files": index.file_paths().len(),
+        "packages": index.packages().len(),
     });
     {
         let mut mf = File::create(stage_dir.join("manifest.json"))?;

@@ -270,7 +270,7 @@ fn try_tgr1_fast_path(
             let Ok(rev_idx) = ReverseIndex::read_from_path(skr1_path) else {
                 continue;
             };
-            // R2-#4 & R2-#13: Workspace-wide diff requires complete universe + target metadata.
+            // Workspace-wide diff requires complete universe + target metadata.
             if !rev_idx.has_workspace_complete() {
                 info!(
                     skr1 = %skr1_path.display(),
@@ -288,10 +288,10 @@ fn try_tgr1_fast_path(
                 continue;
             }
             let tgr1_idx = &rev_idx.index;
-            let drift_vec = if !tgr1_idx.baseline_sha.is_empty()
-                && tgr1_idx.baseline_sha != base_sha
+            let drift_vec = if !tgr1_idx.baseline_sha().is_empty()
+                && tgr1_idx.baseline_sha() != base_sha
             {
-                match git_name_status(workspace_path, &tgr1_idx.baseline_sha, &base_sha)
+                match git_name_status(workspace_path, &tgr1_idx.baseline_sha(), &base_sha)
                     .and_then(|dc| canonicalize_file_changes(&dc))
                 {
                     Ok(dc) => Some(dc),
@@ -350,9 +350,8 @@ fn try_tgr1_fast_path(
                     tgr1_idx.expand_suites(include_suites).into_iter().collect();
                 let allow_manual = |lbl: &str| {
                     tgr1_idx
-                        .label_to_target
-                        .get(lbl)
-                        .is_some_and(|tid| suite_members.contains(tid))
+                        .target_id(lbl)
+                        .is_some_and(|tid| suite_members.contains(&tid))
                 };
                 let tcb_filter = TargetFilter {
                     rule_classes,
@@ -370,7 +369,7 @@ fn try_tgr1_fast_path(
                         out.insert(w);
                     }
                     for tid in raw_target_ids {
-                        let t = &tgr1_idx.targets[tid as usize];
+                        let t = &tgr1_idx.targets()[tid as usize];
                         let is_manual = (t.flags & TGR1_TARGET_IS_MANUAL) != 0;
                         if !t.label.starts_with("//") {
                             continue;
@@ -466,7 +465,7 @@ fn diff_via_bazel(
         observe_git_revision_state(&workspace_path, Some(&base), head.as_deref());
     let base_sha = rev_state.base_sha.clone().unwrap_or_else(|| base.clone());
 
-    // R2-#10: Strict Git adapter (never fall back to lossy `git::changed_files` on parse failure).
+    // Strict Git adapter (never fall back to lossy `git::changed_files` on parse failure).
     let raw_git_changes =
         git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
             .context("failed to read strict git diff --name-status -z")?;
@@ -505,7 +504,7 @@ fn diff_via_bazel(
         .cloned()
         .collect();
 
-    // R4-#12: When live Bazel queries a checkout that differs from explicit `--head` and
+    // When live Bazel queries a checkout that differs from explicit `--head` and
     // changes exist, fail closed to full rebuild so targets added in `--head` aren't missed.
     if head.is_some() && !rev_state.head_matches_checkout && !canon_changes.is_empty() {
         full_rebuild_triggers.push(serde_json::json!({
@@ -597,7 +596,7 @@ fn diff_via_bazel(
         };
         let graph = query_build_graph(&opts)?;
         let raw_base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
-        // P0.2: Reject a snapshot whose authenticated provenance explicitly belongs to a
+        // Reject a snapshot whose authenticated provenance explicitly belongs to a
         // different revision/query/config; only suppress conservative deletion seeding when
         // provenance is authenticated and matches `(base_sha, query, flags)`.
         let base_snap = raw_base_snap.filter(|s| {
@@ -652,7 +651,7 @@ fn diff_via_bazel(
                 if !trusted_base_snapshot {
                     if let Some(pkg) = build_file_package(f) {
                         seeds.extend(graph.rules_in_package(pkg));
-                        // R2-#1: Adding/deleting/type-changing a BUILD file alters package
+                        // Adding/deleting/type-changing a BUILD file alters package
                         // boundaries for parent recursive `glob(...)` even when the new
                         // BUILD file is itself indexed as a source node in the head graph.
                         if kind != ChangeKind::Modified {
@@ -670,7 +669,7 @@ fn diff_via_bazel(
                         // Unindexed .bzl edit (e.g. MODULE.bazel extension) -> fail closed!
                         force_all_nodes = true;
                     }
-                    // A01: Deleted/Added/TypeChanged path missing from head graph
+                    // Deleted/Added/TypeChanged path missing from head graph
                     // (e.g., deleted globbed source!) -> conservatively seed containing
                     // or nearest existing ancestor package rules!
                     if !in_graph && kind != ChangeKind::Modified {
@@ -705,7 +704,7 @@ fn diff_via_bazel(
                         }
                     }
                 }
-                // P0.9: If any changed external repo matched 0 targets in the graph
+                // If any changed external repo matched 0 targets in the graph
                 // (e.g. Starlark-only / toolchain / loading-only repo), fail closed!
                 if matched_repos.len() < changed_repos.len() {
                     force_all_nodes = true;

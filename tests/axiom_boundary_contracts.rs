@@ -17,9 +17,8 @@ use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 
 use bazel_delta::aquery::{
-    ActionGraphContainer, AqueryAction, AqueryArtifact, AqueryTarget, DepSetOfFiles,
-    FallbackReason, FastPathPolicy, FastPathResult, FileChange, FileChangeKind,
-    InvertedActionIndex, PathFragment, StreamedAqueryReader, query_action_index,
+    ActionGraphContainer, AqueryAction, AqueryArtifact, AqueryTarget, DepSetOfFiles, FileChange,
+    FileChangeKind, InvertedActionIndex, PathFragment, StreamedAqueryReader, query_action_index,
 };
 use bazel_delta::bazel::{BazelQueryOptions, discover_default_seeds, query_build_graph};
 use bazel_delta::cache::FileHashCache;
@@ -955,48 +954,77 @@ fn ax_aquery_03_canonical_main_repo_double_at_normalization() {
 
 #[test]
 fn ax_aquery_04_overlay_and_scoped_patch_preserve_tree_artifacts_and_downgrade_cert() {
-    // Part (a): `attach_declared_overlay` preserves TreeArtifact prefix for widened discovering action.
+    // Part (a): `attach_declared_overlay` preserves BOTH workspace source TreeArtifacts
+    // (`app/src_tree`) and generated TreeArtifacts (`bazel-out/gen_tree` produced by `//gen:tree`)
+    // for a widened `discovers_inputs` action through `Skr1Index -> Tgr1Index` contraction.
     let pruned_c = ActionGraphContainer {
         path_fragments: vec![
             PathFragment { id: 1, label: "app/main.cc".into(), parent_id: 0 },
             PathFragment { id: 2, label: "bazel-out/app/main.o".into(), parent_id: 0 },
+            PathFragment { id: 3, label: "gen/spec.txt".into(), parent_id: 0 },
+            PathFragment { id: 4, label: "bazel-out/gen_tree".into(), parent_id: 0 },
         ],
         artifacts: vec![
             AqueryArtifact { id: 10, path_fragment_id: 1, is_tree_artifact: false },
             AqueryArtifact { id: 11, path_fragment_id: 2, is_tree_artifact: false },
+            AqueryArtifact { id: 12, path_fragment_id: 3, is_tree_artifact: false },
+            AqueryArtifact { id: 13, path_fragment_id: 4, is_tree_artifact: true },
         ],
-        dep_set_of_files: vec![DepSetOfFiles {
-            id: 20,
-            transitive_dep_set_ids: vec![],
-            direct_artifact_ids: vec![10],
-        }],
-        targets: vec![AqueryTarget { id: 30, label: "//app:bin".into(), rule_class_id: 1 }],
-        actions: vec![AqueryAction {
-            target_id: 30,
-            mnemonic: "CppCompile".into(),
-            discovers_inputs: true,
-            input_dep_set_ids: vec![20],
-            output_ids: vec![11],
-            primary_output_id: 11,
-            ..Default::default()
-        }],
+        dep_set_of_files: vec![
+            DepSetOfFiles {
+                id: 20,
+                transitive_dep_set_ids: vec![],
+                direct_artifact_ids: vec![10],
+            },
+            DepSetOfFiles {
+                id: 21,
+                transitive_dep_set_ids: vec![],
+                direct_artifact_ids: vec![12],
+            },
+        ],
+        targets: vec![
+            AqueryTarget { id: 30, label: "//app:bin".into(), rule_class_id: 1 },
+            AqueryTarget { id: 31, label: "//gen:tree".into(), rule_class_id: 1 },
+        ],
+        actions: vec![
+            AqueryAction {
+                target_id: 30,
+                mnemonic: "CppCompile".into(),
+                discovers_inputs: true,
+                input_dep_set_ids: vec![20],
+                output_ids: vec![11],
+                primary_output_id: 11,
+                ..Default::default()
+            },
+            AqueryAction {
+                target_id: 31,
+                mnemonic: "GenTree".into(),
+                discovers_inputs: false,
+                input_dep_set_ids: vec![21],
+                output_ids: vec![13],
+                primary_output_id: 13,
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
     let declared_c = ActionGraphContainer {
         path_fragments: vec![
             PathFragment { id: 1, label: "app/main.cc".into(), parent_id: 0 },
             PathFragment { id: 2, label: "bazel-out/app/main.o".into(), parent_id: 0 },
-            PathFragment { id: 3, label: "bazel-out/gen_tree".into(), parent_id: 0 },
+            PathFragment { id: 3, label: "app/src_tree".into(), parent_id: 0 },
+            PathFragment { id: 4, label: "bazel-out/gen_tree".into(), parent_id: 0 },
         ],
         artifacts: vec![
             AqueryArtifact { id: 10, path_fragment_id: 1, is_tree_artifact: false },
             AqueryArtifact { id: 11, path_fragment_id: 2, is_tree_artifact: false },
             AqueryArtifact { id: 12, path_fragment_id: 3, is_tree_artifact: true },
+            AqueryArtifact { id: 13, path_fragment_id: 4, is_tree_artifact: true },
         ],
         dep_set_of_files: vec![DepSetOfFiles {
             id: 20,
             transitive_dep_set_ids: vec![],
-            direct_artifact_ids: vec![10, 12],
+            direct_artifact_ids: vec![10, 12, 13],
         }],
         targets: vec![AqueryTarget { id: 30, label: "//app:bin".into(), rule_class_id: 1 }],
         actions: vec![AqueryAction {
@@ -1027,96 +1055,85 @@ fn ax_aquery_04_overlay_and_scoped_patch_preserve_tree_artifacts_and_downgrade_c
     assert!(
         base.tree_artifact_prefixes
             .iter()
+            .any(|(p, _)| p == "app/src_tree"),
+        "attach_declared_overlay must preserve source TreeArtifact prefix"
+    );
+    assert!(
+        base.tree_artifact_prefixes
+            .iter()
             .any(|(p, _)| p == "bazel-out/gen_tree"),
-        "attach_declared_overlay must preserve TreeArtifact prefix"
+        "attach_declared_overlay must preserve generated TreeArtifact prefix"
     );
 
-    // Stale drift on `app/main.cc` widens action 0; a PR touching a child under `bazel-out/gen_tree`
-    // MUST reach `//app:bin`.
-    let res = base.evaluate_pr(
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "linux",
-        &[FileChange { kind: FileChangeKind::Modified, path: "app/main.cc".into() }],
-        &[FileChange { kind: FileChangeKind::Modified, path: "bazel-out/gen_tree/sub/h.h".into() }],
-        &FastPathPolicy::default(),
-    );
-    match res {
-        FastPathResult::FastPath { targets, widened_actions } => {
-            assert_eq!(widened_actions, 1);
-            assert!(targets.contains("//app:bin"));
+    // Stale drift on `app/main.cc` widens `//app:bin`; BOTH a source-tree child edit
+    // (`app/src_tree/sub/h.h`) AND an upstream producer input (`gen/spec.txt` -> `bazel-out/gen_tree`)
+    // MUST reach `//app:bin` through TGR1 contraction.
+    let tgr_with_ov = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&base, None));
+    let drift = [CanonicalChange {
+        kind: ChangeKind::Modified,
+        path: CanonicalPath::parse("app/main.cc").unwrap(),
+    }];
+    for pr_path in ["app/src_tree/sub/h.h", "gen/spec.txt"] {
+        let pr_tree = [CanonicalChange {
+            kind: ChangeKind::Modified,
+            path: CanonicalPath::parse(pr_path).unwrap(),
+        }];
+        match tgr_with_ov.eval_raw(&Tgr1EvalRequest {
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            pr_flags_hash: "linux",
+            require_flags_match: true,
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&drift),
+            pr_changes: &pr_tree,
+            lock: &LockChange::Unchanged,
+            extra_full_globs: &[],
+            include_suites: &[],
+            needs_exact_patterns: false,
+            base_sha_mq_mode: false,
+        }) {
+            Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
+                let labels: Vec<&str> = raw_target_ids
+                    .iter()
+                    .map(|&id| tgr_with_ov.targets()[id as usize].label.as_str())
+                    .collect();
+                assert!(
+                    labels.contains(&"//app:bin"),
+                    "TGR1 must reach //app:bin via overlay TreeArtifact for {pr_path}, got {labels:?}"
+                );
+            }
+            other => panic!(
+                "expected Resolved hitting //app:bin via overlay TreeArtifact for {pr_path}, got {other:?}"
+            ),
         }
-        other => panic!("expected FastPath hitting //app:bin via overlay TreeArtifact, got {other:?}"),
     }
 
-    // Part (b): `patch_from_scoped` preserves new TreeArtifact AND downgrades `includes_declared_inputs`.
-    let mut certified = declared;
-    certified.includes_declared_inputs = true;
-
-    let scoped_c = ActionGraphContainer {
-        path_fragments: vec![
-            PathFragment { id: 1, label: "app/main.cc".into(), parent_id: 0 },
-            PathFragment { id: 2, label: "bazel-out/app/main.o".into(), parent_id: 0 },
-            PathFragment { id: 3, label: "bazel-out/patched_tree".into(), parent_id: 0 },
-        ],
-        artifacts: vec![
-            AqueryArtifact { id: 10, path_fragment_id: 1, is_tree_artifact: false },
-            AqueryArtifact { id: 11, path_fragment_id: 2, is_tree_artifact: false },
-            AqueryArtifact { id: 12, path_fragment_id: 3, is_tree_artifact: true },
-        ],
-        dep_set_of_files: vec![DepSetOfFiles {
-            id: 20,
-            transitive_dep_set_ids: vec![],
-            direct_artifact_ids: vec![10, 12],
-        }],
-        targets: vec![AqueryTarget { id: 30, label: "//app:bin".into(), rule_class_id: 1 }],
-        actions: vec![AqueryAction {
-            target_id: 30,
-            mnemonic: "CppCompile".into(),
-            discovers_inputs: true,
-            input_dep_set_ids: vec![20],
-            output_ids: vec![11],
-            primary_output_id: 11,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let mut scoped_pruned = InvertedActionIndex::from_streamed_proto(
-        Cursor::new(encode_aquery_container(&scoped_c)),
+    // Without declared overlay, stale drift hitting a discovering target MUST fail closed.
+    let pruned_only = InvertedActionIndex::from_streamed_proto(
+        Cursor::new(encode_aquery_container(&pruned_c)),
         "cccccccccccccccccccccccccccccccccccccccc",
         "linux",
     )
     .unwrap();
-    scoped_pruned.includes_declared_inputs = false;
-
-    certified.patch_from_scoped(&scoped_pruned, "cccccccccccccccccccccccccccccccccccccccc");
+    let tgr_no_ov = Tgr1Index::from_skr1(&Skr1Index::from_action_index(&pruned_only, None));
+    let drift_no_ov = tgr_no_ov.eval_raw(&Tgr1EvalRequest {
+        base_sha: "dddddddddddddddddddddddddddddddddddddddd",
+        pr_flags_hash: "linux",
+        require_flags_match: true,
+        allow_stale_drift_widening: true,
+        drift: DriftInput::Available(&drift),
+        pr_changes: &[CanonicalChange {
+            kind: ChangeKind::Modified,
+            path: CanonicalPath::parse("app/other.h").unwrap(),
+        }],
+        lock: &LockChange::Unchanged,
+        extra_full_globs: &[],
+        include_suites: &[],
+        needs_exact_patterns: false,
+        base_sha_mq_mode: false,
+    });
     assert!(
-        !certified.includes_declared_inputs,
-        "patching from a pruned scoped index MUST clear includes_declared_inputs"
-    );
-    assert!(
-        certified
-            .tree_artifact_prefixes
-            .iter()
-            .any(|(p, _)| p == "bazel-out/patched_tree"),
-        "patch_from_scoped must preserve TreeArtifact prefix"
-    );
-    let (_, tree_hits) = certified.query_impacted(
-        &["bazel-out/patched_tree/nested/file.h"],
-        &FxHashSet::default(),
-    );
-    assert!(tree_hits.contains("//app:bin"));
-
-    // Subsequent stale drift on the patched discovering action MUST fail closed (MissingDeclaredOverlay).
-    let drift_after_patch = certified.evaluate_pr(
-        "dddddddddddddddddddddddddddddddddddddddd",
-        "linux",
-        &[FileChange { kind: FileChangeKind::Modified, path: "app/main.cc".into() }],
-        &[FileChange { kind: FileChangeKind::Modified, path: "app/other.h".into() }],
-        &FastPathPolicy::default(),
-    );
-    assert_eq!(
-        drift_after_patch,
-        FastPathResult::Fallback(FallbackReason::MissingDeclaredOverlay)
+        matches!(drift_no_ov, Skr1RawOutcome::Fallback(_)),
+        "stale drift on discovering target without declared overlay must fail closed, got {drift_no_ov:?}"
     );
 }
 
@@ -1194,7 +1211,7 @@ fn ax_aquery_05_deps_external_action_intermediaries_preserved() {
         Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
             let labels: BTreeSet<&str> = raw_target_ids
                 .iter()
-                .map(|&id| tgr1.targets[id as usize].label.as_str())
+                .map(|&id| tgr1.targets()[id as usize].label.as_str())
                 .collect();
             assert!(
                 labels.contains("//app:bin"),
@@ -1611,13 +1628,13 @@ fn ax_cfg_01_order_sensitive_bazel_arg_fingerprinting() {
             &["-c", "opt", "-c", "dbg", "--color=yes", "--lockfile_mode=off", "--noshow_progress"],
         );
 
-        assert!(t_opt_dbg.flags_hash.starts_with("args:"));
+        assert!(t_opt_dbg.flags_hash().starts_with("args:"));
         assert_ne!(
-            t_opt_dbg.flags_hash, t_dbg_opt.flags_hash,
+            t_opt_dbg.flags_hash(), t_dbg_opt.flags_hash(),
             "order of --bazel-arg flags MUST change flags_hash (-c opt -c dbg != -c dbg -c opt)"
         );
         assert_eq!(
-            t_opt_dbg.flags_hash, t_opt_dbg_ui.flags_hash,
+            t_opt_dbg.flags_hash(), t_opt_dbg_ui.flags_hash(),
             "non-semantic UI/lockfile flags must not alter flags_hash"
         );
 
@@ -1628,7 +1645,7 @@ fn ax_cfg_01_order_sensitive_bazel_arg_fingerprinting() {
         }];
         let outcome = t_opt_dbg.eval_raw(&Tgr1EvalRequest {
             base_sha: &head_sha,
-            pr_flags_hash: &t_dbg_opt.flags_hash,
+            pr_flags_hash: &t_dbg_opt.flags_hash(),
             require_flags_match: true,
             allow_stale_drift_widening: true,
             drift: DriftInput::Available(&[]),

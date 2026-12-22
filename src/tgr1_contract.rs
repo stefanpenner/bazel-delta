@@ -15,7 +15,7 @@ use crate::tgr1::{
     TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE, TGR1_TARGET_DISCOVERS_INPUTS,
     TGR1_TARGET_IS_MANUAL, TGR1_TARGET_IS_MQ_ALWAYS_VERIFY, TGR1_TARGET_IS_MQ_BARRIER,
     TGR1_TARGET_IS_MQ_IGNORE_AFFECTED, TGR1_TARGET_IS_TEST, TGR1_TARGET_IS_TEST_SUITE, Tgr1Index,
-    Tgr1Target,
+    Tgr1IndexRaw, Tgr1Target,
 };
 use crate::wire::Csr;
 
@@ -551,7 +551,7 @@ impl Tgr1Index {
             feature_flags |= TGR1_FEAT_WORKSPACE_COMPLETE;
         }
 
-        let mut out = Self {
+        Tgr1Index::admit(Tgr1IndexRaw {
             feature_flags,
             created_at_secs: skr1.created_at_secs,
             baseline_sha: skr1.baseline_sha.clone(),
@@ -575,12 +575,8 @@ impl Tgr1Index {
             dir_tree_targets: Csr::from_adj(&d_tt),
             ext_repo_names,
             ext_repo_targets,
-            pkg_targets: Csr::default(),
-            member_to_suites: Csr::default(),
-            label_to_target: FxHashMap::default(),
-        };
-        out.rebuild_derived();
-        out
+        })
+        .expect("contracted TGR1 must satisfy all admission invariants")
     }
 }
 
