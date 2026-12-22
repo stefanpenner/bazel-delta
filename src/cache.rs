@@ -4,21 +4,19 @@
 //! Stored in a compact zstd-compressed binary file (`BDLC` v3), written atomically.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use rustc_hash::FxHashMap;
 
-use crate::hasher::hash_file;
+use crate::fs_atomic::write_atomic_with;
 
 const MAGIC: &[u8; 4] = b"BDLC";
 const VERSION: u8 = 3;
 const MAX_BDLC_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BDLC_ENTRIES: usize = 2_000_000;
 const MAX_BDLC_PATH_BYTES: usize = 1024 * 1024;
-static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStatKey {
@@ -55,34 +53,7 @@ impl FileHashCache {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache");
-        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        let write_res = (|| -> io::Result<()> {
-            let file = File::create(&tmp_path)?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            self.write_to(&mut writer)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
+        write_atomic_with(path, 256 * 1024, |w| self.write_to(w))
     }
 
     pub fn len(&self) -> usize {
@@ -107,9 +78,16 @@ impl FileHashCache {
 
     /// Hashes `path` using the cache if valid; returns `(digest, Option<FileStatKey>, cache_hit)`.
     /// Directories and symlinks bypass the stat cache so nested/target edits are never missed.
-    pub fn hash_or_get(&self, path: &Path) -> io::Result<([u8; 32], Option<FileStatKey>, bool)> {
+    pub fn hash_or_get_with<F>(
+        &self,
+        path: &Path,
+        compute: F,
+    ) -> io::Result<([u8; 32], Option<FileStatKey>, bool)>
+    where
+        F: FnOnce(&Path) -> io::Result<[u8; 32]>,
+    {
         let Some(key) = stat_key(path)? else {
-            let digest = hash_file(path)?;
+            let digest = compute(path)?;
             return Ok((digest, None, false));
         };
         let path_str = path.to_string_lossy();
@@ -118,7 +96,7 @@ impl FileHashCache {
                 return Ok((digest, Some(key), true));
             }
         }
-        let digest = hash_file(path)?;
+        let digest = compute(path)?;
         Ok((digest, Some(key), false))
     }
 

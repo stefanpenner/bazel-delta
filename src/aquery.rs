@@ -303,21 +303,7 @@ pub struct InvertedActionIndex {
     pub known_source_files: FxHashSet<String>,
 }
 
-/// Git diff entry status (`git diff --name-status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileChangeKind {
-    Modified,
-    Added,
-    Deleted,
-    Renamed,
-    TypeChanged,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileChange {
-    pub kind: FileChangeKind,
-    pub path: String,
-}
+pub use crate::git::{FileChange, FileChangeKind};
 
 /// Reason why the PR fast path fell back to a Bazel query/cquery.
 #[derive(Debug, Clone, PartialEq, Eq)]

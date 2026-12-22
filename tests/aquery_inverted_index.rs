@@ -1876,7 +1876,7 @@ genrule(
             String::from_utf8_lossy(&idx_out.stderr)
         );
 
-        let idx = bazel_delta::skr1::ReverseIndex::read_from_path(&idx_path).unwrap();
+        let idx = bazel_delta::baseline::ReverseIndex::read_from_path(&idx_path).unwrap();
         assert_eq!(
             idx.format_name(),
             expected_fmt,

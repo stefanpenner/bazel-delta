@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -18,56 +18,17 @@ use crate::policy::{
     discover_global_seeds, extract_explicit_universe_suites, observe_git_revision_state,
 };
 use crate::tcb::{
-    self, MqTargetMeta, classify_mq_item, precheck_mq_path, validate_mq_item_paths,
+    self, CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
+    Skr1RawOutcome, classify_mq_item, precheck_mq_path, validate_mq_item_paths,
+};
+use crate::tgr1::{
+    TGR1_FEAT_FILE_DEPS, TGR1_FEAT_TARGET_META, TGR1_FEAT_WORKSPACE_COMPLETE,
+    TGR1_TARGET_IS_MANUAL, TGR1_TARGET_IS_MQ_ALWAYS_VERIFY, TGR1_TARGET_IS_MQ_BARRIER,
+    TGR1_TARGET_IS_MQ_IGNORE_AFFECTED, TGR1_TARGET_IS_TEST, TGR1_TARGET_IS_TEST_SUITE,
+    Tgr1EvalRequest, Tgr1Index,
 };
 
-/// Scope classification for a single commit/item (matches `git-mq` JSON v1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ImpactMode {
-    Scoped,
-    #[default]
-    Barrier,
-}
-
-/// Low-cardinality cause classification whenever an item falls back to `ImpactMode::Barrier`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum BarrierClass {
-    #[default]
-    None,
-    Structural,
-    MqBarrierTag,
-    ModuleRef,
-    Untracked,
-    ErrorOrTimeout,
-}
-
-/// Full impact result for one candidate change (matches `git-mq` JSON v1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ItemImpact {
-    pub mode: ImpactMode,
-    #[serde(default)]
-    pub barrier_class: BarrierClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub affected: Vec<String>,
-    #[serde(default)]
-    pub verify: Vec<String>,
-}
-
-impl ItemImpact {
-    pub fn barrier_with(class: BarrierClass, reason: impl Into<String>) -> Self {
-        Self {
-            mode: ImpactMode::Barrier,
-            barrier_class: class,
-            reason: Some(reason.into()),
-            affected: Vec::new(),
-            verify: Vec::new(),
-        }
-    }
-}
+pub use crate::tcb::{BarrierClass, ImpactMode, ItemImpact};
 
 /// Optional explicit per-file Git status (`A`/`M`/`D`/`R`/`T`) for a candidate change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,3 +496,318 @@ fn nearest_nonroot_pkg(
 // Synthetic MQ precision & cross-engine regressions (including `new_file_in_crate_does_not_trigger_cargo_toml_mq_barrier`)
 // are consolidated in `tests/nemesis_model.rs::named_precision_policy_and_migrated_regression_corpus`
 // and `nemesis_mq_metamorphic_and_fallback_conservatism` across BuildGraph, SKR1, and TGR1.
+
+
+pub fn evaluate_mq_batch_tgr1(
+    idx: &Tgr1Index,
+    workspace: &Path,
+    base_sha: &str,
+    cfg: &MqImpactConfig,
+    changes: &[ImpactChange],
+    expected_flags_hash: Option<&str>,
+) -> Result<BTreeMap<String, ItemImpact>> {
+    if (idx.feature_flags & TGR1_FEAT_TARGET_META) == 0 {
+        bail!("TGR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
+    }
+    if (idx.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0 {
+        bail!("TGR1 index lacks FEAT_WORKSPACE_COMPLETE; falling back to Bazel for mq-impact");
+    }
+    let mut seen_ids = HashSet::with_capacity(changes.len());
+    for item in changes {
+        if !seen_ids.insert(item.id.as_str()) {
+            bail!("duplicate item id `{}` in mq-impact batch", item.id);
+        }
+    }
+
+    let seeds = discover_global_seeds(workspace);
+    let module_paths = &seeds.module_ref_paths;
+    let extra_globals = &seeds.posix_paths;
+
+    let always_verify: BTreeSet<String> = idx
+        .targets
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
+        .map(|t| t.label.clone())
+        .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
+    let ignore_affected: HashSet<String> = idx
+        .targets
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
+        .map(|t| t.label.clone())
+        .chain(always_verify.iter().cloned())
+        .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
+
+    if idx.baseline_sha.is_empty()
+        || base_sha.is_empty()
+        || idx.baseline_sha == "HEAD"
+        || base_sha == "HEAD"
+    {
+        bail!("unauthenticated baseline_sha or base_sha for TGR1 mq-impact");
+    }
+    let canon_drift = if idx.baseline_sha != base_sha {
+        let raw_drift = crate::git::git_name_status(workspace, &idx.baseline_sha, base_sha).with_context(|| {
+            format!(
+                "failed to compute drift {}..{base_sha}; refusing stale TGR1",
+                idx.baseline_sha
+            )
+        })?;
+        crate::git::canonicalize_file_changes(&raw_drift)?
+    } else {
+        Vec::new()
+    };
+
+    let explicit_suites = extract_explicit_universe_suites(&cfg.universe);
+    for suite in &explicit_suites {
+        if !idx.has_suite(suite) {
+            bail!("requested universe suite {suite} is not indexed in TGR1");
+        }
+    }
+    let suite_members = idx.expand_suites(&explicit_suites);
+    let pr_flags = expected_flags_hash.unwrap_or("");
+    let no_lock = LockChange::Unchanged;
+    let has_file_deps = (idx.feature_flags & TGR1_FEAT_FILE_DEPS) != 0;
+
+    let mut results = BTreeMap::new();
+    for item in changes {
+        let raw_fcs: Vec<(String, String)> = item
+            .file_changes
+            .iter()
+            .map(|fc| (fc.status.clone(), fc.path.clone()))
+            .collect();
+        let (canon_paths, explicit_fcs) = match crate::tcb::validate_mq_item_paths(&item.paths, &raw_fcs) {
+            Ok(pair) => pair,
+            Err(err) => {
+                results.insert(
+                    item.id.clone(),
+                    ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, err.to_string()),
+                );
+                continue;
+            }
+        };
+        let all_paths: Vec<&str> = if !explicit_fcs.is_empty() {
+            explicit_fcs.iter().map(|c| c.path.as_str()).collect()
+        } else {
+            canon_paths.iter().map(CanonicalPath::as_str).collect()
+        };
+        if all_paths.is_empty() {
+            results.insert(
+                item.id.clone(),
+                ItemImpact {
+                    mode: ImpactMode::Scoped,
+                    barrier_class: BarrierClass::None,
+                    reason: None,
+                    affected: Vec::new(),
+                    verify: always_verify.iter().cloned().collect(),
+                },
+            );
+            continue;
+        }
+
+        let known_pkg = |pkg: &str| idx.pkg_id(pkg).is_some();
+        let mut precheck_hit = None;
+        for &norm in &all_paths {
+            if let Some(hit) =
+                crate::tcb::precheck_mq_path(norm, extra_globals, &cfg.barrier_paths, module_paths, known_pkg)
+            {
+                precheck_hit = Some(hit);
+                break;
+            }
+            // P0-9: Barrier `.bzl` when FileDeps is absent or the `.bzl` isn't indexed.
+            if tcb::is_bzl_file(norm)
+                && (!has_file_deps
+                    || idx
+                        .file_dep_paths
+                        .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                        .is_err())
+            {
+                precheck_hit = Some((
+                    BarrierClass::Structural,
+                    format!("unindexed or uncovered .bzl changed: {norm}"),
+                ));
+                break;
+            }
+            if !tcb::is_build_file(norm)
+                && !tcb::is_bzl_file(norm)
+                && idx
+                    .file_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_err()
+                && idx
+                    .file_dep_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_err()
+            {
+                let in_nonroot_pkg = idx
+                    .containing_pkg_id(norm)
+                    .is_some_and(|pid| !idx.packages[pid as usize].is_empty());
+                if !in_nonroot_pkg {
+                    precheck_hit = Some((
+                        BarrierClass::Untracked,
+                        format!("path outside Bazel targets: {norm}"),
+                    ));
+                    break;
+                }
+            }
+        }
+        // P0-8: Explicit Added/Deleted/TypeChanged BUILD file alters package boundaries -> Structural!
+        if precheck_hit.is_none() {
+            for ch in &explicit_fcs {
+                if tcb::is_build_file(ch.path.as_str()) && ch.kind != ChangeKind::Modified {
+                    precheck_hit = Some((
+                        BarrierClass::Structural,
+                        format!("package boundary BUILD {:?}: {}", ch.kind, ch.path.as_str()),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some((class, reason)) = precheck_hit {
+            results.insert(item.id.clone(), ItemImpact::barrier_with(class, reason));
+            continue;
+        }
+
+        let file_changes: Vec<CanonicalChange> = if !explicit_fcs.is_empty() {
+            explicit_fcs
+        } else {
+            let mut fcs = Vec::with_capacity(canon_paths.len());
+            for cp in &canon_paths {
+                let norm = cp.as_str();
+                let in_index = idx
+                    .file_paths
+                    .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                    .is_ok()
+                    || idx
+                        .file_dep_paths
+                        .binary_search_by(|k| k.as_bytes().cmp(norm.as_bytes()))
+                        .is_ok();
+                let exists_at_base = workspace.join(norm).exists();
+                if !in_index {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Added,
+                        path: cp.clone(),
+                    });
+                } else if !exists_at_base {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Deleted,
+                        path: cp.clone(),
+                    });
+                } else {
+                    fcs.push(CanonicalChange {
+                        kind: ChangeKind::Modified,
+                        path: cp.clone(),
+                    });
+                    if idx.is_in_listed_dir(norm) {
+                        fcs.push(CanonicalChange {
+                            kind: ChangeKind::Deleted,
+                            path: cp.clone(),
+                        });
+                    }
+                }
+            }
+            fcs
+        };
+
+        let req = Tgr1EvalRequest {
+            base_sha,
+            pr_flags_hash: pr_flags,
+            require_flags_match: expected_flags_hash.is_some(),
+            allow_stale_drift_widening: true,
+            drift: DriftInput::Available(&canon_drift),
+            pr_changes: &file_changes,
+            lock: &no_lock,
+            extra_full_globs: extra_globals,
+            include_suites: &explicit_suites,
+            needs_exact_patterns: false,
+            base_sha_mq_mode: true,
+        };
+
+        match idx.eval_raw(&req) {
+            Skr1RawOutcome::Fallback(reason) => {
+                bail!("TGR1 fallback for item {}: {reason}", item.id);
+            }
+            Skr1RawOutcome::Resolved {
+                raw_target_ids,
+                wildcards,
+                full_rebuild,
+                ..
+            } => {
+                let reached = raw_target_ids.into_iter().map(|tid| {
+                    let t = &idx.targets[tid as usize];
+                    let is_suite = (t.flags & TGR1_TARGET_IS_TEST_SUITE) != 0
+                        || t.rule_class == "test_suite";
+                    MqTargetMeta {
+                        label: &t.label,
+                        rule_class: &t.rule_class,
+                        is_test: (t.flags & TGR1_TARGET_IS_TEST) != 0,
+                        is_manual: (t.flags & TGR1_TARGET_IS_MANUAL) != 0,
+                        is_suite,
+                        is_mq_barrier: (t.flags & TGR1_TARGET_IS_MQ_BARRIER) != 0,
+                        is_mq_always_verify: (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0,
+                        is_mq_ignore_affected: (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0,
+                        in_explicit_suite: suite_members.contains(&tid),
+                    }
+                });
+                let impact = crate::tcb::classify_mq_item(
+                    None,
+                    full_rebuild,
+                    reached,
+                    &wildcards,
+                    &always_verify,
+                    &ignore_affected,
+                );
+                results.insert(item.id.clone(), impact);
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Runs `git -c core.quotePath=false diff --raw --no-renames --relative -z <base>..<head>`
+/// (or `<base>` vs working tree + untracked files if `head` is empty) and strictly parses every
+/// mode, status byte, and UTF-8 path (R2-#10: rejects unknown statuses, truncated records, and
+/// non-UTF8; P0.6: upgrades symlink `120000` modifications to `TypeChanged` so stale-drift
+/// widening fails closed when symlink targets change).
+
+impl crate::baseline::ReverseIndex {
+    pub fn evaluate_mq_batch(
+        &self,
+        workspace: &Path,
+        base_sha: &str,
+        cfg: &MqImpactConfig,
+        changes: &[ImpactChange],
+        expected_flags_hash: Option<&str>,
+    ) -> Result<BTreeMap<String, ItemImpact>> {
+        evaluate_mq_batch_tgr1(
+            &self.index,
+            workspace,
+            base_sha,
+            cfg,
+            changes,
+            expected_flags_hash,
+        )
+    }
+}
+
+impl crate::skr1::Skr1Index {
+    /// Evaluates a `git-mq` batch by converting this legacy `SKR1` index into `TGR1` and
+    /// running the single `Tgr1Index` evaluation engine (`evaluate_mq_batch_tgr1`).
+    pub fn evaluate_mq_batch(
+        &self,
+        workspace: &Path,
+        base_sha: &str,
+        cfg: &MqImpactConfig,
+        changes: &[ImpactChange],
+        expected_flags_hash: Option<&str>,
+    ) -> Result<BTreeMap<String, ItemImpact>> {
+        evaluate_mq_batch_tgr1(
+            &crate::tgr1::Tgr1Index::from_skr1(self),
+            workspace,
+            base_sha,
+            cfg,
+            changes,
+            expected_flags_hash,
+        )
+    }
+}

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Lightweight, dependency-free path glob matcher supporting `*`, `?`, and `**`.
 
 /// Returns `true` if workspace-relative `path` matches `pattern`.

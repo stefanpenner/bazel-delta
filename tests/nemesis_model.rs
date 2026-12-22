@@ -24,13 +24,14 @@ use bazel_delta::mq_impact::{
     BarrierClass, ImpactChange, ImpactFileChange, ImpactMode, MqImpactConfig,
     analyze_changes_against_graph,
 };
+use bazel_delta::baseline::{IndexWireFormat, ReverseIndex};
+use bazel_delta::mq_impact::evaluate_mq_batch_tgr1;
 use bazel_delta::proto::{Rule, StreamedProtoReader, Target, encode_streamed_target, target_type};
 use bazel_delta::skr1::{
     Csr, FEAT_FILE_DEPS, FEAT_INCLUDE_ROOTS, FEAT_LISTING_DEPS, FEAT_TARGET_META,
-    FEAT_WORKSPACE_COMPLETE, IndexWireFormat, ReverseIndex, Skr1Action, Skr1Artifact,
-    Skr1EvalOptions, Skr1EvalOutcome, Skr1Index, Skr1Target, TARGET_IS_MANUAL,
-    TARGET_IS_MQ_BARRIER, TARGET_IS_TEST, TARGET_IS_TEST_SUITE, crc32_ieee,
-    evaluate_mq_batch_tgr1,
+    FEAT_WORKSPACE_COMPLETE, Skr1Action, Skr1Artifact, Skr1EvalOptions, Skr1EvalOutcome,
+    Skr1Index, Skr1Target, TARGET_IS_MANUAL, TARGET_IS_MQ_BARRIER, TARGET_IS_TEST,
+    TARGET_IS_TEST_SUITE, crc32_ieee,
 };
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotEntry, SnapshotFormat, SnapshotProvenance, diff_snapshots,

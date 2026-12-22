@@ -34,7 +34,9 @@ use bazel_delta::proto::{
     Attribute, Rule, Selector, SelectorEntry, SelectorList, SourceFile, StreamedCqueryReader,
     StreamedProtoReader, Target, encode_streamed_target, target_type,
 };
-use bazel_delta::skr1::{ReverseIndex, Skr1Index, git_name_status, write_tgr1_atomic};
+use bazel_delta::baseline::{ReverseIndex, write_tgr1_atomic};
+use bazel_delta::git::git_name_status;
+use bazel_delta::skr1::Skr1Index;
 use bazel_delta::snapshot::{Snapshot, SnapshotFormat, SnapshotProvenance};
 use bazel_delta::tcb::{
     CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, Skr1RawOutcome,

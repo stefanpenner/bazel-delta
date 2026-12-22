@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 /// Discovered global invalidation seeds and `MODULE.bazel` referenced files for a workspace.
 #[derive(Debug, Clone, Default)]
@@ -239,69 +238,7 @@ pub struct GitRevisionState {
     pub workspace_clean: bool,
 }
 
-/// Resolves a Git ref to its full 40-hex commit SHA.
-pub fn git_rev_parse(workspace: &Path, rev: &str) -> Option<String> {
-    if rev.is_empty() {
-        return None;
-    }
-    let out = Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--verify", rev])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-/// Resolves `<git-common-dir>` as an absolute (or workspace-joined) path for worktrees and primary checkouts.
-pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(&raw);
-    Some(if p.is_absolute() { p } else { workspace.join(p) })
-}
-
-/// Returns true iff `workspace` is a clean Git working tree (ignoring Bazel's own root
-/// convenience symlinks like `bazel-bin`/`bazel-out`/`bazel-testlogs`/`bazel-<ws>`).
-/// Returns false on non-Git dirs or Git errors (fail closed for provenance attribution).
-pub fn git_workspace_is_clean(workspace: &Path) -> bool {
-    let Ok(out) = Command::new("git")
-        .current_dir(workspace)
-        .args(["status", "--porcelain"])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().all(|line| {
-        if let Some(rel) = line.strip_prefix("?? ") {
-            let trimmed = rel.trim();
-            if !trimmed.contains('/') && trimmed.starts_with("bazel-") {
-                let p = workspace.join(trimmed);
-                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
-}
+pub use crate::git::{git_common_dir, git_rev_parse, git_workspace_is_clean};
 
 /// Observes `HEAD`, optional `base`/`head` commit SHAs, checkout alignment, and tree cleanliness.
 pub fn observe_git_revision_state(
@@ -371,8 +308,8 @@ pub fn index_flags_fingerprint(flags_hash: &str, bazel_args: &[String]) -> Strin
             h.update(&(a.len() as u64).to_le_bytes());
             h.update(a.as_bytes());
         }
-        let hex = crate::hasher::hex_encode(h.finalize().as_bytes());
-        format!("args:{}", &hex[..16])
+        let hex = h.finalize().to_hex();
+        format!("args:{}", &hex.as_str()[..16])
     } else {
         flags_hash.to_string()
     }

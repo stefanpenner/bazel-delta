@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use crate::tcb::TcbError;
+use crate::wire::TcbError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeContentDigest {

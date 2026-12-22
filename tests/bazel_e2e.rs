@@ -454,7 +454,7 @@ fn git_aware_diff_detects_file_and_lockfile_changes() {
     assert_eq!(files, vec!["MODULE.bazel.lock", "pkg/foo.go"]);
 
     // Also verify the production strict `git_name_status` and `diff_bzlmod_lockfile_strict` paths!
-    let strict_changes = bazel_delta::skr1::git_name_status(ws, "HEAD~1", "HEAD").unwrap();
+    let strict_changes = bazel_delta::git::git_name_status(ws, "HEAD~1", "HEAD").unwrap();
     let strict_paths: Vec<&str> = strict_changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(strict_paths, vec!["MODULE.bazel.lock", "pkg/foo.go"]);
 

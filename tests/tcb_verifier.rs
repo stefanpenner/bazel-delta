@@ -1622,3 +1622,250 @@ fn r2_01_11_real_bazel_subpackage_boundary_and_mq_schema_version_e2e() {
         "R2-#1: adding p/sub/BUILD.bazel must seed parent //p:sources! Got: {targets:?}"
     );
 }
+
+/// Real-Bazel + Real-Git Boundary Witness (Codex Astra Counterexample #14):
+/// Stale drift modifying a symlinked `.bzl` referent (`p/defs.bzl -> ../shared/rules.star`,
+/// where the referent does NOT end in `.bzl`) changes graph structure without looking like a
+/// `.bzl` filename edit. TGR1 MUST recognize the indexed `file_dep_paths` referent during stale
+/// drift and fail closed to Bazel so a subsequent PR editing a newly wired source is never missed!
+#[cfg(unix)]
+#[test]
+fn real_bazel_stale_drift_symlinked_bzl_referent_fails_closed() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        if std::env::var("BAZEL_DELTA_REQUIRE_BAZEL").ok().as_deref() == Some("1") {
+            panic!("BAZEL_DELTA_REQUIRE_BAZEL=1 set but bazel not found");
+        }
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let _bazel_guard = common::BazelShutdownGuard::new(ws);
+
+    fs::write(ws.join("MODULE.bazel"), "module(name = \"sym_bzl_drift\", version = \"0.1.0\")\n").unwrap();
+    fs::create_dir_all(ws.join("shared")).unwrap();
+    fs::create_dir_all(ws.join("p")).unwrap();
+    fs::write(
+        ws.join("shared/rules.star"),
+        "def my_app(name):\n    native.genrule(name = name, srcs = [\"old.txt\"], outs = [name + \".out\"], cmd = \"cp $< $@\")\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../shared/rules.star", ws.join("p/defs.bzl")).unwrap();
+    fs::write(ws.join("p/BUILD.bazel"), "load(\"//p:defs.bzl\", \"my_app\")\nmy_app(name = \"app\")\n").unwrap();
+    fs::write(ws.join("p/old.txt"), "old_v1\n").unwrap();
+    fs::write(ws.join("p/new.txt"), "new_v1\n").unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git").current_dir(ws).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "tcb@example.com"]);
+    git(&["config", "user.name", "TCB"]);
+    // Settle MODULE.bazel.lock before baseline commit so workspace is clean.
+    let settle = Command::new("bazel").current_dir(ws).args(["aquery", "//..."]).output().unwrap();
+    assert!(settle.status.success(), "bazel settle failed: {}", String::from_utf8_lossy(&settle.stderr));
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "M0 baseline"]);
+
+    let idx_dir = TempDir::new().unwrap();
+    let idx_path = idx_dir.path().join("m0.tgr1");
+    let idx_out = Command::new(bin)
+        .args(["index-skr1", "--workspacePath", ws.to_str().unwrap(), "--output", idx_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx_out.status.success(), "index-skr1 failed: {}", String::from_utf8_lossy(&idx_out.stderr));
+
+    // M1 (drift): edit symlink referent `shared/rules.star` so `//p:app` now depends on `p/new.txt`.
+    fs::write(
+        ws.join("shared/rules.star"),
+        "def my_app(name):\n    native.genrule(name = name, srcs = [\"new.txt\"], outs = [name + \".out\"], cmd = \"cp $< $@\")\n",
+    )
+    .unwrap();
+    git(&["add", "shared/rules.star"]);
+    git(&["commit", "-q", "-m", "M1 drift symlinked bzl referent"]);
+    let sha_m1 = git(&["rev-parse", "HEAD"]);
+
+    // M2 (PR on top of M1): modify `p/new.txt` (which was unused at M0!).
+    fs::write(ws.join("p/new.txt"), "new_v2\n").unwrap();
+    git(&["add", "p/new.txt"]);
+    git(&["commit", "-q", "-m", "M2 pr edit new.txt"]);
+    let sha_m2 = git(&["rev-parse", "HEAD"]);
+
+    let diff_out = Command::new(bin)
+        .args([
+            "diff",
+            "--workspacePath",
+            ws.to_str().unwrap(),
+            "--base",
+            &sha_m1,
+            "--head",
+            &sha_m2,
+            "--skr1",
+            idx_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success(), "diff failed: {}", String::from_utf8_lossy(&diff_out.stderr));
+    let j: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let impacted: Vec<&str> = j["impacted_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !j.get("skr1_fast_path").and_then(|v| v.as_bool()).unwrap_or(false),
+        "Codex #14: stale drift on symlinked .bzl referent `shared/rules.star` MUST fail closed to Bazel! Got: {j}"
+    );
+    assert!(
+        impacted.contains(&"//p:app"),
+        "Codex #14: //p:app MUST be impacted when drift rewired it to p/new.txt! Got: {j}"
+    );
+}
+
+/// Mechanical architecture verifier (Compress -> Break -> Lock):
+/// 1. Zero circular dependencies across all `src/*.rs` production modules.
+/// 2. True transitive TCB closure (`wire`, `glob`, `label`, `merkle`, `tcb`, `tgr1`):
+///    every module reachable via `crate::*` from any TCB file MUST stay inside the TCB set,
+///    enforce `#![forbid(unsafe_code)]`, contain zero I/O, and satisfy `<= 110` chars/line.
+/// 3. Non-kernel file-size ceiling (`<= 1,500` total lines per `/code-taste`).
+#[test]
+fn architecture_acyclic_dag_and_transitive_tcb_perimeter_lock() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest.join("src");
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut line_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for entry in fs::read_dir(&src_dir).expect("read src/") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        if stem == "lib" {
+            continue;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        line_counts.insert(stem.clone(), content.lines().count());
+        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        let mut mod_deps = BTreeSet::new();
+        for prefix in ["crate::", "bazel_delta::"] {
+            let mut rest = prod;
+            while let Some(idx) = rest.find(prefix) {
+                rest = &rest[idx + prefix.len()..];
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() && ident != stem && src_dir.join(format!("{ident}.rs")).exists() {
+                    mod_deps.insert(ident);
+                }
+            }
+        }
+        deps.insert(stem, mod_deps);
+    }
+
+    // 1. Acyclicity check across all `src/*.rs` modules (3-color DFS).
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    fn dfs_cycle(
+        u: &str,
+        deps: &BTreeMap<String, BTreeSet<String>>,
+        color: &mut BTreeMap<String, u8>,
+        stack: &mut Vec<String>,
+        cycles: &mut Vec<String>,
+    ) {
+        color.insert(u.to_string(), 1);
+        stack.push(u.to_string());
+        if let Some(nbrs) = deps.get(u) {
+            for v in nbrs {
+                match color.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let pos = stack.iter().position(|x| x == v).unwrap_or(0);
+                        let mut cyc = stack[pos..].to_vec();
+                        cyc.push(v.clone());
+                        cycles.push(cyc.join(" -> "));
+                    }
+                    0 => dfs_cycle(v, deps, color, stack, cycles),
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(u.to_string(), 2);
+    }
+    let mut cycles = Vec::new();
+    for node in deps.keys() {
+        if color.get(node).copied().unwrap_or(0) == 0 {
+            dfs_cycle(node, &deps, &mut color, &mut stack, &mut cycles);
+        }
+    }
+    assert!(
+        cycles.is_empty(),
+        "Architecture lock failed — circular dependencies in src/: {cycles:?}"
+    );
+
+    // 2. Closed transitive TCB perimeter check.
+    let tcb_set: BTreeSet<&str> = ["wire", "glob", "label", "merkle", "tcb", "tgr1"]
+        .into_iter()
+        .collect();
+    let forbidden_io = [
+        "std::fs",
+        "std::process",
+        "std::env",
+        "std::net",
+        "Command::new",
+    ];
+    for &m in &tcb_set {
+        let p = src_dir.join(format!("{m}.rs"));
+        if !p.exists() {
+            panic!("TCB module src/{m}.rs missing");
+        }
+        if let Some(nbrs) = deps.get(m) {
+            for dep in nbrs {
+                assert!(
+                    tcb_set.contains(dep.as_str()),
+                    "Transitive TCB leak: src/{m}.rs imports non-TCB module `crate::{dep}`"
+                );
+            }
+        }
+        let text = fs::read_to_string(&p).unwrap();
+        let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        assert!(
+            text.contains("#![forbid(unsafe_code)]"),
+            "TCB module src/{m}.rs must declare #![forbid(unsafe_code)]"
+        );
+        for pat in forbidden_io {
+            assert!(
+                !prod.contains(pat),
+                "TCB module src/{m}.rs must contain zero I/O (found `{pat}`)"
+            );
+        }
+        for (idx, line) in prod.lines().enumerate() {
+            assert!(
+                line.chars().count() <= 110,
+                "TCB module src/{m}.rs:{} exceeds 110 chars ({})",
+                idx + 1,
+                line.chars().count()
+            );
+        }
+    }
+
+    // 3. Non-kernel file-size ceiling (<= 1,500 lines per /code-taste).
+    let hot_kernels: BTreeSet<&str> = ["graph", "merkle", "proto", "hasher", "tgr1", "snapshot", "cache"]
+        .into_iter()
+        .collect();
+    for (stem, &lines) in &line_counts {
+        if !hot_kernels.contains(stem.as_str()) {
+            assert!(
+                lines <= 1500,
+                "Non-kernel mixed-file leak: src/{stem}.rs has {lines} lines (cap: 1500)"
+            );
+        }
+    }
+}

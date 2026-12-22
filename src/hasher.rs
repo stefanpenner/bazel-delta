@@ -11,6 +11,13 @@ use crate::cache::{FileHashCache, FileStatKey};
 use crate::graph::{BuildGraph, NodeId, TargetKind};
 use crate::label::parse_label;
 
+impl FileHashCache {
+    /// Hashes `path` with BLAKE3 via the stat cache (`BDLC` v3), bypassing symlinks/directories.
+    pub fn hash_or_get(&self, path: &Path) -> io::Result<([u8; 32], Option<FileStatKey>, bool)> {
+        self.hash_or_get_with(path, hash_file)
+    }
+}
+
 /// Configuration for target hash computation.
 #[derive(Debug, Clone, Default)]
 pub struct HashConfig {

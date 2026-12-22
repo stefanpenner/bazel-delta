@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bazel 8 & 9 label parsing and normalization.
 //!
 //! Handles:
@@ -115,7 +116,13 @@ pub fn parse_label(label: &str) -> Option<ParsedLabel<'_>> {
     })
 }
 
-/// Extracts the filesystem path from a Bazel `location` string (e.g. `/abs/path/BUILD.bazel:12:5`).
+/// Extracts the package path for a main-repo label (`//pkg:target` -> `Some("pkg")`).
+pub fn package_of(label: &str) -> Option<&str> {
+    let rest = label.strip_prefix("//")?;
+    Some(rest.split_once(':').map_or(rest, |(pkg, _)| pkg))
+}
+
+/// Extracts the filesystem path from a Bazel `location` string (`/abs/BUILD.bazel:12:5`).
 pub fn path_from_location(location: &str) -> Option<&Path> {
     // Bazel locations end with `:line:col`
     let without_col = location.rsplit_once(':')?.0;

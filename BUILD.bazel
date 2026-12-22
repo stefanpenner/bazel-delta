@@ -7,7 +7,10 @@ rust_library(
     name = "bazel_delta",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/cli_diff.rs",
+        ],
     ),
     crate_name = "bazel_delta",
     edition = "2024",
@@ -18,7 +21,10 @@ rust_library(
 
 rust_binary(
     name = "bazel-delta",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/cli_diff.rs",
+    ],
     edition = "2024",
     version = "0.2.0",
     proc_macro_deps = all_crate_deps(proc_macro = True),

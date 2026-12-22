@@ -34,10 +34,13 @@ use bazel_delta::hasher::hash_file;
 use bazel_delta::proto::{
     Attribute, Rule, SourceFile, Target, encode_streamed_target, target_type,
 };
+use bazel_delta::baseline::{
+    ReverseIndex, publish_baseline_skr1, publish_baseline_tgr1, resolve_all_skr1_paths,
+};
+use bazel_delta::git::git_name_status;
 use bazel_delta::skr1::{
-    Csr, FEAT_FILE_DEPS, FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Action,
-    Skr1Artifact, Skr1Index, Skr1Target, TARGET_IS_TEST, git_name_status, publish_baseline_skr1,
-    publish_baseline_tgr1, resolve_all_skr1_paths,
+    Csr, FEAT_FILE_DEPS, FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, Skr1Action, Skr1Artifact,
+    Skr1Index, Skr1Target, TARGET_IS_TEST,
 };
 use bazel_delta::snapshot::{Snapshot, SnapshotEntry, SnapshotFormat, SnapshotProvenance};
 use bazel_delta::tgr1::Tgr1Index;
@@ -602,7 +605,7 @@ fn n10_n11_n13_n16_n21_cli_full_rebuild_manual_ext_fallback_and_git_errors() {
     };
     base_skr1.rebuild_lookups();
     let tgr1_path = ws.path().join(".git/mq/cache/rdeps.tgr1");
-    bazel_delta::skr1::write_tgr1_atomic(&Tgr1Index::from_skr1(&base_skr1), &tgr1_path, false)
+    bazel_delta::baseline::write_tgr1_atomic(&Tgr1Index::from_skr1(&base_skr1), &tgr1_path, false)
         .unwrap();
 
     let out_rc = ws.run_delta(&[

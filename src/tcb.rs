@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use thiserror::Error;
+use serde::{Deserialize, Serialize};
 
 use crate::glob::matches_glob;
-use crate::mq_impact::{BarrierClass, ImpactMode, ItemImpact};
+pub use crate::wire::TcbError;
 
 pub use crate::merkle::{
     NodeContentDigest, SccMemberInput, SnapshotDiff, csr_neighbors, diff_sorted_entries,
@@ -18,22 +18,54 @@ pub use crate::merkle::{
     validate_sorted_labels,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum TcbError {
-    #[error("invalid workspace-relative path: {0:?}")]
-    InvalidPath(String),
-    #[error("unsupported or unexpanded git change status: {0:?}")]
-    UnsupportedGitStatus(Option<u8>),
-    #[error("unsorted or duplicate label at index {index}: {label:?}")]
-    UnsortedOrDuplicateLabel { index: usize, label: String },
-    #[error("CSR `{name}` invalid: {detail}")]
-    InvalidCsr { name: &'static str, detail: String },
-    #[error("BFS seed {seed} out of bounds (num_nodes={num_nodes})")]
-    SeedOutOfBounds { seed: u32, num_nodes: usize },
-    #[error("conflicting mq-impact paths and file_changes: {0}")]
-    ConflictingMqPaths(String),
-    #[error("metadata-dependent filter applied to metadata-less JSON snapshot")]
-    MissingSnapshotMetadata,
+/// Scope classification for a single commit/item (matches `git-mq` JSON v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactMode {
+    Scoped,
+    #[default]
+    Barrier,
+}
+
+/// Low-cardinality cause classification whenever an item falls back to `ImpactMode::Barrier`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BarrierClass {
+    #[default]
+    None,
+    Structural,
+    MqBarrierTag,
+    ModuleRef,
+    Untracked,
+    ErrorOrTimeout,
+}
+
+/// Full impact result for one candidate change (matches `git-mq` JSON v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ItemImpact {
+    pub mode: ImpactMode,
+    #[serde(default)]
+    pub barrier_class: BarrierClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub affected: Vec<String>,
+    #[serde(default)]
+    pub verify: Vec<String>,
+}
+
+impl ItemImpact {
+    pub fn barrier_with(class: BarrierClass, reason: impl Into<String>) -> Self {
+        Self {
+            mode: ImpactMode::Barrier,
+            barrier_class: class,
+            reason: Some(reason.into()),
+            affected: Vec::new(),
+            verify: Vec::new(),
+        }
+    }
 }
 
 // ===========================================================================

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rustc_hash::FxHashSet;
 
+use crate::fs_atomic::write_atomic_with;
 use crate::graph::{BuildGraph, TargetKind};
 use crate::hasher::{GraphHashes, hex_decode, hex_encode};
 
@@ -135,54 +136,10 @@ impl Snapshot {
     /// Atomically writes the snapshot to `path` via a sibling temp file + `rename`.
     /// Creates parent directories if they do not exist.
     pub fn write_to_path_atomic(&self, path: &Path, format: SnapshotFormat) -> io::Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("snapshot");
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = path.with_file_name(tmp_name);
-
-        let write_res = (|| -> io::Result<()> {
-            let file = File::create(&tmp_path)?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            match format {
-                SnapshotFormat::Binary => self.write_binary(&mut writer)?,
-                SnapshotFormat::Json => self.write_json(&mut writer)?,
-            }
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            let dir = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            if let Ok(df) = File::open(dir) {
-                let _ = df.sync_all();
-            }
-        }
-        Ok(())
+        write_atomic_with(path, 256 * 1024, |writer| match format {
+            SnapshotFormat::Binary => self.write_binary(writer),
+            SnapshotFormat::Json => self.write_json(writer),
+        })
     }
 
     /// Reads a snapshot from `path`, auto-detecting `BDLT` binary vs JSON format.
