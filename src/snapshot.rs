@@ -12,8 +12,24 @@ use crate::graph::{BuildGraph, TargetKind};
 use crate::hasher::{GraphHashes, hex_decode, hex_encode};
 
 const MAGIC: &[u8; 4] = b"BDLT";
-/// v3 uses injective TCB node/SCC Merkle hashing (node identity + bzlmod global_digest + SCC topology).
-const FORMAT_VERSION: u8 = 3;
+/// v3: injective TCB node/SCC Merkle hashing (no provenance header).
+/// v4: adds authenticated `SnapshotProvenance` header (base SHA, query, flags, clean/partial state).
+const FORMAT_VERSION_V3: u8 = 3;
+const FORMAT_VERSION: u8 = 4;
+const MAX_BDLT_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BDLT_ENTRIES: usize = 5_000_000;
+const MAX_BDLT_TAGS_PER_ENTRY: usize = 100_000;
+const MAX_BDLT_STR_BYTES: usize = 16 * 1024 * 1024;
+
+/// Authenticated provenance metadata embedded in `BDLT` v4 snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SnapshotProvenance {
+    pub base_sha: String,
+    pub query_expr: String,
+    pub flags_hash: String,
+    pub workspace_clean: bool,
+    pub partial_keep_going: bool,
+}
 
 /// Output/input serialization format for target hash snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +56,8 @@ pub struct Snapshot {
     /// True when entries carry complete target metadata (`kind`, `rule_class`, `tags`).
     /// Legacy `bazel-diff` JSON snapshots set this to `false` so metadata-dependent filters fail closed.
     pub has_metadata: bool,
+    /// Optional authenticated provenance (`BDLT` v4). `None` for legacy v3 / JSON snapshots.
+    pub provenance: Option<SnapshotProvenance>,
 }
 
 impl Default for Snapshot {
@@ -47,11 +65,26 @@ impl Default for Snapshot {
         Self {
             entries: Vec::new(),
             has_metadata: true,
+            provenance: None,
         }
     }
 }
 
 impl Snapshot {
+    /// Returns true iff this snapshot carries complete, clean, non-partial provenance matching
+    /// `(base_sha, query_expr, flags_hash)` and may safely suppress conservative deletion fallbacks.
+    pub fn provenance_matches(&self, base_sha: &str, query_expr: &str, flags_hash: &str) -> bool {
+        let Some(p) = self.provenance.as_ref() else {
+            return false;
+        };
+        !base_sha.is_empty()
+            && base_sha != "HEAD"
+            && p.workspace_clean
+            && !p.partial_keep_going
+            && p.base_sha == base_sha
+            && p.query_expr == query_expr
+            && p.flags_hash == flags_hash
+    }
     /// Builds a sorted `Snapshot` from a `BuildGraph` and its computed `GraphHashes`.
     /// By default, excludes `ExternalStub` nodes that were not emitted as actual targets.
     pub fn from_graph(graph: &BuildGraph, hashes: &GraphHashes, rules_only: bool) -> Self {
@@ -85,6 +118,7 @@ impl Snapshot {
         Self {
             entries,
             has_metadata: true,
+            provenance: None,
         }
     }
 
@@ -125,6 +159,7 @@ impl Snapshot {
                 SnapshotFormat::Json => self.write_json(&mut writer)?,
             }
             writer.flush()?;
+            writer.get_ref().sync_all()?;
             Ok(())
         })();
 
@@ -135,6 +170,17 @@ impl Snapshot {
         if let Err(err) = std::fs::rename(&tmp_path, path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(df) = File::open(dir) {
+                let _ = df.sync_all();
+            }
         }
         Ok(())
     }
@@ -158,6 +204,18 @@ impl Snapshot {
         out.write_all(MAGIC)?;
         out.write_all(&[FORMAT_VERSION])?;
         let mut encoder = zstd::Encoder::new(out, 3)?;
+        match &self.provenance {
+            Some(p) => {
+                encoder.write_all(&[1u8])?;
+                write_str(&mut encoder, &p.base_sha)?;
+                write_str(&mut encoder, &p.query_expr)?;
+                write_str(&mut encoder, &p.flags_hash)?;
+                encoder.write_all(&[u8::from(p.workspace_clean), u8::from(p.partial_keep_going)])?;
+            }
+            None => {
+                encoder.write_all(&[0u8])?;
+            }
+        }
         encoder.write_all(&(self.entries.len() as u64).to_le_bytes())?;
         for e in &self.entries {
             write_str(&mut encoder, &e.label)?;
@@ -176,17 +234,55 @@ impl Snapshot {
     fn read_binary_after_magic<R: Read>(mut input: R) -> io::Result<Self> {
         let mut ver = [0u8; 1];
         input.read_exact(&mut ver)?;
-        if ver[0] != FORMAT_VERSION {
+        if ver[0] != FORMAT_VERSION && ver[0] != FORMAT_VERSION_V3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported BDLT snapshot version: {}", ver[0]),
             ));
         }
-        let mut decoder = zstd::Decoder::new(input)?;
+        let mut decoder = zstd::Decoder::new(input)?.take(MAX_BDLT_DECOMPRESSED_BYTES + 1);
+        let provenance = if ver[0] == FORMAT_VERSION {
+            let mut has_prov = [0u8; 1];
+            decoder.read_exact(&mut has_prov)?;
+            match has_prov[0] {
+                0 => None,
+                1 => {
+                    let base_sha = read_str(&mut decoder)?;
+                    let query_expr = read_str(&mut decoder)?;
+                    let flags_hash = read_str(&mut decoder)?;
+                    let mut flags = [0u8; 2];
+                    decoder.read_exact(&mut flags)?;
+                    Some(SnapshotProvenance {
+                        base_sha,
+                        query_expr,
+                        flags_hash,
+                        workspace_clean: flags[0] != 0,
+                        partial_keep_going: flags[1] != 0,
+                    })
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid BDLT provenance flag: {other}"),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let mut count_buf = [0u8; 8];
         decoder.read_exact(&mut count_buf)?;
-        let count = u64::from_le_bytes(count_buf) as usize;
-        let mut entries = Vec::with_capacity(count);
+        let raw_count = u64::from_le_bytes(count_buf);
+        let count = usize::try_from(raw_count).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BDLT entry count overflows usize")
+        })?;
+        if count > MAX_BDLT_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("BDLT entry count {count} exceeds cap {MAX_BDLT_ENTRIES}"),
+            ));
+        }
+        let mut entries = Vec::with_capacity(count.min(4096));
 
         for _ in 0..count {
             let label = read_str(&mut decoder)?;
@@ -204,7 +300,13 @@ impl Snapshot {
             let mut tag_cnt_buf = [0u8; 4];
             decoder.read_exact(&mut tag_cnt_buf)?;
             let tag_cnt = u32::from_le_bytes(tag_cnt_buf) as usize;
-            let mut tags = Vec::with_capacity(tag_cnt);
+            if tag_cnt > MAX_BDLT_TAGS_PER_ENTRY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BDLT tag count {tag_cnt} exceeds cap {MAX_BDLT_TAGS_PER_ENTRY}"),
+                ));
+            }
+            let mut tags = Vec::with_capacity(tag_cnt.min(64));
             for _ in 0..tag_cnt {
                 tags.push(read_str(&mut decoder)?);
             }
@@ -229,6 +331,7 @@ impl Snapshot {
         Ok(Self {
             entries,
             has_metadata: true,
+            provenance,
         })
     }
 
@@ -291,6 +394,7 @@ impl Snapshot {
         Ok(Self {
             entries,
             has_metadata: false,
+            provenance: None,
         })
     }
 }
@@ -305,6 +409,12 @@ fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_BDLT_STR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BDLT string length {len} exceeds cap {MAX_BDLT_STR_BYTES}"),
+        ));
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -453,6 +563,7 @@ mod tests {
                 },
             ],
             has_metadata: true,
+            provenance: None,
         };
         let s2 = Snapshot {
             entries: vec![
@@ -479,6 +590,7 @@ mod tests {
                 },
             ],
             has_metadata: true,
+            provenance: None,
         };
 
         let bin_file = NamedTempFile::new().unwrap();
@@ -512,45 +624,6 @@ mod tests {
         assert_eq!(diff_suite.added, vec!["//c:new_test"]);
         assert_eq!(diff_suite.modified, vec!["//b:test"]);
     }
-
-    #[test]
-    fn write_to_path_atomic_creates_parents_and_replaces_cleanly() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let target = dir.path().join("nested/sub/head.bdlt");
-        let s1 = Snapshot {
-            entries: vec![SnapshotEntry {
-                label: "//a:lib".into(),
-                hash: [1u8; 32],
-                kind: TargetKind::Rule,
-                rule_class: "rust_library".into(),
-                tags: vec![],
-            }],
-            has_metadata: true,
-        };
-        let s2 = Snapshot {
-            entries: vec![SnapshotEntry {
-                label: "//a:lib".into(),
-                hash: [2u8; 32],
-                kind: TargetKind::Rule,
-                rule_class: "rust_library".into(),
-                tags: vec![],
-            }],
-            has_metadata: true,
-        };
-
-        s1.write_to_path_atomic(&target, SnapshotFormat::Binary)
-            .unwrap();
-        assert_eq!(Snapshot::read_from_path(&target).unwrap().entries, s1.entries);
-
-        // Overwrite atomically and verify no leftover temp files remain.
-        s2.write_to_path_atomic(&target, SnapshotFormat::Binary)
-            .unwrap();
-        assert_eq!(Snapshot::read_from_path(&target).unwrap().entries, s2.entries);
-
-        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["head.bdlt"]);
-    }
+    // Atomic publication, concurrency, and provenance roundtrip tests live in
+    // `tests/nemesis_system.rs` and `tests/nemesis_model.rs`.
 }

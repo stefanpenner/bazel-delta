@@ -318,6 +318,9 @@ pub struct Configuration {
     pub is_tool: Option<bool>,
 }
 
+/// Maximum allowed protobuf message frame size (64 MiB) to prevent OOM on corrupt varints.
+pub const MAX_PROTO_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// Streaming reader for Bazel's `cquery --output=streamed_proto` format.
 pub struct StreamedCqueryReader<R: BufRead> {
     reader: R,
@@ -334,8 +337,8 @@ impl<R: BufRead> StreamedCqueryReader<R> {
 
     /// Reads the next `CqueryResult` chunk, returning `Ok(None)` on clean EOF.
     pub fn next_result(&mut self) -> io::Result<Option<CqueryResult>> {
-        let len = match read_varint(&mut self.reader)? {
-            Some(l) => l as usize,
+        let len = match read_checked_frame_len(&mut self.reader)? {
+            Some(l) => l,
             None => return Ok(None),
         };
         self.buf.resize(len, 0);
@@ -353,8 +356,8 @@ impl<R: BufRead> StreamedCqueryReader<R> {
     ) -> io::Result<usize> {
         frames.clear();
         for _ in 0..max_frames {
-            let len = match read_varint(&mut self.reader)? {
-                Some(l) => l as usize,
+            let len = match read_checked_frame_len(&mut self.reader)? {
+                Some(l) => l,
                 None => break,
             };
             let mut payload = vec![0u8; len];
@@ -385,8 +388,8 @@ impl<R: BufRead> StreamedProtoReader<R> {
 
     /// Reads the next `Target` message, returning `Ok(None)` on clean EOF.
     pub fn next_target(&mut self) -> io::Result<Option<Target>> {
-        let len = match read_varint(&mut self.reader)? {
-            Some(l) => l as usize,
+        let len = match read_checked_frame_len(&mut self.reader)? {
+            Some(l) => l,
             None => return Ok(None),
         };
         self.buf.resize(len, 0);
@@ -401,8 +404,8 @@ impl<R: BufRead> StreamedProtoReader<R> {
     pub fn read_raw_batch(&mut self, max_frames: usize, frames: &mut Vec<Vec<u8>>) -> io::Result<usize> {
         frames.clear();
         for _ in 0..max_frames {
-            let len = match read_varint(&mut self.reader)? {
-                Some(l) => l as usize,
+            let len = match read_checked_frame_len(&mut self.reader)? {
+                Some(l) => l,
                 None => break,
             };
             let mut payload = vec![0u8; len];
@@ -411,6 +414,25 @@ impl<R: BufRead> StreamedProtoReader<R> {
         }
         Ok(frames.len())
     }
+}
+
+fn read_checked_frame_len<R: BufRead>(reader: &mut R) -> io::Result<Option<usize>> {
+    let Some(raw_len) = read_varint(reader)? else {
+        return Ok(None);
+    };
+    let len = usize::try_from(raw_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("streamed_proto frame length {raw_len} overflows usize"),
+        )
+    })?;
+    if len > MAX_PROTO_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("streamed_proto frame length {len} exceeds {MAX_PROTO_FRAME_BYTES} byte cap"),
+        ));
+    }
+    Ok(Some(len))
 }
 
 /// Reads an unsigned base-128 varint from `reader`.

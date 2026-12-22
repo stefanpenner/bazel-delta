@@ -1,0 +1,864 @@
+//! Verifier B — Workspace, Git, Storage, Concurrency & Scripted-Bazel Process Nemesis.
+//!
+//! Covers the real OS / filesystem / Git / CLI / process fault boundaries that pure
+//! models and formal specs cannot observe:
+//! - N03: Valid wrong-revision `BDLT v4` (and legacy unverified v3) base snapshot vs deleted glob.
+//! - N04 / N05 / N18: Dirty workspace indexing, non-default `flags_hash`, multi-baseline cache discovery.
+//! - N06: Stale symlink retargeting during drift detected via `git diff --raw -z` (`120000`).
+//! - N07: `BDLC v3` stat cache defeats same-size in-place rewrite with restored mtime + atomic save.
+//! - N08 / N09: Scripted fake-Bazel fault injection (exit 36/37 retry, exit 7 fast-fail, exit 3
+//!   partial `--keep_going`, 512 KB stderr flood, mid-varint/mid-frame EOF, 100 MiB oversized frame).
+//! - N10 / N11 / N16 / N20 / N21: Fast-path root-global JSON, `--full-if` + `--include-manual`,
+//!   implicit `--git-mq` head snapshot chaining, `//...:*` query rewrite, Starlark-only ext-repo
+//!   fallback, and `git::read_file_at_ref` error vs missing path.
+//! - N17 / N24: Concurrent atomic publication + corruption recovery convergence.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use tempfile::TempDir;
+
+use bazel_delta::aquery::FileChangeKind;
+use bazel_delta::bazel::{BazelQueryOptions, query_build_graph};
+use bazel_delta::bzlmod::BzlmodDigests;
+use bazel_delta::cache::FileHashCache;
+use bazel_delta::git;
+use bazel_delta::graph::TargetKind;
+use bazel_delta::hasher::hash_file;
+use bazel_delta::proto::{
+    Attribute, Rule, SourceFile, Target, encode_streamed_target, target_type,
+};
+use bazel_delta::skr1::{
+    Csr, FEAT_FILE_DEPS, FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Action,
+    Skr1Artifact, Skr1Index, Skr1Target, TARGET_IS_TEST, git_name_status, publish_baseline_skr1,
+    publish_baseline_tgr1, resolve_all_skr1_paths,
+};
+use bazel_delta::snapshot::{Snapshot, SnapshotEntry, SnapshotFormat, SnapshotProvenance};
+use bazel_delta::tgr1::Tgr1Index;
+
+use common::workspace::{FakeBazelResponse, ScriptedBazel, TestWorkspace};
+
+fn encode_targets(targets: &[Target]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for t in targets {
+        encode_streamed_target(t, &mut wire);
+    }
+    wire
+}
+
+fn rule_target(name: &str, rc: &str, inputs: &[&str], tags: &[&str]) -> Target {
+    Target {
+        r#type: Some(target_type::RULE),
+        rule: Some(Rule {
+            name: Some(name.into()),
+            rule_class: Some(rc.into()),
+            rule_input: inputs.iter().map(|s| (*s).to_string()).collect(),
+            attribute: vec![Attribute {
+                name: Some("tags".into()),
+                string_list_value: tags.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn src_target(name: &str) -> Target {
+    Target {
+        r#type: Some(target_type::SOURCE_FILE),
+        source_file: Some(SourceFile {
+            name: Some(name.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// N03 (P0.2): Supplying a valid wrong-revision (`HEAD`) `BDLT v4` snapshot — OR a legacy
+/// unverified `BDLT v3` snapshot — as `--base-snapshot` MUST NEVER suppress deleted-glob seeding!
+#[cfg(unix)]
+#[test]
+fn n03_wrong_valid_base_snapshot_does_not_suppress_deleted_glob() {
+    let ws = TestWorkspace::new();
+    ws.write("MODULE.bazel", "module(name = \"n03\")\n");
+    ws.write("p/BUILD.bazel", "filegroup(name = \"files\", srcs = glob([\"*.txt\"]))\n");
+    ws.write("p/a.txt", "a\n");
+    ws.write("p/b.txt", "b\n");
+    let sha_a = ws.commit_all("base with b.txt");
+
+    // Delete `p/b.txt` (HEAD graph no longer contains `//p:b.txt`!).
+    ws.remove("p/b.txt");
+    let sha_b = ws.commit_all("delete b.txt");
+
+    let head_wire = encode_targets(&[
+        src_target("//p:a.txt"),
+        rule_target("//p:files", "filegroup", &["//p:a.txt"], &[]),
+    ]);
+
+    // 1. Generate a valid BDLT v4 snapshot at HEAD (`sha_b`) via scripted Bazel.
+    let fake_gen = ScriptedBazel::create(
+        ws.path(),
+        &[FakeBazelResponse {
+            exit_code: 0,
+            stdout_bytes: head_wire.clone(),
+            stderr_bytes: vec![],
+        }],
+    );
+    let wrong_snap = ws.path().join("head_as_base.bdlt");
+    let gen_out = ws.run_delta(&[
+        "generate-hashes",
+        wrong_snap.to_str().unwrap(),
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_gen.bin_path.to_str().unwrap(),
+    ]);
+    assert!(gen_out.status.success(), "generate-hashes failed: {}", String::from_utf8_lossy(&gen_out.stderr));
+    let decoded_wrong = Snapshot::read_from_path(&wrong_snap).unwrap();
+    assert_eq!(decoded_wrong.provenance.as_ref().unwrap().base_sha, sha_b);
+
+    // 2. Accidentally pass `head_as_base.bdlt` (provenance=sha_b) as `--base-snapshot` for `A..B`!
+    let fake_diff_dir = TempDir::new().unwrap();
+    let fake_diff = ScriptedBazel::create(
+        fake_diff_dir.path(),
+        &[
+            FakeBazelResponse { exit_code: 0, stdout_bytes: head_wire.clone(), stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: head_wire, stderr_bytes: vec![] },
+        ],
+    );
+    let out = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_b,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_diff.bin_path.to_str().unwrap(),
+        "--base-snapshot",
+        wrong_snap.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "diff failed: {}", String::from_utf8_lossy(&out.stderr));
+    let targets: BTreeSet<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert!(
+        targets.contains("//p:files"),
+        "N03 VIOLATION: valid wrong-revision snapshot suppressed deleted glob! got {targets:?}"
+    );
+
+    // 3. Legacy unverified snapshot (provenance=None) identical to HEAD must ALSO not suppress deleted glob!
+    let mut unverified = decoded_wrong;
+    unverified.provenance = None;
+    let unverified_path = fake_diff_dir.path().join("unverified.bdlt");
+    unverified.write_to_path_atomic(&unverified_path, SnapshotFormat::Binary).unwrap();
+    let out2 = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_b,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_diff.bin_path.to_str().unwrap(),
+        "--base-snapshot",
+        unverified_path.to_str().unwrap(),
+    ]);
+    assert!(out2.status.success());
+    let targets2: BTreeSet<&str> = std::str::from_utf8(&out2.stdout).unwrap().lines().collect();
+    assert!(
+        targets2.contains("//p:files"),
+        "N03 VIOLATION: unverified snapshot suppressed deleted glob! got {targets2:?}"
+    );
+
+    // 4. Explicit `--head sha_a` while workspace checkout is at `sha_b != sha_a`:
+    //    `--write-head-snapshot` MUST NOT stamp `sha_a` onto a snapshot hashed from `sha_b`!
+    let fake_mismatch_dir = TempDir::new().unwrap();
+    let fake_mismatch = ScriptedBazel::create(
+        fake_mismatch_dir.path(),
+        &[FakeBazelResponse {
+            exit_code: 0,
+            stdout_bytes: encode_targets(&[
+                src_target("//p:a.txt"),
+                rule_target("//p:files", "filegroup", &["//p:a.txt"], &[]),
+            ]),
+            stderr_bytes: vec![],
+        }],
+    );
+    let mismatch_snap = fake_mismatch_dir.path().join("mismatch.bdlt");
+    let out3 = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_a, // checkout is actually at `sha_b`!
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_mismatch.bin_path.to_str().unwrap(),
+        "--write-head-snapshot",
+        mismatch_snap.to_str().unwrap(),
+    ]);
+    assert!(out3.status.success());
+    let m_loaded = Snapshot::read_from_path(&mismatch_snap).unwrap();
+    assert!(
+        !m_loaded.provenance_matches(&sha_a, "//...:*", "query:default"),
+        "N03/provenance: --head X when checkout is at Y != X must never stamp X as trusted provenance"
+    );
+}
+
+/// N04 + N05 + N18 (P0.3):
+/// - N18: Cache directory with newer `main-windows` + older `main-linux` lets `--flags-hash linux`
+///   skip `main-windows` and hit `main-linux` with 0 Bazel calls!
+/// - N05: Querying `main-linux` WITHOUT `--flags-hash` fails closed to Bazel!
+/// - N04: Running `index-skr1` on a dirty workspace refuses clean `HEAD` SHA attribution!
+#[cfg(unix)]
+#[test]
+fn n04_n05_n18_provenance_dirty_workspace_flags_and_multi_baseline() {
+    let ws = TestWorkspace::new();
+    ws.write("MODULE.bazel", "module(name = \"n18\")\n");
+    ws.write("p/BUILD.bazel", "");
+    ws.write("p/a.rs", "v1\n");
+    let sha_a = ws.commit_all("base");
+    ws.write("p/a.rs", "v2\n");
+    let sha_b = ws.commit_all("edit a.rs");
+
+    let make_tgr1 = |sha: &str, flags: &str, tgt: &str| -> Tgr1Index {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            baseline_sha: sha.into(),
+            flags_hash: flags.into(),
+            packages: vec!["p".into()],
+            targets: vec![Skr1Target {
+                label: tgt.into(),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: TARGET_IS_TEST,
+                tags: vec![],
+            }],
+            artifacts: vec![Skr1Artifact { path: "p/a.rs".into(), is_tree: false }],
+            dep_set_count: 1,
+            art_to_depsets: Csr::from_adj(&[vec![0]]),
+            depset_to_parents: Csr::empty(1),
+            depset_to_actions: Csr::from_adj(&[vec![0]]),
+            declared_depset_to_actions: Csr::empty(1),
+            actions: vec![Skr1Action {
+                target_id: 0,
+                mnemonic: "Rustc".into(),
+                discovers_inputs: false,
+                is_no_cache: false,
+            }],
+            action_outputs: Csr::empty(1),
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        Tgr1Index::from_skr1(&s)
+    };
+
+    let cache_dir = TempDir::new().unwrap();
+    let idx_linux = make_tgr1(&sha_a, "linux", "//p:linux_test");
+    let idx_windows = make_tgr1(&sha_a, "windows", "//p:win_test");
+    publish_baseline_tgr1(cache_dir.path(), "main", &idx_linux, false).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    publish_baseline_tgr1(cache_dir.path(), "main", &idx_windows, false).unwrap();
+
+    // Verify multi-baseline discovery returns BOTH candidates (newest first).
+    let all = resolve_all_skr1_paths(cache_dir.path());
+    assert_eq!(all.len(), 2, "N18: cache discovery must enumerate all baselines/latest/* entries");
+
+    // N18: Asking for `--flags-hash linux` MUST skip newer `main-windows` and hit `main-linux` (0 Bazel calls)!
+    let out_linux = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_b,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        "/nonexistent/bazel",
+        "--skr1",
+        cache_dir.path().to_str().unwrap(),
+        "--flags-hash",
+        "linux",
+        "--json",
+    ]);
+    assert!(
+        out_linux.status.success(),
+        "N18: multi-baseline cache must resolve linux fast path: {}",
+        String::from_utf8_lossy(&out_linux.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out_linux.stdout).unwrap();
+    assert_eq!(j["skr1_fast_path"], true);
+    assert_eq!(j["impacted_targets"], serde_json::json!(["//p:linux_test"]));
+
+    // N05: Omitting `--flags-hash` against non-default `linux`/`windows` indexes MUST fail closed to Bazel!
+    let out_no_flags = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_b,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        "/nonexistent/bazel",
+        "--skr1",
+        cache_dir.path().to_str().unwrap(),
+    ]);
+    assert!(
+        !out_no_flags.status.success(),
+        "N05: omitting --flags-hash must refuse non-default indexes and fall back to Bazel"
+    );
+
+    // N04: Dirty workspace during `index-skr1` must NOT stamp clean HEAD SHA as `baseline_sha`!
+    ws.write("p/a.rs", "uncommitted dirty edit\n");
+    let fake_dir = TempDir::new().unwrap();
+    let fake_idx = ScriptedBazel::create(
+        fake_dir.path(),
+        &[
+            // aquery response (empty container is valid)
+            FakeBazelResponse { exit_code: 0, stdout_bytes: vec![], stderr_bytes: vec![] },
+            // query response
+            FakeBazelResponse {
+                exit_code: 0,
+                stdout_bytes: encode_targets(&[src_target("//p:a.rs")]),
+                stderr_bytes: vec![],
+            },
+        ],
+    );
+    let dirty_out_path = fake_dir.path().join("dirty.tgr1");
+    let idx_cmd = ws.run_delta(&[
+        "index-skr1",
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_idx.bin_path.to_str().unwrap(),
+        "--query",
+        "//...:*", // Also tests Bug #2: `//...:*` must NOT become `//...:*:*`!
+        "--output",
+        dirty_out_path.to_str().unwrap(),
+    ]);
+    assert!(idx_cmd.status.success(), "index-skr1 failed: {}", String::from_utf8_lossy(&idx_cmd.stderr));
+    let inv_log = fs::read_to_string(fake_idx.state_dir.join("invocations.log")).unwrap();
+    assert!(
+        !inv_log.contains("//...:*:*"),
+        "Bug #2: index-skr1 mangled //...:* into //...:*:*: {inv_log}"
+    );
+    let dirty_rev = ReverseIndex::read_from_path(&dirty_out_path).unwrap();
+    assert_eq!(
+        dirty_rev.baseline_sha(),
+        "",
+        "N04: dirty workspace must never stamp clean HEAD SHA into baseline_sha"
+    );
+}
+
+/// N06 (P0.6): Retargeting a symlink during a drift commit (`120000 -> 120000`) is detected by
+/// `git_name_status` as `TypeChanged`, causing stale-drift widening to fail closed to Bazel!
+#[cfg(unix)]
+#[test]
+fn n06_stale_symlink_retarget_drift_fails_closed_via_git_raw() {
+    let ws = TestWorkspace::new();
+    ws.write("data/a.txt", "alpha\n");
+    ws.write("data/b.txt", "beta\n");
+    ws.symlink("../data/a.txt", "p/input.txt");
+    let sha_m0 = ws.commit_all("M0 symlink -> a.txt");
+
+    // Drift commit M1 retargets symlink from a.txt -> b.txt!
+    ws.symlink("../data/b.txt", "p/input.txt");
+    let sha_m1 = ws.commit_all("M1 retarget symlink -> b.txt");
+
+    let drift = git_name_status(ws.path(), &sha_m0, &sha_m1).unwrap();
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].path, "p/input.txt");
+    assert_eq!(
+        drift[0].kind,
+        FileChangeKind::TypeChanged,
+        "N06: symlink retarget in git_name_status must upgrade to TypeChanged so drift fails closed"
+    );
+}
+
+/// N07 (P0.5): `BDLC v3` stat cache defeats same-size in-place rewrite with restored mtime
+/// (via `ctime_ns` + `dev` on Unix) AND writes atomically without leaving temp files!
+#[cfg(unix)]
+#[test]
+fn n07_bdlc_stat_cache_defeats_same_size_restored_mtime_and_atomic_save() {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("same_len.txt");
+    let ref_time = dir.path().join("ref_mtime");
+    let cache_file = dir.path().join("nested/stat.bdlc");
+
+    fs::write(&f, "hello").unwrap();
+    fs::write(&ref_time, "x").unwrap();
+    // Pin exact mtime on `f` from `ref_time`
+    assert!(
+        std::process::Command::new("touch")
+            .args(["-r", ref_time.to_str().unwrap(), f.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut cache = FileHashCache::default();
+    let (h1, key1, hit1) = cache.hash_or_get(&f).unwrap();
+    assert!(!hit1);
+    cache.insert(&f, key1.unwrap(), h1);
+    cache.save(&cache_file).unwrap();
+
+    // Verify atomic save left zero sibling temp files.
+    let names: Vec<String> = fs::read_dir(cache_file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["stat.bdlc"]);
+
+    // Wait >2ms so kernel ctime clock ticks, overwrite in place with SAME length ("world"),
+    // then restore exact original mtime with `touch -r`!
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&f, "world").unwrap();
+    assert!(
+        std::process::Command::new("touch")
+            .args(["-r", ref_time.to_str().unwrap(), f.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let loaded = FileHashCache::load(&cache_file);
+    let (h2, _, hit2) = loaded.hash_or_get(&f).unwrap();
+    let uncached = hash_file(&f).unwrap();
+    assert!(!hit2, "N07: same-size rewrite with restored mtime must NOT hit stale BDLC entry");
+    assert_eq!(h2, uncached);
+    assert_ne!(h1, h2);
+}
+
+/// N08 + N09 + Scripted-Bazel Process Fault Nemesis:
+/// - Transient exit 36 -> retries and succeeds cleanly on attempt 2.
+/// - Permanent exit 7 -> fails immediately on attempt 1 (no retries).
+/// - `--keep_going` exit 3 -> marks `partial_keep_going = true` (untrusted provenance!).
+/// - 512 KB stderr flood -> zero pipe deadlock.
+/// - Mid-varint EOF, mid-frame EOF, and 100 MiB oversized varint frame -> clean `Err`, no panic/OOM.
+#[cfg(unix)]
+#[test]
+fn n08_n09_scripted_bazel_retries_partial_eof_large_stderr_and_huge_frame() {
+    let tmp = TempDir::new().unwrap();
+    let good_wire = encode_targets(&[rule_target("//p:ok", "rust_test", &[], &[])]);
+
+    // 1. Transient exit 36 followed by valid stream + 512 KB stderr flood
+    let retry_dir = TempDir::new().unwrap();
+    let fake_retry = ScriptedBazel::create(
+        retry_dir.path(),
+        &[
+            FakeBazelResponse {
+                exit_code: 36,
+                stdout_bytes: vec![],
+                stderr_bytes: b"Server terminated abruptly\n".to_vec(),
+            },
+            FakeBazelResponse {
+                exit_code: 0,
+                stdout_bytes: good_wire.clone(),
+                stderr_bytes: vec![b'E'; 512 * 1024],
+            },
+        ],
+    );
+    let g = query_build_graph(&BazelQueryOptions {
+        bazel_bin: fake_retry.bin_path.to_string_lossy().into_owned(),
+        workspace_path: tmp.path().to_path_buf(),
+        ..Default::default()
+    })
+    .expect("transient exit 36 should retry and succeed");
+    assert_eq!(fake_retry.invocation_count(), 2);
+    assert!(!g.partial_keep_going);
+    assert!(g.node_by_label("//p:ok").is_some());
+
+    // 2. Permanent exit 7 -> fails immediately on attempt 1
+    let perm_dir = TempDir::new().unwrap();
+    let fake_perm = ScriptedBazel::create(
+        perm_dir.path(),
+        &[FakeBazelResponse {
+            exit_code: 7,
+            stdout_bytes: vec![],
+            stderr_bytes: b"ERROR: no such package 'missing'\n".to_vec(),
+        }],
+    );
+    assert!(
+        query_build_graph(&BazelQueryOptions {
+            bazel_bin: fake_perm.bin_path.to_string_lossy().into_owned(),
+            workspace_path: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert_eq!(fake_perm.invocation_count(), 1);
+
+    // 3. N08: `--keep_going` exit 3 -> `partial_keep_going = true` -> snapshot provenance untrusted!
+    let kg_dir = TempDir::new().unwrap();
+    let fake_kg = ScriptedBazel::create(
+        kg_dir.path(),
+        &[FakeBazelResponse {
+            exit_code: 3,
+            stdout_bytes: good_wire,
+            stderr_bytes: b"WARNING: partial graph\n".to_vec(),
+        }],
+    );
+    let g_part = query_build_graph(&BazelQueryOptions {
+        bazel_bin: fake_kg.bin_path.to_string_lossy().into_owned(),
+        workspace_path: tmp.path().to_path_buf(),
+        keep_going: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(g_part.partial_keep_going, "N08: exit 3 under --keep_going must flag partial_keep_going");
+    let partial_snap = Snapshot {
+        entries: vec![],
+        has_metadata: true,
+        provenance: Some(SnapshotProvenance {
+            base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            query_expr: "//...:*".into(),
+            flags_hash: "query:default".into(),
+            workspace_clean: true,
+            partial_keep_going: g_part.partial_keep_going,
+        }),
+    };
+    assert!(!partial_snap.provenance_matches(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "//...:*",
+        "query:default"
+    ));
+
+    // 4. N09: Mid-varint EOF, mid-frame EOF, and 100 MiB oversized frame length -> clean Err, no OOM!
+    let mut huge_varint = Vec::new();
+    prost::encoding::encode_varint(100 * 1024 * 1024u64, &mut huge_varint);
+    for (label, bad_bytes) in [
+        ("mid_varint", vec![0x80u8]),
+        ("mid_frame", vec![0x20u8, 0x01, 0x02]),
+        ("huge_100mb_frame", huge_varint),
+    ] {
+        let fdir = TempDir::new().unwrap();
+        let fake = ScriptedBazel::create(
+            fdir.path(),
+            &[FakeBazelResponse {
+                exit_code: 0,
+                stdout_bytes: bad_bytes,
+                stderr_bytes: vec![],
+            }],
+        );
+        assert!(
+            query_build_graph(&BazelQueryOptions {
+                bazel_bin: fake.bin_path.to_string_lossy().into_owned(),
+                workspace_path: tmp.path().to_path_buf(),
+                ..Default::default()
+            })
+            .is_err(),
+            "N09: {label} must return Err cleanly without OOM/panic"
+        );
+    }
+}
+
+/// N10 + N11 + N13 + N16 + N21:
+/// - N10: Fast-path root-global `.bazelrc` edit sets `"full_rebuild": true` in JSON!
+/// - N11: `--full-if` + `--include-manual` falls back to Bazel and explicitly emits manual targets!
+/// - N13: Starlark-only unmatched external repo in `diff` fallback widens to all targets!
+/// - N16: `--git-mq` with `MQ_HEAD_LOCAL_BLOB_DIR` writes the head `.bdlt` snapshot even when TGR1 exists!
+/// - N21: `git::read_file_at_ref` / `diff_bzlmod_lockfile_strict` fails closed on invalid ref!
+#[cfg(unix)]
+#[test]
+fn n10_n11_n13_n16_n21_cli_full_rebuild_manual_ext_fallback_and_git_errors() {
+    let ws = TestWorkspace::new();
+    ws.write("MODULE.bazel", "module(name = \"n10\")\n");
+    ws.write(".bazelrc", "build --copt=-O1\n");
+    ws.write(
+        "MODULE.bazel.lock",
+        r#"{"lockFileVersion":16,"moduleExtensions":{"//:ext.bzl%e":{"general":{"generatedRepoSpecs":{"starlark_only":{"attributes":{"v":"1"}}}}}}}"#,
+    );
+    ws.write("p/BUILD.bazel", "");
+    ws.write("p/a.rs", "v1\n");
+    let sha_a = ws.commit_all("base");
+
+    // N10: Root-global `.bazelrc` edit on fast path MUST emit `"full_rebuild": true`!
+    ws.write(".bazelrc", "build --copt=-O2\n");
+    let sha_rc = ws.commit_all("edit bazelrc");
+
+    let mut base_skr1 = Skr1Index {
+        feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+        baseline_sha: sha_a.clone(),
+        flags_hash: "default".into(),
+        packages: vec!["p".into()],
+        targets: vec![Skr1Target {
+            label: "//p:unit".into(),
+            pkg_id: 0,
+            rule_class: "rust_test".into(),
+            flags: TARGET_IS_TEST,
+            tags: vec![],
+        }],
+        ..Default::default()
+    };
+    base_skr1.rebuild_lookups();
+    let tgr1_path = ws.path().join(".git/mq/cache/rdeps.tgr1");
+    bazel_delta::skr1::write_tgr1_atomic(&Tgr1Index::from_skr1(&base_skr1), &tgr1_path, false)
+        .unwrap();
+
+    let out_rc = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_rc,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        "/nonexistent/bazel",
+        "--skr1",
+        tgr1_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(out_rc.status.success(), "N10 failed: {}", String::from_utf8_lossy(&out_rc.stderr));
+    let j_rc: serde_json::Value = serde_json::from_slice(&out_rc.stdout).unwrap();
+    assert_eq!(j_rc["skr1_fast_path"], true);
+    assert_eq!(
+        j_rc["full_rebuild"], true,
+        "N10: fast-path root-global trigger must set full_rebuild=true in JSON!"
+    );
+    assert_eq!(j_rc["impacted_targets"], serde_json::json!(["//..."]));
+
+    // N11: `--full-if` with `--include-manual`, `--rule-class`, or custom `--exclude-tag`
+    // MUST evaluate exact filtered targets via Bazel (not bypass filters with bare `//...`)!
+    let wire_with_manual = encode_targets(&[
+        rule_target("//p:lib", "rust_library", &[], &[]),
+        rule_target("//p:unit", "rust_test", &[], &[]),
+        rule_target("//p:flaky_t", "rust_test", &[], &["flaky"]),
+        rule_target("//p:manual_t", "rust_test", &[], &["manual"]),
+    ]);
+    let fake_dir = TempDir::new().unwrap();
+    let fake_manual = ScriptedBazel::create(
+        fake_dir.path(),
+        &[
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire_with_manual.clone(), stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire_with_manual.clone(), stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire_with_manual.clone(), stderr_bytes: vec![] },
+            FakeBazelResponse { exit_code: 0, stdout_bytes: wire_with_manual, stderr_bytes: vec![] },
+        ],
+    );
+    let out_man = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_rc,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_manual.bin_path.to_str().unwrap(),
+        "--skr1",
+        tgr1_path.to_str().unwrap(),
+        "--full-if",
+        ".bazelrc",
+        "--include-manual",
+    ]);
+    assert!(out_man.status.success(), "N11 failed: {}", String::from_utf8_lossy(&out_man.stderr));
+    let man_targets: BTreeSet<&str> = std::str::from_utf8(&out_man.stdout).unwrap().lines().collect();
+    assert!(
+        man_targets.contains("//p:manual_t") && man_targets.contains("//p:unit"),
+        "N11: --full-if + --include-manual must explicitly emit manual targets, got {man_targets:?}"
+    );
+
+    let out_filtered_full = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_rc,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_manual.bin_path.to_str().unwrap(),
+        "--skr1",
+        tgr1_path.to_str().unwrap(),
+        "--full-if",
+        ".bazelrc",
+        "--rule-class",
+        "rust_test",
+        "--exclude-tag",
+        "flaky",
+    ]);
+    assert!(
+        out_filtered_full.status.success(),
+        "N11 filtered full-rebuild failed: {}",
+        String::from_utf8_lossy(&out_filtered_full.stderr)
+    );
+    let filt_targets: BTreeSet<&str> = std::str::from_utf8(&out_filtered_full.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        filt_targets,
+        BTreeSet::from(["//p:unit"]),
+        "N11: --full-if + --rule-class + --exclude-tag must enforce exact filters, got {filt_targets:?}"
+    );
+
+    // N16: `--git-mq` with `MQ_HEAD_LOCAL_BLOB_DIR` MUST write the head `.bdlt` snapshot even with TGR1 present!
+    let head_blob_dir = fake_dir.path().join("head_blob");
+    let out_mq = std::process::Command::new(env!("CARGO_BIN_EXE_bazel-delta"))
+        .args([
+            "diff",
+            "--git-mq",
+            "--workspacePath",
+            ws.path().to_str().unwrap(),
+            "--bazelPath",
+            fake_manual.bin_path.to_str().unwrap(),
+        ])
+        .env("MQ_BASE_SHA", &sha_a)
+        .env("MQ_HEAD_SHA", &sha_rc)
+        .env("MQ_HEAD_LOCAL_BLOB_DIR", &head_blob_dir)
+        .output()
+        .unwrap();
+    assert!(out_mq.status.success(), "N16 failed: {}", String::from_utf8_lossy(&out_mq.stderr));
+    assert!(
+        head_blob_dir.join("bazel-delta.bdlt").is_file(),
+        "N16: --git-mq must emit env-derived head snapshot instead of skipping it on fast path"
+    );
+
+    // N13 (P0.9): Changing a Starlark-only external repo whose pushdown matches 0 external nodes
+    // in the Bazel graph MUST widen to all targets (never silently return empty)!
+    ws.git(&["checkout", "-q", &sha_a]);
+    ws.write(
+        "MODULE.bazel.lock",
+        r#"{"lockFileVersion":16,"moduleExtensions":{"//:ext.bzl%e":{"general":{"generatedRepoSpecs":{"starlark_only":{"attributes":{"v":"2"}}}}}}}"#,
+    );
+    let sha_ext = ws.commit_all("bump starlark-only ext repo");
+    let out_ext = ws.run_delta(&[
+        "diff",
+        "--base",
+        &sha_a,
+        "--head",
+        &sha_ext,
+        "--workspacePath",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        fake_manual.bin_path.to_str().unwrap(),
+    ]);
+    assert!(out_ext.status.success(), "N13 failed: {}", String::from_utf8_lossy(&out_ext.stderr));
+    let ext_targets: BTreeSet<&str> = std::str::from_utf8(&out_ext.stdout).unwrap().lines().collect();
+    assert!(
+        ext_targets.contains("//p:unit"),
+        "N13: unmatched Starlark-only ext repo fallback must widen to all targets, got {ext_targets:?}"
+    );
+
+    // N21: Invalid Git ref in `diff_bzlmod_lockfile_strict` MUST error (never return Unchanged)!
+    assert!(
+        git::diff_bzlmod_lockfile_strict(ws.path(), "nonexistent_ref_xyz", Some(&sha_ext)).is_err(),
+        "N21: invalid git ref must return Err, never Ok(LockChange::Unchanged)"
+    );
+
+    // Also verify distinct corrupt MODULE.bazel.lock payloads never alias to `[0; 32]`!
+    let c1 = BzlmodDigests::from_lockfile_bytes(b"{corrupt_1");
+    let c2 = BzlmodDigests::from_lockfile_bytes(b"{corrupt_2");
+    assert_ne!(c1.global_digest, [0u8; 32]);
+    assert_ne!(c1.global_digest, c2.global_digest);
+}
+
+/// N17 + N24: Concurrent atomic publication + corruption fallback & warm recovery convergence.
+#[test]
+fn n17_n24_concurrent_publish_and_corruption_recovery_convergence() {
+    let dir = TempDir::new().unwrap();
+    let cache_root = dir.path().join("cache");
+    let snap_path = dir.path().join("shared.bdlt");
+
+    let make_idx = |gen_n: u64| -> Skr1Index {
+        let mut s = Skr1Index {
+            feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
+            created_at_secs: 1_700_000_000 + gen_n,
+            baseline_sha: format!("{gen_n:040x}"),
+            flags_hash: "linux".into(),
+            packages: vec!["p".into()],
+            targets: vec![Skr1Target {
+                label: format!("//p:t{gen_n}"),
+                pkg_id: 0,
+                rule_class: "rust_test".into(),
+                flags: TARGET_IS_TEST,
+                tags: vec![],
+            }],
+            ..Default::default()
+        };
+        s.rebuild_lookups();
+        s
+    };
+
+    // Seed initial generation so readers always have a valid target to read
+    let init_skr1 = make_idx(0);
+    publish_baseline_tgr1(&cache_root, "main", &Tgr1Index::from_skr1(&init_skr1), false).unwrap();
+    let init_snap = Snapshot {
+        entries: vec![SnapshotEntry {
+            label: "//p:t0".into(),
+            hash: [0u8; 32],
+            kind: TargetKind::Rule,
+            rule_class: "rust_test".into(),
+            tags: vec![],
+        }],
+        has_metadata: true,
+        provenance: None,
+    };
+    init_snap.write_to_path_atomic(&snap_path, SnapshotFormat::Binary).unwrap();
+
+    // N17: Concurrent dual publishers (TGR1 + SKR1 + BDLT) while reader threads hammer loads!
+    let done = Arc::new(AtomicBool::new(false));
+    let done_r = Arc::clone(&done);
+    let cr_r = cache_root.clone();
+    let sp_r = snap_path.clone();
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0usize;
+        while !done_r.load(Ordering::Relaxed) || reads < 20 {
+            let rev = ReverseIndex::read_from_path(&cr_r)
+                .expect("N17: reader observed torn/corrupt reverse index during concurrent publish!");
+            assert!(rev.baseline_sha().len() == 40);
+            let snap = Snapshot::read_from_path(&sp_r)
+                .expect("N17: reader observed torn/corrupt BDLT during concurrent atomic write!");
+            assert_eq!(snap.entries.len(), 1);
+            reads += 1;
+        }
+        reads
+    });
+
+    for g in 1..=15u64 {
+        let s = make_idx(g);
+        if g % 2 == 0 {
+            publish_baseline_tgr1(&cache_root, "main", &Tgr1Index::from_skr1(&s), g % 4 == 0)
+                .unwrap();
+        } else {
+            publish_baseline_skr1(&cache_root, "main", &s, g % 3 == 0).unwrap();
+        }
+        let snap = Snapshot {
+            entries: vec![SnapshotEntry {
+                label: format!("//p:t{g}"),
+                hash: [g as u8; 32],
+                kind: TargetKind::Rule,
+                rule_class: "rust_test".into(),
+                tags: vec![],
+            }],
+            has_metadata: true,
+            provenance: None,
+        };
+        snap.write_to_path_atomic(&snap_path, SnapshotFormat::Binary).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    let total_reads = reader.join().unwrap();
+    assert!(total_reads >= 20);
+
+    // N24: Corrupt the latest published file, verify decode fails cleanly, then re-publish & recover!
+    let latest_file = resolve_all_skr1_paths(&cache_root)[0].clone();
+    fs::write(&latest_file, b"CORRUPTED_GARBAGE").unwrap();
+    assert!(ReverseIndex::read_from_path(&cache_root).is_err());
+
+    let healed = make_idx(99);
+    publish_baseline_tgr1(&cache_root, "main", &Tgr1Index::from_skr1(&healed), true).unwrap();
+    let recovered = ReverseIndex::read_from_path(&cache_root).unwrap();
+    assert_eq!(recovered.format_name(), "TGR1");
+    assert_eq!(recovered.baseline_sha(), format!("{:040x}", 99u64));
+}

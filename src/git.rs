@@ -10,13 +10,17 @@ use crate::bzlmod::BzlmodDigests;
 use crate::tcb::LockChange;
 
 /// Returns workspace-relative paths changed between `base` and `head` (or working tree if `head` is None).
-/// Uses two-dot `base..head` so it works reliably on shallow CI checkouts that only contain `base`..`head`.
+/// Uses two-dot `base..head` with `-z` and `core.quotePath=false` so special characters and
+/// whitespace are preserved losslessly.
 pub fn changed_files(workspace: &Path, base: &str, head: Option<&str>) -> Result<Vec<String>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(workspace)
+        .arg("-c")
+        .arg("core.quotePath=false")
         .arg("diff")
         .arg("--name-only")
-        .arg("--relative");
+        .arg("--relative")
+        .arg("-z");
 
     if let Some(h) = head {
         cmd.arg(format!("{base}..{h}"));
@@ -30,18 +34,20 @@ pub fn changed_files(workspace: &Path, base: &str, head: Option<&str>) -> Result
         bail!("git diff failed: {}", stderr.trim());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let files = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/"))
-        .collect();
+    let mut files = Vec::new();
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let s = std::str::from_utf8(raw).context("non-UTF8 path in git diff --name-only -z")?;
+        files.push(s.replace('\\', "/"));
+    }
     Ok(files)
 }
 
 /// Reads `rel_path` at `git_ref` via `git show <ref>:<path>`.
-/// Returns `Ok(None)` if the file did not exist at that commit.
+/// Returns `Ok(None)` ONLY when `git_ref` is valid and the path genuinely does not exist at it;
+/// returns `Err` on invalid refs, corrupt repositories, or other git failures so callers fail closed.
 pub fn read_file_at_ref(
     workspace: &Path,
     git_ref: &str,
@@ -55,11 +61,24 @@ pub fn read_file_at_ref(
         .with_context(|| format!("failed to run `git show {spec}`"))?;
 
     if output.status.success() {
-        Ok(Some(output.stdout))
-    } else {
-        // Exit code 128 from `git show` when path does not exist at ref.
-        Ok(None)
+        return Ok(Some(output.stdout));
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Git reports one of these messages when the ref is valid but the path is absent in that tree.
+    if stderr.contains("does not exist in") || stderr.contains("exists on disk, but not in") {
+        return Ok(None);
+    }
+    // Verify whether the commit/ref itself is valid; if not, fail closed with an error!
+    let ref_ok = Command::new("git")
+        .current_dir(workspace)
+        .args(["cat-file", "-e", &format!("{git_ref}^{{tree}}")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ref_ok {
+        bail!("git show `{spec}` failed (invalid ref `{git_ref}`): {}", stderr.trim());
+    }
+    bail!("git show `{spec}` failed: {}", stderr.trim());
 }
 
 /// Strictly diffs `MODULE.bazel.lock` between `base` and `head` (or working tree if `head` is None),

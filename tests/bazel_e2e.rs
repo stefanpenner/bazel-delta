@@ -23,30 +23,7 @@ fn write_file(dir: &Path, rel: &str, contents: &str) {
     fs::write(p, contents).unwrap();
 }
 
-/// Verifies cycle-safety (Tarjan SCC) and determinism on a graph with mutual dependencies.
-#[test]
-fn handles_cycles_deterministically() {
-    let mut g = BuildGraph::with_capacity(4);
-    for (name, dep) in [("//a:x", "//a:y"), ("//a:y", "//a:x")] {
-        g.ingest_target(
-            Target {
-                r#type: Some(target_type::RULE),
-                rule: Some(Rule {
-                    name: Some(name.into()),
-                    rule_class: Some("filegroup".into()),
-                    rule_input: vec![dep.into()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            None,
-        );
-    }
-    g.build_reverse_edges();
-    let h1 = compute_graph_hashes(&g, &HashConfig::default()).unwrap();
-    let h2 = compute_graph_hashes(&g, &HashConfig::default()).unwrap();
-    assert_eq!(h1.node_hashes, h2.node_hashes);
-}
+// Cycle determinism & Merkle/SCC tests collapsed into `tests/nemesis_model.rs`.
 
 /// Real Bazel 8/9 Bzlmod end-to-end test:
 /// 1. Creates a real Bzlmod workspace with `MODULE.bazel`, two packages (`//lib`, `//app`, `//unrelated`).
@@ -476,8 +453,17 @@ fn git_aware_diff_detects_file_and_lockfile_changes() {
     let files = git::changed_files(ws, "HEAD~1", Some("HEAD")).unwrap();
     assert_eq!(files, vec!["MODULE.bazel.lock", "pkg/foo.go"]);
 
+    // Also verify the production strict `git_name_status` and `diff_bzlmod_lockfile_strict` paths!
+    let strict_changes = bazel_delta::skr1::git_name_status(ws, "HEAD~1", "HEAD").unwrap();
+    let strict_paths: Vec<&str> = strict_changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(strict_paths, vec!["MODULE.bazel.lock", "pkg/foo.go"]);
+
     let repos = git::diff_bzlmod_lockfile(ws, "HEAD~1", Some("HEAD")).unwrap();
     assert_eq!(repos, vec!["com_github_stretchr_testify"]);
+    assert_eq!(
+        git::diff_bzlmod_lockfile_strict(ws, "HEAD~1", Some("HEAD")).unwrap(),
+        bazel_delta::tcb::LockChange::ChangedExact(vec!["com_github_stretchr_testify".into()])
+    );
 }
 
 /// End-to-end CLI test for merge-queue flags on `bazel-delta diff`:
@@ -563,6 +549,7 @@ genrule(
 "#,
     );
     write_file(&ws, "rbe/config.txt", "rbe v1\n");
+    write_file(&ws, ".gitignore", "MODULE.bazel.lock\nbazel-*\n");
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "initial"]);
 
@@ -781,6 +768,7 @@ genrule(
 )
 "#,
     );
+    write_file(&ws, ".gitignore", "MODULE.bazel.lock\nbazel-*\n");
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "initial"]);
     let sha0 = run_git(&["rev-parse", "HEAD"]);
@@ -1004,6 +992,7 @@ test_suite(
 "#,
     );
 
+    write_file(&ws, ".gitignore", "MODULE.bazel.lock\nbazel-*\n");
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "initial"]);
     let sha0 = run_git(&["rev-parse", "HEAD"]);

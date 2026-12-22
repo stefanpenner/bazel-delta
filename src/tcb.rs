@@ -257,7 +257,9 @@ fn pkg_wildcard(pkg: &str) -> String {
 
 pub fn eval_skr1_raw(view: &impl Skr1FactView, req: &Skr1EvalRequest<'_>) -> Skr1RawOutcome {
     let fb = Skr1RawOutcome::Fallback;
-    if req.require_flags_match
+    let non_default_idx_flags =
+        !req.index_flags_hash.is_empty() && req.index_flags_hash != "default";
+    if (req.require_flags_match || non_default_idx_flags)
         && (req.index_flags_hash.is_empty()
             || req.pr_flags_hash.is_empty()
             || req.index_flags_hash != req.pr_flags_hash)
@@ -422,7 +424,10 @@ pub fn eval_skr1_raw(view: &impl Skr1FactView, req: &Skr1EvalRequest<'_>) -> Skr
                 loop {
                     let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
                     if let Some((pkgs, tids)) = view.listing_dir_lookup(dir) {
-                        wildcards.extend(pkgs.iter().map(|lp| pkg_wildcard(lp)));
+                        for lp in &pkgs {
+                            wildcards.insert(pkg_wildcard(lp));
+                            seed_pkg_build_targets(view, lp, &mut hit_tids);
+                        }
                         hit_tids.extend(tids);
                     }
                     if dir.is_empty() {

@@ -86,6 +86,8 @@ pub struct BuildGraph {
     pub rdeps_edges: Vec<u32>,
     /// Per-node sorted multi-configuration intrinsic digests (only allocated for multi-config cquery targets).
     multi_config_hashes: FxHashMap<NodeId, Vec<[u8; 32]>>,
+    /// True iff this graph came from a partial `--keep_going` Bazel exit (code 3).
+    pub partial_keep_going: bool,
 }
 
 impl BuildGraph {
@@ -105,6 +107,7 @@ impl BuildGraph {
             rdeps_offsets: Vec::new(),
             rdeps_edges: Vec::new(),
             multi_config_hashes: FxHashMap::default(),
+            partial_keep_going: false,
         }
     }
 
@@ -833,7 +836,7 @@ impl BuildGraph {
             self.nodes.len(),
             &valid_seeds,
         )
-        .unwrap_or_default()
+        .expect("BuildGraph CSR invariant violated in reverse_deps")
         .into_iter()
         .map(NodeId)
         .collect()

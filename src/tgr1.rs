@@ -390,7 +390,9 @@ impl Tgr1Index {
         {
             return fb("unauthenticated baseline_sha or base_sha".into());
         }
-        if req.require_flags_match
+        let non_default_idx_flags =
+            !self.flags_hash.is_empty() && self.flags_hash != "default";
+        if (req.require_flags_match || non_default_idx_flags)
             && (self.flags_hash.is_empty()
                 || req.pr_flags_hash.is_empty()
                 || self.flags_hash != req.pr_flags_hash)
@@ -565,8 +567,10 @@ impl Tgr1Index {
                 if ch.kind != ChangeKind::Modified
                     && let Some(anc_pid) = self.nearest_ancestor_pkg_id(pkg)
                 {
-                    wildcards.insert(pkg_wildcard(&self.packages[anc_pid as usize]));
+                    let anc = &self.packages[anc_pid as usize];
+                    wildcards.insert(pkg_wildcard(anc));
                     seeds.extend(self.pkg_targets.neighbors(anc_pid as usize));
+                    self.seed_pkg_build_file_deps(anc, &mut seeds);
                 }
             }
 
@@ -598,8 +602,10 @@ impl Tgr1Index {
                     if let Some(di) = Self::find_sorted(&self.dir_paths, dir) {
                         if inside_pkg && has_listing_deps {
                             for &pid in self.dir_listing_pkgs.neighbors(di) {
-                                wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
+                                let lp = &self.packages[pid as usize];
+                                wildcards.insert(pkg_wildcard(lp));
                                 seeds.extend(self.pkg_targets.neighbors(pid as usize));
+                                self.seed_pkg_build_file_deps(lp, &mut seeds);
                             }
                             seeds.extend(self.dir_listing_targets.neighbors(di));
                         }
@@ -619,8 +625,10 @@ impl Tgr1Index {
                     && !is_build_file(p)
                     && let Some(pid) = self.containing_pkg_id(p)
                 {
-                    wildcards.insert(pkg_wildcard(&self.packages[pid as usize]));
+                    let pkg = &self.packages[pid as usize];
+                    wildcards.insert(pkg_wildcard(pkg));
                     seeds.extend(self.pkg_targets.neighbors(pid as usize));
+                    self.seed_pkg_build_file_deps(pkg, &mut seeds);
                 }
                 // P0-10: Without FEAT_INCLUDE_ROOTS, conservatively seed discovering targets.
                 if !has_include_roots {
@@ -652,6 +660,21 @@ impl Tgr1Index {
             wildcards,
             full_rebuild: false,
             widened_actions: dirty_targets.as_ref().map_or(0, FxHashSet::len),
+        }
+    }
+
+    /// P0.1: Seeds enriched package BUILD `file_dep_targets` so cross-package consumers of
+    /// zero-action forwarding rules (`filegroup`/`alias`/header-only `cc_library`) are never lost.
+    fn seed_pkg_build_file_deps(&self, pkg: &str, seeds: &mut BTreeSet<u32>) {
+        for base in ["BUILD.bazel", "BUILD"] {
+            let bp = if pkg.is_empty() {
+                base.to_string()
+            } else {
+                format!("{pkg}/{base}")
+            };
+            if let Some(fi) = Self::find_sorted(&self.file_dep_paths, &bp) {
+                seeds.extend(self.file_dep_targets.neighbors(fi));
+            }
         }
     }
 
@@ -753,6 +776,9 @@ impl Tgr1Index {
             owned = buf;
             &owned
         } else {
+            if (raw.len() as u64) > MAX_TGR1_DECOMPRESSED_BYTES {
+                bail!("TGR1 raw payload exceeds {MAX_TGR1_DECOMPRESSED_BYTES} byte cap");
+            }
             raw
         };
 
@@ -1134,11 +1160,12 @@ impl Tgr1Index {
             if !art.path.is_empty() {
                 if art.is_tree {
                     let norm = art.path.trim_end_matches('/').to_string();
-                    if !act_consumers.is_empty() {
-                        raw_tree_active
-                            .entry(norm)
-                            .or_default()
-                            .extend(&act_consumers);
+                    // P0.7: Fold both active and pruned tree consumers so contraction is a
+                    // sound superset of SKR1 under stale drift without extra CSR bloat.
+                    if !act_consumers.is_empty() || !pru_consumers.is_empty() {
+                        let e = raw_tree_active.entry(norm).or_default();
+                        e.extend(&act_consumers);
+                        e.extend(&pru_consumers);
                     }
                 } else {
                     if !act_consumers.is_empty() {

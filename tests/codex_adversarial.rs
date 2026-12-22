@@ -9,9 +9,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-use bazel_delta::bazel::{BazelQueryOptions, discover_default_seeds, query_build_graph};
+use bazel_delta::bazel::{BazelQueryOptions, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
-use bazel_delta::graph::BuildGraph;
+use bazel_delta::graph::{BuildGraph, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes, hash_file};
 use bazel_delta::proto::{
     Attribute, Rule, Selector, SelectorEntry, SelectorList, StringDictEntry, StringListDictEntry,
@@ -83,13 +83,15 @@ genrule(
     };
     let graph = query_build_graph(&opts).expect("pushdown query failed on Bazel 9");
 
-    // Verify that `//...:* + rdeps(..., filter(...my_ext...))` actually matched the external
-    // target and did NOT return empty external results.
-    let has_ext = graph
-        .nodes
-        .iter()
-        .any(|n| graph.interner.resolve(n.label).contains("my_ext"));
-    assert!(has_ext, "pushdown query must match external repo `my_ext`");
+    // Verify that Bazel's `filter(...my_ext...)` actually returned a concrete external target
+    // (`TargetKind::SourceFile`, NOT merely an `ExternalStub` created from `//...:*`!).
+    let has_concrete_ext = graph.nodes.iter().any(|n| {
+        n.kind == TargetKind::SourceFile && graph.interner.resolve(n.label).contains("my_ext")
+    });
+    assert!(
+        has_concrete_ext,
+        "pushdown query must return a concrete external SourceFile node for `my_ext` (not just ExternalStub)"
+    );
     assert!(graph.node_by_label("//:consumer").is_some());
 
     let _ = Command::new("bazel").current_dir(ws).arg("shutdown").output();
@@ -206,24 +208,5 @@ fn codex_p1_symlink_referent_content_change_invalidates() {
         "editing the referent file of a symlink must invalidate the symlink hash"
     );
 }
-
-/// Codex P1 Finding:
-/// Editing an imported `.bazelrc` file (`import %workspace%/tools/ci.bazelrc`) can change
-/// build flags invisibly if only root `.bazelrc` is seeded. `discover_default_seeds` must
-/// recursively follow `import` and `try-import` directives.
-#[test]
-fn codex_p1_discovers_imported_bazelrc_seeds() {
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path();
-
-    write_file(
-        ws,
-        ".bazelrc",
-        "import %workspace%/tools/ci.bazelrc\ntry-import %workspace%/tools/missing.bazelrc\n",
-    );
-    write_file(ws, "tools/ci.bazelrc", "build --copt=-O2\n");
-
-    let seeds = discover_default_seeds(ws);
-    assert!(seeds.iter().any(|p| p == Path::new(".bazelrc")));
-    assert!(seeds.iter().any(|p| p == Path::new("tools/ci.bazelrc")));
-}
+// `codex_p1_discovers_imported_bazelrc_seeds` collapsed into
+// `tests/tcb_verifier.rs::a05_a15_discover_default_seeds_includes_all_root_globals_and_bazelrc_imports`.

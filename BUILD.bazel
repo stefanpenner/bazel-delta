@@ -32,6 +32,38 @@ rust_test(
     deps = all_crate_deps(normal_dev = True),
 )
 
+rust_test(
+    name = "nemesis_model_test",
+    srcs = [
+        "tests/nemesis_model.rs",
+        "tests/common/mod.rs",
+        "tests/common/history.rs",
+        "tests/common/oracle.rs",
+        "tests/common/workspace.rs",
+    ],
+    crate_root = "tests/nemesis_model.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [":bazel_delta"] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "tgr1_verifier_test",
+    srcs = ["tests/tgr1_verifier.rs"],
+    data = ["src/tgr1.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [":bazel_delta"] + all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "differential_and_bva_test",
+    srcs = ["tests/differential_and_bva.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [":bazel_delta"] + all_crate_deps(normal = True, normal_dev = True),
+)
+
 # Target platforms for Linux, macOS, and Windows release builds
 platform(
     name = "linux_x86_64",

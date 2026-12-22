@@ -1,9 +1,15 @@
-//! Shared RAII cleanup helper for temporary Bazel workspaces in integration tests.
+//! Shared test infrastructure for `bazel-delta` integration & Nemesis verifiers.
 //!
-//! Guarantees every Bazel JVM server spawned against a `TempDir` workspace is cleanly
-//! shut down before `TempDir` removes the workspace (even on test panic), and bounds
-//! idle lifetime via `.bazelrc` (`--max_idle_secs=15 --shutdown_on_low_sys_mem`) so
-//! even a hard `SIGKILL` never leaves 3-hour zombie Bazel JVMs behind.
+//! - `BazelShutdownGuard`: RAII Bazel server cleanup so temp workspaces never leak JVMs.
+//! - `history`: Versioned JSON operation histories, SplitMix64 RNG, delta shrinker, coverage counters.
+//! - `oracle`: Independent declarative fixed-point truth & MQ policy oracle (zero prod reuse).
+//! - `workspace`: Real Git workspace driver & scripted fake-Bazel process fault injector.
+
+#![allow(dead_code)]
+
+pub mod history;
+pub mod oracle;
+pub mod workspace;
 
 use std::fs;
 use std::path::{Path, PathBuf};

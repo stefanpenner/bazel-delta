@@ -1514,13 +1514,19 @@ fn profile_captured_aquery_corpus() {
     }
 }
 
-/// Real Bazel E2E regression test for the adversarial audit P0 findings:
+/// Real Bazel E2E regression test for the adversarial audit P0 findings (tested explicitly
+/// across BOTH `--format tgr1` AND `--format skr1` wire formats!):
 /// - C01 / F-04: `build_test` through an `alias` + zero-action forwarding wrapper chain
 /// - C03 / F-03: manual zero-action `filegroup` with `tags = ["manual", "mq-barrier"]`
 /// - C02 / F-02: `mq-impact` newly added source file inside a `glob()` package on clean `base_sha`
 /// - C06 / F-01: `mq-impact` `MODULE.bazel.lock` -> `BarrierClass::Structural`
+/// - N01 (P0.1): Cross-package `glob()` -> zero-action `filegroup` -> downstream consumer on added file
 #[test]
 fn real_bazel_skr1_forwarding_build_test_and_manual_filegroup_barrier_e2e() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        eprintln!("skipping real_bazel_skr1_forwarding_build_test_and_manual_filegroup_barrier_e2e: bazel not found");
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     let _guard = common::BazelShutdownGuard::new(ws);
@@ -1600,6 +1606,24 @@ test_suite(
     name = "verify_matrix",
     tests = [":wrapped_build_test"],
 )
+
+filegroup(
+    name = "glob_inputs",
+    srcs = glob(["*.txt"]),
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        ws,
+        "consumer/BUILD.bazel",
+        r#"
+genrule(
+    name = "uses_glob_fg",
+    srcs = ["//lib:glob_inputs"],
+    outs = ["combined.txt"],
+    cmd = "cat $(SRCS) > $@",
+)
 "#,
     );
 
@@ -1625,107 +1649,115 @@ test_suite(
     run_git(&["commit", "-m", "base"]);
     let base_sha = run_git(&["rev-parse", "HEAD"]);
 
-    let skr1_path = tmp.path().join("rdeps.skr1");
+    let out_dir = TempDir::new().unwrap();
     let bin = env!("CARGO_BIN_EXE_bazel-delta");
-    let idx_out = Command::new(bin)
-        .args([
-            "index-skr1",
-            "--workspacePath",
-            ws.to_str().unwrap(),
-            "--query",
-            "//... + //lib:verify_matrix",
-            "--output",
-            skr1_path.to_str().unwrap(),
-            "--flags-hash",
-            "test-cfg",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        idx_out.status.success(),
-        "index-skr1 failed: {}",
-        String::from_utf8_lossy(&idx_out.stderr)
-    );
+    for (fmt_arg, expected_fmt) in [("tgr1", "TGR1"), ("skr1", "SKR1")] {
+        let idx_path = out_dir.path().join(format!("rdeps.{fmt_arg}"));
+        let idx_out = Command::new(bin)
+            .args([
+                "index-skr1",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--bazel-arg=--lockfile_mode=off",
+                "--query",
+                "//... + //lib:verify_matrix",
+                "--format",
+                fmt_arg,
+                "--output",
+                idx_path.to_str().unwrap(),
+                "--flags-hash",
+                "test-cfg",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            idx_out.status.success(),
+            "index-skr1 ({fmt_arg}) failed: {}",
+            String::from_utf8_lossy(&idx_out.stderr)
+        );
 
-    let idx = bazel_delta::skr1::ReverseIndex::read_from_path(&skr1_path).unwrap();
-    let cfg = bazel_delta::mq_impact::MqImpactConfig {
-        universe: vec!["//...".into(), "//lib:verify_matrix".into()],
-        ..Default::default()
-    };
-    let changes = vec![
-        bazel_delta::mq_impact::ImpactChange {
-            id: "edit_src".into(),
-            paths: vec!["lib/src_a.txt".into()],
-            file_changes: vec![],
-        },
-        bazel_delta::mq_impact::ImpactChange {
-            id: "edit_cargo".into(),
-            paths: vec!["lib/Cargo.toml".into()],
-            file_changes: vec![],
-        },
-        bazel_delta::mq_impact::ImpactChange {
-            id: "edit_lock".into(),
-            paths: vec!["MODULE.bazel.lock".into()],
-            file_changes: vec![],
-        },
-    ];
-    let res = idx
-        .evaluate_mq_batch(ws, &base_sha, &cfg, &changes, Some("test-cfg"))
-        .unwrap();
-
-    // C01 / F-04: `//lib:wrapped_build_test` MUST be reached through `alias -> forwarding_wrapper -> core_lib`!
-    assert_eq!(res["edit_src"].mode, bazel_delta::mq_impact::ImpactMode::Scoped);
-    assert!(
-        res["edit_src"]
-            .verify
-            .contains(&"//lib:wrapped_build_test".to_string()),
-        "build_test through alias + forwarding_wrapper must be hit, got {:?}",
-        res["edit_src"]
-    );
-
-    // C03 / F-03: manual zero-action `//:mq_barrier_inputs` MUST trigger `BarrierClass::MqBarrierTag`!
-    assert_eq!(
-        res["edit_cargo"].mode,
-        bazel_delta::mq_impact::ImpactMode::Barrier
-    );
-    assert_eq!(
-        res["edit_cargo"].barrier_class,
-        bazel_delta::mq_impact::BarrierClass::MqBarrierTag
-    );
-
-    // C06 / F-01: `MODULE.bazel.lock` MUST trigger `BarrierClass::Structural`!
-    assert_eq!(
-        res["edit_lock"].mode,
-        bazel_delta::mq_impact::ImpactMode::Barrier
-    );
-    assert_eq!(
-        res["edit_lock"].barrier_class,
-        bazel_delta::mq_impact::BarrierClass::Structural
-    );
-
-    // C02 / F-02: newly added file absent on clean `base_sha` checkout MUST trigger `//lib:all` (not 0 targets)!
-    let cfg_no_suite = bazel_delta::mq_impact::MqImpactConfig {
-        universe: vec!["//...".into()],
-        ..Default::default()
-    };
-    let new_file_res = idx
-        .evaluate_mq_batch(
-            ws,
-            &base_sha,
-            &cfg_no_suite,
-            &[bazel_delta::mq_impact::ImpactChange {
-                id: "new_glob".into(),
-                paths: vec!["lib/src_new.txt".into()],
+        let idx = bazel_delta::skr1::ReverseIndex::read_from_path(&idx_path).unwrap();
+        assert_eq!(
+            idx.format_name(),
+            expected_fmt,
+            "index-skr1 --format {fmt_arg} must actually emit {expected_fmt} magic"
+        );
+        let cfg = bazel_delta::mq_impact::MqImpactConfig {
+            universe: vec!["//...".into(), "//lib:verify_matrix".into()],
+            ..Default::default()
+        };
+        let changes = vec![
+            bazel_delta::mq_impact::ImpactChange {
+                id: "edit_src".into(),
+                paths: vec!["lib/src_a.txt".into()],
                 file_changes: vec![],
-            }],
-            Some("test-cfg"),
-        )
-        .unwrap();
-    assert!(
-        new_file_res["new_glob"]
-            .affected
-            .contains(&"//lib:all".to_string()),
-        "brand-new file in glob pkg must emit //lib:all, got {:?}",
-        new_file_res["new_glob"]
-    );
+            },
+            bazel_delta::mq_impact::ImpactChange {
+                id: "edit_cargo".into(),
+                paths: vec!["lib/Cargo.toml".into()],
+                file_changes: vec![],
+            },
+            bazel_delta::mq_impact::ImpactChange {
+                id: "edit_lock".into(),
+                paths: vec!["MODULE.bazel.lock".into()],
+                file_changes: vec![],
+            },
+        ];
+        let res = idx
+            .evaluate_mq_batch(ws, &base_sha, &cfg, &changes, Some("test-cfg"))
+            .unwrap();
+
+        assert_eq!(res["edit_src"].mode, bazel_delta::mq_impact::ImpactMode::Scoped);
+        assert!(
+            res["edit_src"]
+                .verify
+                .contains(&"//lib:wrapped_build_test".to_string()),
+            "{expected_fmt}: build_test through alias + forwarding_wrapper must be hit, got {:?}",
+            res["edit_src"]
+        );
+        assert_eq!(res["edit_cargo"].mode, bazel_delta::mq_impact::ImpactMode::Barrier);
+        assert_eq!(
+            res["edit_cargo"].barrier_class,
+            bazel_delta::mq_impact::BarrierClass::MqBarrierTag
+        );
+        assert_eq!(res["edit_lock"].mode, bazel_delta::mq_impact::ImpactMode::Barrier);
+        assert_eq!(
+            res["edit_lock"].barrier_class,
+            bazel_delta::mq_impact::BarrierClass::Structural
+        );
+
+        // C02 / F-02 + N01 (P0.1): newly added file absent on clean `base_sha` checkout MUST
+        // emit `//lib:all` AND reach cross-package forwarding consumer `//consumer:uses_glob_fg`!
+        let cfg_no_suite = bazel_delta::mq_impact::MqImpactConfig {
+            universe: vec!["//...".into()],
+            ..Default::default()
+        };
+        let new_file_res = idx
+            .evaluate_mq_batch(
+                ws,
+                &base_sha,
+                &cfg_no_suite,
+                &[bazel_delta::mq_impact::ImpactChange {
+                    id: "new_glob".into(),
+                    paths: vec!["lib/src_new.txt".into()],
+                    file_changes: vec![],
+                }],
+                Some("test-cfg"),
+            )
+            .unwrap();
+        assert!(
+            new_file_res["new_glob"]
+                .affected
+                .contains(&"//lib:all".to_string()),
+            "{expected_fmt}: brand-new file in glob pkg must emit //lib:all, got {:?}",
+            new_file_res["new_glob"]
+        );
+        assert!(
+            new_file_res["new_glob"]
+                .verify
+                .contains(&"//consumer:uses_glob_fg".to_string()),
+            "{expected_fmt} N01: adding lib/src_new.txt must reach cross-package filegroup consumer //consumer:uses_glob_fg, got {:?}",
+            new_file_res["new_glob"]
+        );
+    }
 }

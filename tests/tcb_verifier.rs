@@ -16,33 +16,29 @@ use tempfile::TempDir;
 
 use bazel_delta::aquery::{
     FastPathPolicy, FastPathResult, FallbackReason, FileChange, FileChangeKind,
-    InvertedActionIndex, query_action_index,
+    IndexedAction, InvertedActionIndex, query_action_index,
 };
 use bazel_delta::bazel::discover_default_seeds;
 use bazel_delta::bzlmod::{BzlmodDigests, build_external_pushdown_query};
 use bazel_delta::graph::{BuildGraph, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes, hash_file};
-use bazel_delta::mq_impact::{
-    BarrierClass, ImpactChange, ImpactMode, ImpactRequest, MqImpactConfig,
-};
+use bazel_delta::mq_impact::{BarrierClass, ImpactChange, ImpactMode, ImpactRequest, MqImpactConfig};
 use bazel_delta::proto::{
     Attribute, Configuration, ConfiguredRuleInput, Rule, Selector, SelectorEntry, SelectorList,
     StringDictEntry, Target, target_type,
 };
 use bazel_delta::skr1::{
-    Csr, FEAT_DECLARED_OVERLAY, FEAT_FILE_DEPS, FEAT_INCLUDE_ROOTS, FEAT_LISTING_DEPS,
-    FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, Skr1Action, Skr1Artifact, Skr1EvalOptions,
-    Skr1EvalOutcome, Skr1Index, Skr1Target, TARGET_IS_MANUAL, TARGET_IS_MQ_BARRIER,
-    TARGET_IS_TEST_SUITE,
+    Csr, FEAT_FILE_DEPS, FEAT_TARGET_META, FEAT_WORKSPACE_COMPLETE, Skr1EvalOptions,
+    Skr1EvalOutcome, Skr1Index, Skr1Target,
 };
 use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotEntry, SnapshotFormat, try_diff_snapshots};
 use bazel_delta::tcb::{
-    CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange,
-    MqTargetMeta, NodeContentDigest, SccMemberInput, Skr1EvalRequest, Skr1RawOutcome,
-    TargetFilter, TcbError, classify_mq_item, diff_sorted_entries, eval_skr1_raw,
-    ext_repo_matches, full_rebuild_patterns, hash_merkle_node, hash_merkle_scc, is_root_global,
-    parse_git_status_strict, precheck_mq_path, reverse_bfs_graph, target_matches_filter,
-    validate_csr, validate_mq_item_paths, validate_sorted_labels,
+    CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
+    NodeContentDigest, SccMemberInput, Skr1EvalRequest, Skr1RawOutcome, TargetFilter, TcbError,
+    classify_mq_item, diff_sorted_entries, eval_skr1_raw, ext_repo_matches, full_rebuild_patterns,
+    hash_merkle_node, hash_merkle_scc, is_root_global, parse_git_status_strict, precheck_mq_path,
+    reverse_bfs_graph, target_matches_filter, validate_csr, validate_mq_item_paths,
+    validate_sorted_labels,
 };
 
 // ===========================================================================
@@ -715,240 +711,8 @@ fn a23_csr_and_bfs_validate_bounds() {
     assert_eq!(reverse_bfs_graph(&[0, 1, 1], &[1], 2, &[0]).unwrap(), vec![0, 1]);
 }
 
-#[test]
-fn a06_a25_a27_a29_a33_skr1_hardened_invariants() {
-    // Build a synthetic SKR1 index with:
-    // - target 0: //p:scripts (consumes glob(["*.bzl"]) via ListingDeps on `p`)
-    // - target 1: //p:cc_bin (compiles with `-I p/override`, discovers_inputs=true)
-    // - target 2: //p:other_cc (discovers_inputs=true, NO declared overlay!)
-    // - target 3: //p:ordinary_rule (NOT a test_suite!)
-    // - target 4: //p:barrier (manual + mq-barrier, zero-action/FilesToBuild on p/config)
-    let mut idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS
-            | FEAT_LISTING_DEPS
-            | FEAT_INCLUDE_ROOTS
-            | FEAT_TARGET_META, // NOTE: FEAT_DECLARED_OVERLAY intentionally OFF for A27 test
-        created_at_secs: 1_700_000_000,
-        baseline_sha: "abc1234567890".into(),
-        flags_hash: "linux-x86_64".into(),
-        packages: vec!["p".into()],
-        targets: vec![
-            Skr1Target {
-                label: "//p:scripts".into(),
-                pkg_id: 0,
-                rule_class: "filegroup".into(),
-                flags: 0,
-                tags: vec![],
-            },
-            Skr1Target {
-                label: "//p:cc_bin".into(),
-                pkg_id: 0,
-                rule_class: "cc_binary".into(),
-                flags: 0,
-                tags: vec![],
-            },
-            Skr1Target {
-                label: "//p:other_cc".into(),
-                pkg_id: 0,
-                rule_class: "cc_binary".into(),
-                flags: 0,
-                tags: vec![],
-            },
-            Skr1Target {
-                label: "//p:ordinary_rule".into(),
-                pkg_id: 0,
-                rule_class: "rust_library".into(),
-                flags: 0,
-                tags: vec![],
-            },
-            Skr1Target {
-                label: "//p:barrier".into(),
-                pkg_id: 0,
-                rule_class: "filegroup".into(),
-                flags: TARGET_IS_MANUAL | TARGET_IS_MQ_BARRIER,
-                tags: vec!["manual".into(), "mq-barrier".into()],
-            },
-        ],
-        artifacts: vec![
-            Skr1Artifact { path: "p/a.cc".into(), is_tree: false },
-            Skr1Artifact { path: "p/b.cc".into(), is_tree: false },
-            Skr1Artifact { path: "p/config".into(), is_tree: false },
-            Skr1Artifact { path: "MODULE.bazel.lock".into(), is_tree: false },
-        ],
-        dep_set_count: 4,
-        art_to_depsets: Csr::from_adj(&[vec![0], vec![1], vec![2], vec![3]]),
-        depset_to_parents: Csr::empty(4),
-        depset_to_actions: Csr::from_adj(&[vec![0], vec![1], vec![2], vec![3]]),
-        declared_depset_to_actions: Csr::from_adj(&[vec![0], vec![], vec![], vec![]]),
-        actions: vec![
-            Skr1Action { target_id: 1, mnemonic: "CppCompile".into(), discovers_inputs: true, is_no_cache: false },
-            Skr1Action { target_id: 2, mnemonic: "CppCompile".into(), discovers_inputs: true, is_no_cache: false },
-            Skr1Action { target_id: 4, mnemonic: "FilesToBuild".into(), discovers_inputs: false, is_no_cache: false },
-            Skr1Action { target_id: 0, mnemonic: "LockAudit".into(), discovers_inputs: false, is_no_cache: false },
-        ],
-        action_outputs: Csr::empty(4),
-        file_dep_paths: vec!["p/BUILD.bazel".into()],
-        file_dep_pkgs: Csr::from_adj(&[vec![0]]),
-        file_dep_targets: Csr::from_adj(&[vec![0, 1, 2, 3, 4]]),
-        listing_dir_paths: vec!["p".into()],
-        listing_dir_pkgs: Csr::from_adj(&[vec![0]]),
-        listing_dir_targets: Csr::from_adj(&[vec![0]]),
-        ext_repo_names: vec![],
-        ext_repo_targets: Csr::empty(0),
-        include_root_dirs: vec!["p/override".into()],
-        include_root_targets: Csr::from_adj(&[vec![1]]),
-        ..Default::default()
-    };
-    idx.rebuild_lookups();
-
-    // A33: `has_suite` MUST reject ordinary non-suite rule labels!
-    assert!(
-        !idx.has_suite("//p:ordinary_rule"),
-        "A33: ordinary rule must not pass has_suite"
-    );
-
-    // A25: Empty `baseline_sha`, empty `base_sha`, or literal `"HEAD"` MUST fail closed (Fallback)!
-    for (bl, bs) in [("", "abc1234567890"), ("abc1234567890", ""), ("HEAD", "HEAD")] {
-        let mut idx_clone = idx.clone();
-        idx_clone.baseline_sha = bl.into();
-        let req = Skr1EvalRequest {
-            baseline_sha: &idx_clone.baseline_sha,
-            base_sha: bs,
-            index_flags_hash: &idx_clone.flags_hash,
-            pr_flags_hash: "linux-x86_64",
-            require_flags_match: true,
-            allow_stale_drift_widening: true,
-            drift: DriftInput::Available(&[]),
-            pr_changes: &[CanonicalChange {
-                kind: ChangeKind::Modified,
-                path: CanonicalPath::parse("p/a.cc").unwrap(),
-            }],
-            lock: &LockChange::Unchanged,
-            extra_full_globs: &[],
-            include_suites: &[],
-            needs_exact_patterns: false,
-        };
-        assert!(
-            matches!(eval_skr1_raw(&idx_clone, &req), Skr1RawOutcome::Fallback(_)),
-            "A25: unauthenticated revision pair ({bl:?}, {bs:?}) must Fallback"
-        );
-    }
-
-    // A06: Adding `p/new.bzl` MUST ALSO trigger Layer 3 ListingDeps (`//p:scripts`)!
-    let add_bzl = [CanonicalChange {
-        kind: ChangeKind::Added,
-        path: CanonicalPath::parse("p/new.bzl").unwrap(),
-    }];
-    let req_bzl = Skr1EvalRequest {
-        baseline_sha: "abc1234567890",
-        base_sha: "abc1234567890",
-        index_flags_hash: "linux-x86_64",
-        pr_flags_hash: "linux-x86_64",
-        require_flags_match: true,
-        allow_stale_drift_widening: true,
-        drift: DriftInput::Available(&[]),
-        pr_changes: &add_bzl,
-        lock: &LockChange::Unchanged,
-        extra_full_globs: &[],
-        include_suites: &[],
-        needs_exact_patterns: false,
-    };
-    match eval_skr1_raw(&idx, &req_bzl) {
-        Skr1RawOutcome::Resolved { raw_target_ids, wildcards, .. } => {
-            assert!(
-                raw_target_ids.contains(&0) && wildcards.contains("//p:all"),
-                "A06: Added p/new.bzl must reach ListingDeps target //p:scripts & //p:all"
-            );
-        }
-        other => panic!("expected Resolved for Added p/new.bzl, got {other:?}"),
-    }
-
-    // A08 / B05: TypeChanged `p/config` MUST seed direct action consumer `//p:barrier` even with ListingDeps!
-    let tc_cfg = [CanonicalChange {
-        kind: ChangeKind::TypeChanged,
-        path: CanonicalPath::parse("p/config").unwrap(),
-    }];
-    let req_tc = Skr1EvalRequest { pr_changes: &tc_cfg, ..req_bzl };
-    match eval_skr1_raw(&idx, &req_tc) {
-        Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
-            assert!(
-                raw_target_ids.contains(&4),
-                "A08/B05: TypeChanged p/config must still reach direct action consumer //p:barrier"
-            );
-        }
-        other => panic!("expected Resolved for TypeChanged p/config, got {other:?}"),
-    }
-
-    // A29 / B06: Extensionless `#include "config"` (`Added p/override/config`) MUST hit include-root target `//p:cc_bin`!
-    let add_extless = [CanonicalChange {
-        kind: ChangeKind::Added,
-        path: CanonicalPath::parse("p/override/config").unwrap(),
-    }];
-    let req_hdr = Skr1EvalRequest { pr_changes: &add_extless, ..req_bzl };
-    match eval_skr1_raw(&idx, &req_hdr) {
-        Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
-            assert!(
-                raw_target_ids.contains(&1),
-                "A29: extensionless Added p/override/config must hit //p:cc_bin via IncludeRoots"
-            );
-        }
-        other => panic!("expected Resolved for extensionless include, got {other:?}"),
-    }
-
-    // A14: Formatting-only `MODULE.bazel.lock` change (`bytes_changed=true, Exact([])`)
-    // MUST seed raw lockfile action consumer `//p:scripts` (LockAudit) without false fallback!
-    let lock_fmt = [CanonicalChange {
-        kind: ChangeKind::Modified,
-        path: CanonicalPath::parse("MODULE.bazel.lock").unwrap(),
-    }];
-    let lock_change_fmt = LockChange::ChangedExact(vec![]);
-    let req_lock_fmt = Skr1EvalRequest {
-        pr_changes: &lock_fmt,
-        lock: &lock_change_fmt,
-        ..req_bzl
-    };
-    match eval_skr1_raw(&idx, &req_lock_fmt) {
-        Skr1RawOutcome::Resolved { raw_target_ids, .. } => {
-            assert!(
-                raw_target_ids.contains(&0),
-                "A14: formatting-only MODULE.bazel.lock edit must still hit raw lockfile consumer"
-            );
-        }
-        other => panic!("A14: formatting-only lockfile edit should Resolve, got {other:?}"),
-    }
-
-    // A27: Drift touching uncovered discovering action `b.cc` (without FEAT_DECLARED_OVERLAY) -> Fallback!
-    let drift_b = [CanonicalChange {
-        kind: ChangeKind::Modified,
-        path: CanonicalPath::parse("p/b.cc").unwrap(),
-    }];
-    let pr_a = [CanonicalChange {
-        kind: ChangeKind::Modified,
-        path: CanonicalPath::parse("p/a.cc").unwrap(),
-    }];
-    let req_partial_overlay = Skr1EvalRequest {
-        base_sha: "def9876543210",
-        drift: DriftInput::Available(&drift_b),
-        pr_changes: &pr_a,
-        ..req_bzl
-    };
-    assert!(
-        matches!(eval_skr1_raw(&idx, &req_partial_overlay), Skr1RawOutcome::Fallback(_)),
-        "A27: stale drift hitting discovering action without complete overlay must Fallback"
-    );
-
-    // A25/I4: Stale baseline with `DriftInput::Unavailable` -> Fallback!
-    let req_missing_drift = Skr1EvalRequest {
-        base_sha: "def9876543210",
-        drift: DriftInput::Unavailable,
-        pr_changes: &pr_a,
-        ..req_bzl
-    };
-    assert!(
-        matches!(eval_skr1_raw(&idx, &req_missing_drift), Skr1RawOutcome::Fallback(_)),
-        "I4: stale baseline with Unavailable drift must Fallback"
-    );
-}
+// Note: `a06_a25_a27_a29_a33_skr1_hardened_invariants` was collapsed into
+// `tests/nemesis_model.rs::named_precision_policy_and_migrated_regression_corpus` & `n14_n15_*`.
 
 // ===========================================================================
 // 5. T6: Unified TargetFilter, Full-Rebuild Suite Preservation & MQ Policy
@@ -1103,7 +867,8 @@ fn a32_a34_a35_a37_a38_terminal_policy_and_mq_invariants() {
 fn a30_skr1_mq_batch_refuses_index_without_target_meta() {
     let tmp = TempDir::new().unwrap();
     let mut idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS, // Missing FEAT_TARGET_META!
+        // Set FEAT_WORKSPACE_COMPLETE so this genuinely isolates missing FEAT_TARGET_META!
+        feature_flags: FEAT_FILE_DEPS | FEAT_WORKSPACE_COMPLETE,
         baseline_sha: "abc1234567890".into(),
         flags_hash: "linux".into(),
         packages: vec!["p".into()],
@@ -1119,217 +884,17 @@ fn a30_skr1_mq_batch_refuses_index_without_target_meta() {
         paths: vec!["p/a.rs".into()],
         file_changes: vec![],
     }];
+    let err = idx
+        .evaluate_mq_batch(tmp.path(), "abc1234567890", &cfg, &changes, Some("linux"))
+        .unwrap_err();
     assert!(
-        idx.evaluate_mq_batch(tmp.path(), "abc1234567890", &cfg, &changes, Some("linux"))
-            .is_err(),
-        "A30: SKR1 without FEAT_TARGET_META must refuse mq-impact and fall back to Bazel"
+        err.to_string().contains("FEAT_TARGET_META"),
+        "A30: expected FEAT_TARGET_META error, got: {err}"
     );
 }
 
-// ===========================================================================
-// 6. Randomized Stress Tests (Merkle Mutation Oracle & MQ Policy Fuzzing)
-// ===========================================================================
-
-#[test]
-fn stress_merkle_mutation_oracle_100_random_graphs_including_cycles() {
-    let mut rng = 0xDEAD_BEEF_F00D_1337u64;
-    for trial in 0..100 {
-        let n = 4 + (next_u64(&mut rng) as usize % 8);
-        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
-        // Generate random directed graph (intentionally allowing cycles ~40% of the time).
-        for u in 0..n {
-            for v in 0..n {
-                if u == v {
-                    continue;
-                }
-                let p = if v < u { 35 } else { 10 };
-                if (next_u64(&mut rng) % 100) < p {
-                    deps[u].push(v);
-                }
-            }
-        }
-
-        let tmp = TempDir::new().unwrap();
-        let seed_file = tmp.path().join("seed.txt");
-        let build_and_hash = |mut_node: Option<usize>, mut_seed: bool, mut_global: bool| {
-            let mut g = BuildGraph::with_capacity(n);
-            for i in 0..n {
-                let mut attr_val = format!("v_{trial}_{i}");
-                if mut_node == Some(i) {
-                    attr_val.push_str("_MUT");
-                }
-                g.ingest_target(
-                    Target {
-                        r#type: Some(target_type::RULE),
-                        rule: Some(Rule {
-                            name: Some(format!("//p:n{i}")),
-                            rule_class: Some("genrule".into()),
-                            rule_input: deps[i].iter().map(|&d| format!("//p:n{d}")).collect(),
-                            attribute: vec![Attribute {
-                                name: Some("cmd".into()),
-                                string_value: Some(attr_val),
-                                ..Default::default()
-                            }],
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    None,
-                );
-            }
-            g.build_reverse_edges();
-            let mut bzlmod = BzlmodDigests::default();
-            if mut_global {
-                bzlmod.global_digest = [0xAA; 32];
-            }
-            fs::write(&seed_file, if mut_seed { "S2" } else { "S1" }).unwrap();
-            let hashes = compute_graph_hashes(
-                &g,
-                &HashConfig {
-                    seed_filepaths: vec![seed_file.clone()],
-                    workspace_root: None,
-                    bzlmod_digests: Some(bzlmod),
-                    cache_path: None,
-                },
-            )
-            .unwrap();
-            (g, hashes)
-        };
-
-        let (g0, h0) = build_and_hash(None, false, false);
-        let victim = next_u64(&mut rng) as usize % n;
-        let (g1, h1) = build_and_hash(Some(victim), false, false);
-
-        // Compute exact reverse reachability of `victim` in `deps`.
-        let mut rev = vec![Vec::new(); n];
-        for (u, ds) in deps.iter().enumerate() {
-            for &v in ds {
-                rev[v].push(u);
-            }
-        }
-        let mut expected_changed = vec![false; n];
-        let mut stack = vec![victim];
-        expected_changed[victim] = true;
-        while let Some(cur) = stack.pop() {
-            for &p in &rev[cur] {
-                if !expected_changed[p] {
-                    expected_changed[p] = true;
-                    stack.push(p);
-                }
-            }
-        }
-
-        for i in 0..n {
-            let lbl = format!("//p:n{i}");
-            let a = h0.node_hashes[g0.node_by_label(&lbl).unwrap().0 as usize];
-            let b = h1.node_hashes[g1.node_by_label(&lbl).unwrap().0 as usize];
-            assert_eq!(
-                a != b,
-                expected_changed[i],
-                "trial {trial} node {i} victim {victim}: expected changed={}, got {}",
-                expected_changed[i],
-                a != b
-            );
-        }
-
-        // Mutating global_digest MUST change EVERY node (including inside SCCs).
-        let (g2, h2) = build_and_hash(None, false, true);
-        for i in 0..n {
-            let lbl = format!("//p:n{i}");
-            let a = h0.node_hashes[g0.node_by_label(&lbl).unwrap().0 as usize];
-            let b = h2.node_hashes[g2.node_by_label(&lbl).unwrap().0 as usize];
-            assert_ne!(a, b, "trial {trial} node {i}: bzlmod global_digest delta must invalidate all nodes");
-        }
-    }
-}
-
-#[test]
-fn stress_mq_classifier_500_random_target_sets_invariants() {
-    let mut rng = 0x1234_5678_9ABC_DEF0u64;
-    for _ in 0..500 {
-        let count = next_u64(&mut rng) as usize % 12;
-        let mut labels = Vec::with_capacity(count);
-        let mut metas = Vec::with_capacity(count);
-        let mut any_barrier = false;
-        let mut always = BTreeSet::new();
-        always.insert("//always:t".to_string());
-        let mut ignored: HashSet<String> = always.iter().cloned().collect();
-
-        for i in 0..count {
-            let external = next_u64(&mut rng) % 5 == 0;
-            let lbl = if external {
-                format!("@@ext+//p:t{i}")
-            } else {
-                format!("//p:t{i}")
-            };
-            labels.push(lbl);
-        }
-        for (i, lbl) in labels.iter().enumerate() {
-            let is_suite = next_u64(&mut rng) % 4 == 0;
-            let is_test = is_suite || next_u64(&mut rng) % 2 == 0;
-            let is_manual = next_u64(&mut rng) % 3 == 0;
-            let is_mq_barrier = next_u64(&mut rng) % 10 == 0;
-            let is_mq_ignore_affected = next_u64(&mut rng) % 4 == 0;
-            let in_explicit_suite = next_u64(&mut rng) % 4 == 0;
-            if is_mq_ignore_affected {
-                ignored.insert(lbl.clone());
-            }
-            if is_mq_barrier && lbl.starts_with("//") {
-                any_barrier = true;
-            }
-            metas.push((
-                i,
-                if is_suite {
-                    "test_suite"
-                } else if is_test {
-                    "rust_test"
-                } else {
-                    "rust_library"
-                },
-                is_test,
-                is_manual,
-                is_suite,
-                is_mq_barrier,
-                is_mq_ignore_affected,
-                in_explicit_suite,
-            ));
-        }
-
-        let iter = metas.iter().map(|&(i, rc, is_test, is_manual, is_suite, is_b, is_ig, in_s)| {
-            MqTargetMeta {
-                label: &labels[i],
-                rule_class: rc,
-                is_test,
-                is_manual,
-                is_suite,
-                is_mq_barrier: is_b,
-                is_mq_always_verify: false,
-                is_mq_ignore_affected: is_ig,
-                in_explicit_suite: in_s,
-            }
-        });
-        let res = classify_mq_item(None, false, iter, &BTreeSet::new(), &always, &ignored);
-        if any_barrier {
-            assert_eq!(res.mode, ImpactMode::Barrier);
-            assert_eq!(res.barrier_class, BarrierClass::MqBarrierTag);
-        } else {
-            assert_eq!(res.mode, ImpactMode::Scoped);
-            // Invariant: always_verify always present in verify, never in affected.
-            assert!(res.verify.contains(&"//always:t".to_string()));
-            assert!(!res.affected.contains(&"//always:t".to_string()));
-            // Invariant: NO test_suite and NO external label ever in affected or verify.
-            for (i, _, _, _, is_suite, _, is_ig, _) in &metas {
-                let lbl = &labels[*i];
-                if *is_suite || !lbl.starts_with("//") || *is_ig {
-                    assert!(!res.affected.contains(lbl));
-                    if *is_suite || !lbl.starts_with("//") || *is_ig {
-                        assert!(!res.verify.contains(lbl));
-                    }
-                }
-            }
-        }
-    }
-}
+// Note: Randomized Merkle/SCC & MQ classifier stress tests were collapsed into
+// `tests/nemesis_model.rs` (with independent oracles, seed mutation, and shrinking).
 
 // ===========================================================================
 // 7. End-to-End Bazel Diff Fallback & Seed Parity Checks (A01, A05, A15)
@@ -1342,9 +907,14 @@ fn a05_a15_discover_default_seeds_includes_all_root_globals_and_bazelrc_imports(
     fs::write(ws.join("MODULE.bazel"), "").unwrap();
     fs::write(ws.join("REPO.bazel"), "").unwrap();
     fs::write(ws.join(".bazelversion"), "9.0.0\n").unwrap();
-    fs::write(ws.join(".bazelrc"), "try-import %workspace%/tools/ci.opts\n").unwrap();
+    fs::write(
+        ws.join(".bazelrc"),
+        "import %workspace%/tools/ci.bazelrc\ntry-import %workspace%/tools/ci.opts\ntry-import %workspace%/tools/missing.bazelrc\n",
+    )
+    .unwrap();
     fs::create_dir_all(ws.join("tools")).unwrap();
-    fs::write(ws.join("tools/ci.opts"), "build --copt=-O2\n").unwrap();
+    fs::write(ws.join("tools/ci.bazelrc"), "build --copt=-O2\n").unwrap();
+    fs::write(ws.join("tools/ci.opts"), "build --copt=-O3\n").unwrap();
 
     let seeds: BTreeSet<String> = discover_default_seeds(ws)
         .into_iter()
@@ -1354,7 +924,9 @@ fn a05_a15_discover_default_seeds_includes_all_root_globals_and_bazelrc_imports(
     assert!(seeds.contains("REPO.bazel"));
     assert!(seeds.contains(".bazelversion"));
     assert!(seeds.contains(".bazelrc"));
+    assert!(seeds.contains("tools/ci.bazelrc"));
     assert!(seeds.contains("tools/ci.opts"));
+    assert!(!seeds.contains("tools/missing.bazelrc"));
 }
 
 #[test]
@@ -1458,49 +1030,10 @@ fn next_u64(state: &mut u64) -> u64 {
 }
 
 // ===========================================================================
-// 8. Round-2 Hardening Regressions (A07, A09, A17b, A20b, A23b, A27b, aquery)
+// 8. Round-2 Hardening Regressions (A09, A17b, A20b, aquery)
+// (A07, A23b, A27b, R2-#2, R2-#8, and sc-rs iquote regressions were collapsed
+//  into `tests/nemesis_model.rs`.)
 // ===========================================================================
-
-#[test]
-fn a07_multi_build_boundary_changes_in_one_pr_fall_back_to_bazel() {
-    let mut idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS | FEAT_LISTING_DEPS | FEAT_TARGET_META,
-        baseline_sha: "abc1234567890".into(),
-        flags_hash: "linux".into(),
-        packages: vec!["p".into()],
-        ..Default::default()
-    };
-    idx.rebuild_lookups();
-    let multi_build = [
-        CanonicalChange {
-            kind: ChangeKind::Added,
-            path: CanonicalPath::parse("p/sub/BUILD.bazel").unwrap(),
-        },
-        CanonicalChange {
-            kind: ChangeKind::Added,
-            path: CanonicalPath::parse("p/sub/deeper/BUILD.bazel").unwrap(),
-        },
-    ];
-    let lock = LockChange::Unchanged;
-    let req = Skr1EvalRequest {
-        baseline_sha: "abc1234567890",
-        base_sha: "abc1234567890",
-        index_flags_hash: "linux",
-        pr_flags_hash: "linux",
-        require_flags_match: true,
-        allow_stale_drift_widening: true,
-        drift: DriftInput::Available(&[]),
-        pr_changes: &multi_build,
-        lock: &lock,
-        extra_full_globs: &[],
-        include_suites: &[],
-        needs_exact_patterns: false,
-    };
-    assert!(
-        matches!(eval_skr1_raw(&idx, &req), Skr1RawOutcome::Fallback(_)),
-        "A07: simultaneous multiple BUILD boundary edits must fall back cleanly to Bazel"
-    );
-}
 
 #[cfg(unix)]
 #[test]
@@ -1585,6 +1118,7 @@ fn a20b_metadata_less_json_snapshot_rejects_metadata_filters() {
             tags: vec![],
         }],
         has_metadata: true,
+        provenance: None,
     };
     let p_json = tmp.path().join("s.json");
     snap.write_to_path(&p_json, SnapshotFormat::Json).unwrap();
@@ -1607,86 +1141,6 @@ fn a20b_metadata_less_json_snapshot_rejects_metadata_filters() {
 }
 
 #[test]
-fn a23b_skr1_rejects_duplicate_file_dep_paths_on_decode() {
-    let idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS,
-        baseline_sha: "abc1234567890".into(),
-        packages: vec!["p".into()],
-        targets: vec![Skr1Target {
-            label: "//p:t".into(),
-            pkg_id: 0,
-            rule_class: "rust_test".into(),
-            flags: 0,
-            tags: vec![],
-        }],
-        file_dep_paths: vec!["p/BUILD.bazel".into(), "p/BUILD.bazel".into()],
-        file_dep_pkgs: Csr::from_adj(&[vec![0], vec![0]]),
-        file_dep_targets: Csr::from_adj(&[vec![0], vec![0]]),
-        ..Default::default()
-    };
-    let raw = idx.to_bytes();
-    assert!(
-        Skr1Index::from_bytes(&raw).is_err(),
-        "A23b: SKR1 decode must reject duplicate lookup keys in file_dep_paths"
-    );
-}
-
-#[test]
-fn a27b_partial_per_action_overlay_falls_back_even_with_global_feature_bit() {
-    // Action 0 (`p/a.cc`) HAS overlay; Action 1 (`p/b.cc`) does NOT — even though
-    // `FEAT_DECLARED_OVERLAY` bit IS set! Drift hitting `p/b.cc` MUST fall back!
-    let mut idx = Skr1Index {
-        feature_flags: FEAT_DECLARED_OVERLAY | FEAT_TARGET_META,
-        baseline_sha: "aaa111".into(),
-        flags_hash: "linux".into(),
-        packages: vec!["p".into()],
-        targets: vec![
-            Skr1Target { label: "//p:a".into(), pkg_id: 0, rule_class: "cc_binary".into(), flags: 0, tags: vec![] },
-            Skr1Target { label: "//p:b".into(), pkg_id: 0, rule_class: "cc_binary".into(), flags: 0, tags: vec![] },
-        ],
-        artifacts: vec![
-            Skr1Artifact { path: "p/a.cc".into(), is_tree: false },
-            Skr1Artifact { path: "p/b.cc".into(), is_tree: false },
-        ],
-        dep_set_count: 2,
-        art_to_depsets: Csr::from_adj(&[vec![0], vec![1]]),
-        depset_to_parents: Csr::empty(2),
-        depset_to_actions: Csr::from_adj(&[vec![0], vec![1]]),
-        // ONLY action 0 is covered by declared_depset_to_actions!
-        declared_depset_to_actions: Csr::from_adj(&[vec![0], vec![]]),
-        actions: vec![
-            Skr1Action { target_id: 0, mnemonic: "CppCompile".into(), discovers_inputs: true, is_no_cache: false },
-            Skr1Action { target_id: 1, mnemonic: "CppCompile".into(), discovers_inputs: true, is_no_cache: false },
-        ],
-        action_outputs: Csr::empty(2),
-        ..Default::default()
-    };
-    idx.rebuild_lookups();
-
-    let lock = LockChange::Unchanged;
-    let drift_b = [CanonicalChange { kind: ChangeKind::Modified, path: CanonicalPath::parse("p/b.cc").unwrap() }];
-    let pr_a = [CanonicalChange { kind: ChangeKind::Modified, path: CanonicalPath::parse("p/a.cc").unwrap() }];
-    let req = Skr1EvalRequest {
-        baseline_sha: "aaa111",
-        base_sha: "bbb222",
-        index_flags_hash: "linux",
-        pr_flags_hash: "linux",
-        require_flags_match: true,
-        allow_stale_drift_widening: true,
-        drift: DriftInput::Available(&drift_b),
-        pr_changes: &pr_a,
-        lock: &lock,
-        extra_full_globs: &[],
-        include_suites: &[],
-        needs_exact_patterns: false,
-    };
-    assert!(
-        matches!(eval_skr1_raw(&idx, &req), Skr1RawOutcome::Fallback(_)),
-        "A27b: partial overlay (covering A only) must Fallback when drift hits uncovered discovering action B"
-    );
-}
-
-#[test]
 fn aquery_evaluate_pr_enforces_revision_auth_and_declared_overlay() {
     let mut idx = InvertedActionIndex::default();
     idx.index_sha = "".into();
@@ -1699,89 +1153,38 @@ fn aquery_evaluate_pr_enforces_revision_auth_and_declared_overlay() {
         &FastPathPolicy::default(),
     );
     assert_eq!(res, FastPathResult::Fallback(FallbackReason::UnauthenticatedRevision));
-}
 
-// ===========================================================================
-// 9. Round-2 Codex Astra Adversarial Break Regressions (R2-#1 through R2-#22)
-// ===========================================================================
-
-#[test]
-fn r2_02_skr1_barrier_test_suite_propagates_from_member_target() {
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path();
-    fs::create_dir_all(ws.join("p")).unwrap();
-    fs::write(ws.join("p/unit.sh"), "#!/bin/sh\n").unwrap();
-
-    let mut idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS | FEAT_TARGET_META | FEAT_WORKSPACE_COMPLETE,
-        baseline_sha: "abc1234567890".into(),
-        flags_hash: "linux".into(),
-        packages: vec!["p".into()],
-        targets: vec![
-            Skr1Target {
-                label: "//p:unit".into(),
-                pkg_id: 0,
-                rule_class: "sh_test".into(),
-                flags: 0,
-                tags: vec!["skr1:suite=//p:gate".into()],
-            },
-            Skr1Target {
-                label: "//p:gate".into(),
-                pkg_id: 0,
-                rule_class: "test_suite".into(),
-                flags: TARGET_IS_TEST_SUITE | TARGET_IS_MQ_BARRIER,
-                tags: vec!["mq-barrier".into()],
-            },
-        ],
-        artifacts: vec![Skr1Artifact { path: "p/unit.sh".into(), is_tree: false }],
-        dep_set_count: 1,
-        art_to_depsets: Csr::from_adj(&[vec![0]]),
-        depset_to_parents: Csr::empty(1),
-        depset_to_actions: Csr::from_adj(&[vec![0]]),
-        declared_depset_to_actions: Csr::empty(1),
-        actions: vec![Skr1Action {
-            target_id: 0,
-            mnemonic: "TestRunner".into(),
-            discovers_inputs: false,
-            is_no_cache: false,
-        }],
-        action_outputs: Csr::empty(1),
-        ..Default::default()
-    };
-    idx.rebuild_lookups();
-
-    // 1. `evaluate_diff` must report `barrier_hit = Some("//p:gate")`
-    let diff = idx.evaluate_diff(
-        "abc1234567890",
+    // Also actually exercise missing declared overlay on stale drift hitting a discovering action!
+    idx.index_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    idx.includes_declared_inputs = false;
+    idx.artifact_paths.insert(1, "p/a.cc".into());
+    idx.path_to_artifacts.insert("p/a.cc".into(), vec![1]);
+    idx.artifact_to_depsets.insert(1, vec![1]);
+    idx.depset_to_actions.insert(1, vec![0]);
+    idx.actions.push(IndexedAction {
+        target_label: "//p:cc".into(),
+        mnemonic: "CppCompile".into(),
+        action_key: "k0".into(),
+        discovers_inputs: true,
+        is_no_cache: false,
+        primary_output_path: "bazel-out/p/a.o".into(),
+        input_dep_set_ids: vec![1],
+        declared_extra_dep_set_ids: vec![],
+        output_artifact_ids: vec![],
+    });
+    let res_ov = idx.evaluate_pr(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "linux",
-        &[],
-        &[FileChange { kind: FileChangeKind::Modified, path: "p/unit.sh".into() }],
-        &[],
-        &Skr1EvalOptions::default(),
+        &[FileChange { kind: FileChangeKind::Modified, path: "p/a.cc".into() }],
+        &[FileChange { kind: FileChangeKind::Modified, path: "p/a.cc".into() }],
+        &FastPathPolicy::default(),
     );
-    match diff {
-        Skr1EvalOutcome::Resolved { barrier_hit, targets, .. } => {
-            assert_eq!(barrier_hit.as_deref(), Some("//p:gate"));
-            assert!(targets.contains("//p:unit"));
-            assert!(targets.contains("//p:gate"));
-        }
-        other => panic!("R2-#2: expected Resolved with barrier_hit, got {other:?}"),
-    }
-
-    // 2. `evaluate_mq_batch` must classify item as `Barrier(MqBarrierTag)`!
-    let cfg = MqImpactConfig::default();
-    let changes = vec![ImpactChange {
-        id: "item-1".into(),
-        paths: vec!["p/unit.sh".into()],
-        file_changes: vec![],
-    }];
-    let res = idx
-        .evaluate_mq_batch(ws, "abc1234567890", &cfg, &changes, Some("linux"))
-        .unwrap();
-    let impact = &res["item-1"];
-    assert_eq!(impact.mode, ImpactMode::Barrier);
-    assert_eq!(impact.barrier_class, BarrierClass::MqBarrierTag);
+    assert_eq!(res_ov, FastPathResult::Fallback(FallbackReason::MissingDeclaredOverlay));
 }
+
+// ===========================================================================
+// 9. Round-2 Codex Astra Adversarial Break Regressions (R2-#1..R2-#22)
+// ===========================================================================
 
 #[test]
 fn r2_03_04_13_skr1_header_crc_feature_flags_and_admission_guards() {
@@ -1926,36 +1329,6 @@ fn r2_07_cquery_configured_child_configuration_swap_changes_parent_hash() {
         make(2),
         make(3),
         "R2-#7: changing child ConfiguredRuleInput configuration_id on same label must change parent hash"
-    );
-}
-
-#[test]
-fn r2_08_bdlt_v3_rejects_trailing_bytes_after_record_count() {
-    let tmp = TempDir::new().unwrap();
-    let snap = Snapshot {
-        entries: vec![SnapshotEntry {
-            label: "//p:a".into(),
-            hash: [0x22; 32],
-            kind: TargetKind::Rule,
-            rule_class: "rust_test".into(),
-            tags: vec![],
-        }],
-        has_metadata: true,
-    };
-    let p = tmp.path().join("snap.bdlt");
-    snap.write_to_path(&p, SnapshotFormat::Binary).unwrap();
-    let on_disk = fs::read(&p).unwrap();
-    // Header is 4-byte MAGIC + 1-byte FORMAT_VERSION, followed by zstd-compressed payload.
-    let mut payload = zstd::decode_all(&on_disk[5..]).unwrap();
-    // Understate u64 record count from 1 -> 0 while leaving record bytes behind!
-    payload[0..8].copy_from_slice(&0u64.to_le_bytes());
-    let mut bad_bytes = on_disk[..5].to_vec();
-    bad_bytes.extend_from_slice(&zstd::encode_all(&payload[..], 1).unwrap());
-    let p_bad = tmp.path().join("bad.bdlt");
-    fs::write(&p_bad, bad_bytes).unwrap();
-    assert!(
-        Snapshot::read_from_path(&p_bad).is_err(),
-        "R2-#8: BDLT v3 must reject trailing bytes after declared record count"
     );
 }
 
@@ -2120,6 +1493,7 @@ fn r2_10_14_15_16_17_22_strict_status_wildcards_json_kind_csr_and_lock_enum() {
             tags: vec![],
         }],
         has_metadata: true,
+        provenance: None,
     };
     let p_json = tmp.path().join("all.json");
     snap.write_to_path(&p_json, SnapshotFormat::Json).unwrap();
@@ -2244,84 +1618,4 @@ fn r2_01_11_real_bazel_subpackage_boundary_and_mq_schema_version_e2e() {
         targets.contains(&"//p:sources"),
         "R2-#1: adding p/sub/BUILD.bazel must seed parent //p:sources! Got: {targets:?}"
     );
-}
-
-#[test]
-fn sc_rs_iquote_root_include_dir_does_not_force_mq_wildcard_fallback_on_existing_rs() {
-    // Regression caught on real `sc-rs`: Bazel C/C++ rules emit `-iquote .` (`include_root_dirs = [""]`),
-    // which matches every path in the repo. For an existing `.rs` file in `paths`-only `mq-impact`
-    // with an explicit `--universe //rbe:verify_matrix` suite, `evaluate_mq_batch` must NOT emit a
-    // synthetic `Deleted` change that triggers package wildcards and forces 100% Bazel fallback!
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path();
-    fs::create_dir_all(ws.join("crates/host/src")).unwrap();
-    fs::write(ws.join("crates/host/src/shared.rs"), "pub fn ok() {}\n").unwrap();
-
-    let mut idx = Skr1Index {
-        feature_flags: FEAT_FILE_DEPS
-            | FEAT_INCLUDE_ROOTS
-            | FEAT_TARGET_META
-            | FEAT_WORKSPACE_COMPLETE,
-        baseline_sha: "12fc0f2990a507d5705d0bbb0470be57a624874c".into(),
-        flags_hash: "rbe-verify".into(),
-        packages: vec!["crates/host".into(), "rbe".into()],
-        targets: vec![
-            Skr1Target {
-                label: "//crates/host:host_test".into(),
-                pkg_id: 0,
-                rule_class: "rust_test".into(),
-                flags: 0,
-                tags: vec!["skr1:suite=//rbe:verify_matrix".into()],
-            },
-            Skr1Target {
-                label: "//rbe:verify_matrix".into(),
-                pkg_id: 1,
-                rule_class: "test_suite".into(),
-                flags: TARGET_IS_MANUAL | TARGET_IS_TEST_SUITE,
-                tags: vec!["manual".into()],
-            },
-        ],
-        artifacts: vec![Skr1Artifact {
-            path: "crates/host/src/shared.rs".into(),
-            is_tree: false,
-        }],
-        dep_set_count: 1,
-        art_to_depsets: Csr::from_adj(&[vec![0]]),
-        depset_to_parents: Csr::empty(1),
-        depset_to_actions: Csr::from_adj(&[vec![0]]),
-        declared_depset_to_actions: Csr::empty(1),
-        actions: vec![Skr1Action {
-            target_id: 0,
-            mnemonic: "Rustc".into(),
-            discovers_inputs: false,
-            is_no_cache: false,
-        }],
-        action_outputs: Csr::empty(1),
-        include_root_dirs: vec!["".into()],
-        include_root_targets: Csr::from_adj(&[vec![0]]),
-        ..Default::default()
-    };
-    idx.rebuild_lookups();
-
-    let cfg = MqImpactConfig {
-        universe: vec!["//...".into(), "//rbe:verify_matrix".into()],
-        ..Default::default()
-    };
-    let changes = vec![ImpactChange {
-        id: "22876c987".into(),
-        paths: vec!["crates/host/src/shared.rs".into()],
-        file_changes: vec![],
-    }];
-    let res = idx
-        .evaluate_mq_batch(
-            ws,
-            "12fc0f2990a507d5705d0bbb0470be57a624874c",
-            &cfg,
-            &changes,
-            Some("rbe-verify"),
-        )
-        .expect("existing .rs edit under -iquote . must resolve in SKR1 without fallback");
-    let item = &res["22876c987"];
-    assert_eq!(item.mode, ImpactMode::Scoped);
-    assert!(item.verify.contains(&"//crates/host:host_test".to_string()));
 }

@@ -18,9 +18,11 @@ use bazel_delta::mq_impact::{
 };
 use bazel_delta::skr1::{
     FEAT_WORKSPACE_COMPLETE, ReverseIndex, Skr1Index, canonicalize_file_changes, git_name_status,
-    publish_baseline_skr1, publish_baseline_tgr1, write_tgr1_atomic,
+    publish_baseline_skr1, publish_baseline_tgr1, resolve_all_skr1_paths, write_tgr1_atomic,
 };
-use bazel_delta::snapshot::{DiffFilter, Snapshot, SnapshotFormat, try_diff_snapshots};
+use bazel_delta::snapshot::{
+    DiffFilter, Snapshot, SnapshotFormat, SnapshotProvenance, try_diff_snapshots,
+};
 use bazel_delta::tcb::{
     self, ChangeKind, DriftInput, LockChange, Skr1EvalRequest, Skr1RawOutcome, TargetFilter,
     eval_skr1_raw, full_rebuild_patterns, target_matches_filter,
@@ -474,6 +476,10 @@ fn main() -> Result<()> {
             if !no_default_seeds {
                 seed_filepaths.extend(discover_default_seeds(&workspace_path));
             }
+            let base_sha = git_rev_parse(&workspace_path, "HEAD").unwrap_or_default();
+            let workspace_clean = git_workspace_is_clean(&workspace_path);
+            let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
+            let query_for_prov = query.clone();
             let opts = BazelQueryOptions {
                 bazel_bin: bazel_path,
                 workspace_path: workspace_path.clone(),
@@ -500,9 +506,16 @@ fn main() -> Result<()> {
                     cache_path: cache,
                 },
             )?;
-            let snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
+            let mut snapshot = Snapshot::from_graph(&graph, &hashes, !include_all_targets);
+            snapshot.provenance = Some(SnapshotProvenance {
+                base_sha,
+                query_expr: query_for_prov,
+                flags_hash: snap_flags_hash,
+                workspace_clean,
+                partial_keep_going: graph.partial_keep_going,
+            });
             snapshot
-                .write_to_path(&output, format.into())
+                .write_to_path_atomic(&output, format.into())
                 .with_context(|| format!("failed to write snapshot to {}", output.display()))?;
 
             info!(
@@ -589,11 +602,9 @@ fn main() -> Result<()> {
             include_suites,
         } => {
             if let Some(base) = git_base {
-                changed_files.extend(git::changed_files(
-                    &workspace_path,
-                    &base,
-                    git_head.as_deref(),
-                )?);
+                let raw = git_name_status(&workspace_path, &base, git_head.as_deref().unwrap_or(""))?;
+                let canon = canonicalize_file_changes(&raw)?;
+                changed_files.extend(canon.into_iter().map(|c| c.path.as_str().to_owned()));
             }
             let opts = BazelQueryOptions {
                 bazel_bin: bazel_path,
@@ -658,7 +669,6 @@ fn main() -> Result<()> {
             flags_hash,
             json,
         } => {
-            let explicit_write_head_snapshot = write_head_snapshot.is_some();
             if !include_manual && !exclude_tags.iter().any(|t| t == "manual") {
                 exclude_tags.push("manual".to_string());
             }
@@ -675,6 +685,7 @@ fn main() -> Result<()> {
             let head = resolved.head;
             let base_snapshot = resolved.base_snapshot;
             let write_head_snapshot = resolved.write_head_snapshot;
+            let needs_head_snapshot = write_head_snapshot.is_some();
 
             let t0 = Instant::now();
             let default_seeds = discover_default_seeds(&workspace_path);
@@ -683,9 +694,11 @@ fn main() -> Result<()> {
                 extra_full_globs.push(seed.to_string_lossy().replace('\\', "/"));
             }
 
-            // Zero-Bazel SKR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
+            // Zero-Bazel SKR1/TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
+            // Expands directory candidates so mismatched `flags_hash` or corrupt baselines fall through cleanly.
             let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
-                vec![p]
+                let all = resolve_all_skr1_paths(&p);
+                if all.is_empty() { vec![p] } else { all }
             } else if git_mq {
                 discover_mq_skr1_candidates(&workspace_path)
             } else {
@@ -698,7 +711,7 @@ fn main() -> Result<()> {
             let needs_exact_patterns = !rule_classes.is_empty()
                 || exclude_tags.iter().any(|t| t != "manual")
                 || include_manual;
-            if !explicit_write_head_snapshot
+            if !needs_head_snapshot
                 && workspace_wide_query
                 && !auto_skr1_candidates.is_empty()
                 && let Ok(pr_changes) = git_name_status(&workspace_path, &base, head.as_deref().unwrap_or(""))
@@ -768,13 +781,18 @@ fn main() -> Result<()> {
                         Some(v) => DriftInput::Available(v),
                         None => DriftInput::Unavailable,
                     };
-                    let outcome = if !full_triggers.is_empty() {
+                    let outcome = if !full_triggers.is_empty() && !needs_exact_patterns {
                         Skr1RawOutcome::Resolved {
                             raw_target_ids: Default::default(),
                             wildcards: Default::default(),
                             full_rebuild: true,
                             widened_actions: 0,
                         }
+                    } else if !full_triggers.is_empty() {
+                        Skr1RawOutcome::Fallback(
+                            "full-if trigger with exact filtering or --include-manual requires Bazel"
+                                .into(),
+                        )
                     } else {
                         match &rev_idx {
                             ReverseIndex::Tgr1(tgr1_idx) => {
@@ -915,7 +933,7 @@ fn main() -> Result<()> {
                                     "impacted_targets": impacted_targets,
                                     "target_tags": target_tags_map,
                                     "global_seed_triggers": global_seed_triggers,
-                                    "full_rebuild": !full_triggers.is_empty(),
+                                    "full_rebuild": is_full || !full_triggers.is_empty(),
                                     "full_rebuild_triggers": full_triggers,
                                     "base_snapshot_hit": false,
                                     "skr1_fast_path": true,
@@ -977,9 +995,25 @@ fn main() -> Result<()> {
                 .cloned()
                 .collect();
 
+            let base_sha =
+                git_rev_parse(&workspace_path, &base).unwrap_or_else(|| base.clone());
+            let checked_out_head = git_rev_parse(&workspace_path, "HEAD").unwrap_or_default();
+            let head_matches_checkout = !checked_out_head.is_empty()
+                && head.as_deref().is_none_or(|h| {
+                    git_rev_parse(&workspace_path, h).as_deref() == Some(checked_out_head.as_str())
+                });
+            let head_sha = if head_matches_checkout {
+                checked_out_head
+            } else {
+                String::new()
+            };
+            let workspace_clean = head_matches_checkout && git_workspace_is_clean(&workspace_path);
+            let snap_flags_hash = snapshot_flags_fingerprint(cquery, platforms.as_deref());
+            let query_for_prov = query.clone();
+
             let mut target_tags: std::collections::BTreeMap<String, Vec<String>> =
                 std::collections::BTreeMap::new();
-            let (impacted_targets, base_snapshot_hit): (Vec<String>, bool) = if full_rebuild {
+            let (impacted_targets, base_snapshot_hit): (Vec<String>, bool) = if full_rebuild && !needs_exact_patterns {
                 // If `--write-head-snapshot` was requested, still run the single Bazel query
                 // so merge-queue snapshot chaining stays unbroken across full-rebuild commits.
                 if let Some(ref snap_path) = write_head_snapshot {
@@ -1005,7 +1039,14 @@ fn main() -> Result<()> {
                             cache_path: None,
                         },
                     )?;
-                    let head_snap = Snapshot::from_graph(&graph, &hashes, true);
+                    let mut head_snap = Snapshot::from_graph(&graph, &hashes, true);
+                    head_snap.provenance = Some(SnapshotProvenance {
+                        base_sha: head_sha.clone(),
+                        query_expr: query_for_prov.clone(),
+                        flags_hash: snap_flags_hash.clone(),
+                        workspace_clean,
+                        partial_keep_going: graph.partial_keep_going,
+                    });
                     head_snap
                         .write_to_path_atomic(snap_path, SnapshotFormat::Binary)
                         .with_context(|| {
@@ -1017,7 +1058,7 @@ fn main() -> Result<()> {
                     .is_some();
                 (full_rebuild_patterns(&include_suites), base_snapshot_hit)
             } else {
-                let global_seed_changed = !global_seed_triggers.is_empty();
+                let global_seed_changed = !global_seed_triggers.is_empty() || full_rebuild;
 
                 // When external repos changed in `MODULE.bazel.lock` and the user kept the default
                 // main-repo query (`//...:*`), push the exact changed repos into Bazel's `rdeps`
@@ -1043,8 +1084,26 @@ fn main() -> Result<()> {
                     ..Default::default()
                 };
                 let graph = query_build_graph(&opts)?;
-                let base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
+                let raw_base_snap = base_snap_handle.and_then(|h| h.join().ok().flatten());
+                // P0.2: Reject a snapshot whose authenticated provenance explicitly belongs to a
+                // different revision/query/config; only suppress conservative deletion seeding when
+                // provenance is authenticated and matches `(base_sha, query, flags)`.
+                let base_snap = raw_base_snap.filter(|s| {
+                    match &s.provenance {
+                        Some(p) => {
+                            !p.partial_keep_going
+                                && p.workspace_clean
+                                && (p.base_sha.is_empty() || p.base_sha == base_sha)
+                                && (p.query_expr.is_empty() || p.query_expr == query_for_prov)
+                                && (p.flags_hash.is_empty() || p.flags_hash == snap_flags_hash)
+                        }
+                        None => true,
+                    }
+                });
                 let base_snapshot_hit = base_snap.is_some();
+                let trusted_base_snapshot = base_snap
+                    .as_ref()
+                    .is_some_and(|s| s.provenance_matches(&base_sha, &query_for_prov, &snap_flags_hash));
 
                 // Expand explicit `--include-suite` labels (e.g. `//rbe:verify_matrix`) so
                 // their affected `manual` member targets pass through while unrelated `manual`
@@ -1061,7 +1120,7 @@ fn main() -> Result<()> {
                     let mut seeds = Vec::new();
                     let mut force_all_nodes = false;
                     let mut known_pkgs: rustc_hash::FxHashSet<String> = Default::default();
-                    if !base_snapshot_hit {
+                    if !trusted_base_snapshot {
                         for node in &graph.nodes {
                             if node.kind == TargetKind::Rule
                                 && let Some(parsed) = parse_label(graph.interner.resolve(node.label))
@@ -1078,7 +1137,7 @@ fn main() -> Result<()> {
                         let matched_nodes = graph.source_nodes_for_path(f);
                         let in_graph = !matched_nodes.is_empty();
                         seeds.extend(matched_nodes);
-                        if !base_snapshot_hit {
+                        if !trusted_base_snapshot {
                             if let Some(pkg) = build_file_package(f) {
                                 seeds.extend(graph.rules_in_package(pkg));
                                 // R2-#1: Adding/deleting/type-changing a BUILD file alters package
@@ -1116,16 +1175,28 @@ fn main() -> Result<()> {
                         }
                     }
                     if !changed_repos.is_empty() {
+                        let mut matched_repos: rustc_hash::FxHashSet<usize> = Default::default();
                         for (i, node) in graph.nodes.iter().enumerate() {
                             let lbl = graph.interner.resolve(node.label);
                             if let Some(parsed) = parse_label(lbl)
                                 && !parsed.is_main_repo()
-                                && changed_repos
-                                    .iter()
-                                    .any(|r| tcb::ext_repo_matches(parsed.repo, r))
                             {
-                                seeds.push(NodeId(i as u32));
+                                let mut hit = false;
+                                for (ri, r) in changed_repos.iter().enumerate() {
+                                    if tcb::ext_repo_matches(parsed.repo, r) {
+                                        matched_repos.insert(ri);
+                                        hit = true;
+                                    }
+                                }
+                                if hit {
+                                    seeds.push(NodeId(i as u32));
+                                }
                             }
+                        }
+                        // P0.9: If any changed external repo matched 0 targets in the graph
+                        // (e.g. Starlark-only / toolchain / loading-only repo), fail closed!
+                        if matched_repos.len() < changed_repos.len() {
+                            force_all_nodes = true;
                         }
                     }
                     if force_all_nodes {
@@ -1181,7 +1252,14 @@ fn main() -> Result<()> {
                             cache_path: None,
                         },
                     )?;
-                    let head_snap = Snapshot::from_graph(&graph, &hashes, true);
+                    let mut head_snap = Snapshot::from_graph(&graph, &hashes, true);
+                    head_snap.provenance = Some(SnapshotProvenance {
+                        base_sha: head_sha.clone(),
+                        query_expr: query_for_prov.clone(),
+                        flags_hash: snap_flags_hash.clone(),
+                        workspace_clean,
+                        partial_keep_going: graph.partial_keep_going,
+                    });
 
                     if let Some(ref base_snap) = base_snap {
                         let filter = DiffFilter {
@@ -1311,7 +1389,8 @@ fn main() -> Result<()> {
             };
 
             let skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
-                vec![p]
+                let all = resolve_all_skr1_paths(&p);
+                if all.is_empty() { vec![p] } else { all }
             } else {
                 discover_mq_skr1_candidates(&workspace_path)
             };
@@ -1383,8 +1462,15 @@ fn main() -> Result<()> {
             compress,
         } => {
             let t0 = Instant::now();
-            let baseline_sha =
-                git_rev_parse(&workspace_path, "HEAD").unwrap_or_else(|| "HEAD".to_string());
+            let baseline_sha = if git_workspace_is_clean(&workspace_path) {
+                git_rev_parse(&workspace_path, "HEAD").unwrap_or_else(|| "HEAD".to_string())
+            } else {
+                tracing::warn!(
+                    workspace = %workspace_path.display(),
+                    "workspace has uncommitted edits during index-skr1; refusing clean HEAD SHA attribution"
+                );
+                String::new()
+            };
             // Include transitioned main-repo deps (e.g. `exec` host tools and `wasm32` transitions)
             // unless the caller already supplied an explicit `deps(` or `filter(` expression.
             let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
@@ -1419,7 +1505,7 @@ fn main() -> Result<()> {
             let query_graph = if no_query_meta {
                 None
             } else {
-                let q_expr = if query == "//..." || query.contains("//...") {
+                let q_expr = if query.contains("//...") && !query.contains("//...:*") {
                     query.replace("//...", "//...:*")
                 } else {
                     query.clone()
@@ -1532,8 +1618,8 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let (prefix, schema) = match kind {
-                CacheKeyKind::Snapshot => ("snap", "bdlt3"),
-                CacheKeyKind::Stat => ("stat", "bdlc2"),
+                CacheKeyKind::Snapshot => ("snap", "bdlt4"),
+                CacheKeyKind::Stat => ("stat", "bdlc3"),
             };
             println!("bazel-delta-{prefix}-{ver}-{schema}-{slug}-{resolved_ref}");
         }
@@ -1637,6 +1723,43 @@ fn git_rev_parse(workspace: &std::path::Path, rev: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Returns true iff `workspace` is a clean Git working tree (ignoring Bazel's own root
+/// convenience symlinks like `bazel-bin`/`bazel-out`/`bazel-testlogs`/`bazel-<ws>`).
+/// Returns false on non-Git dirs or Git errors (fail closed for provenance attribution).
+fn git_workspace_is_clean(workspace: &std::path::Path) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["status", "--porcelain"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.lines().all(|line| {
+        if let Some(rel) = line.strip_prefix("?? ") {
+            let trimmed = rel.trim();
+            if !trimmed.contains('/') && trimmed.starts_with("bazel-") {
+                let p = workspace.join(trimmed);
+                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn snapshot_flags_fingerprint(cquery: bool, platforms: Option<&str>) -> String {
+    match (cquery, platforms) {
+        (true, Some(p)) => format!("cquery:{p}"),
+        (true, None) => "cquery:default".to_string(),
+        (false, _) => "query:default".to_string(),
+    }
+}
+
 /// Discovers `<git-common-dir>/mq/cache` for worktrees and primary checkouts alike.
 fn discover_mq_cache_dir(workspace: &std::path::Path) -> Option<PathBuf> {
     let out = std::process::Command::new("git")
@@ -1672,10 +1795,12 @@ fn discover_mq_skr1_candidates(workspace: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(explicit) = std::env::var("MQ_SKR1_PATH") {
         let trimmed = explicit.trim();
-        if !trimmed.is_empty()
-            && let Ok(p) = bazel_delta::skr1::resolve_skr1_path(std::path::Path::new(trimmed))
-        {
-            out.push(p);
+        if !trimmed.is_empty() {
+            for p in resolve_all_skr1_paths(std::path::Path::new(trimmed)) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
         }
     }
     let Some(common_out) = std::process::Command::new("git")
@@ -1697,7 +1822,7 @@ fn discover_mq_skr1_candidates(workspace: &std::path::Path) -> Vec<PathBuf> {
         let p = PathBuf::from(&raw);
         if p.is_absolute() { p } else { workspace.join(p) }
     };
-    if let Ok(resolved) = bazel_delta::skr1::resolve_skr1_path(&common.join("mq").join("cache")) {
+    for resolved in resolve_all_skr1_paths(&common.join("mq").join("cache")) {
         if !out.contains(&resolved) {
             out.push(resolved);
         }
@@ -1747,8 +1872,11 @@ fn upload_snapshot_to_url(path: &std::path::Path, url: &str) -> Result<()> {
 /// Returns `None` on cache miss / 404 so callers fall back cleanly to git-aware `rdeps`.
 fn load_snapshot_from_path_or_url(src: &str) -> Option<Snapshot> {
     if src.starts_with("http://") || src.starts_with("https://") {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!(
-            "bazel-delta-base-{}.bdlt",
+            "bazel-delta-base-{}-{seq}.bdlt",
             std::process::id()
         ));
         let status = std::process::Command::new("curl")
@@ -1904,7 +2032,7 @@ where
     let write_head_snapshot = match write_head_snapshot {
         Some(p) => Some(p),
         None if git_mq => {
-            let head_key = mq_head_sha.or(explicit_head);
+            let head_key = explicit_head.or(mq_head_sha);
             if let Some(dir) = non_empty("MQ_HEAD_LOCAL_BLOB_DIR") {
                 Some(PathBuf::from(dir).join("bazel-delta.bdlt"))
             } else if let (Some(dir), Some(sha)) =
@@ -2031,6 +2159,28 @@ mod tests {
         assert_eq!(
             r.write_head_snapshot,
             Some(PathBuf::from("/custom/head.bdlt"))
+        );
+
+        // N20: Partial override (`--head custom-head` with `MQ_HEAD_SHA` + `MQ_SNAPSHOT_DIR`)
+        // MUST name the derived head snapshot after `custom-head`, NOT `MQ_HEAD_SHA`!
+        let env_snap = env_from(&[
+            ("MQ_BASE_SHA", "aaa111"),
+            ("MQ_HEAD_SHA", "bbb222"),
+            ("MQ_SNAPSHOT_DIR", "/tmp/mq/snaps"),
+        ]);
+        let r_partial = resolve_diff_env_defaults(
+            None,
+            Some("custom-head".into()),
+            None,
+            None,
+            false,
+            true,
+            env_snap,
+        )
+        .unwrap();
+        assert_eq!(
+            r_partial.write_head_snapshot,
+            Some(PathBuf::from("/tmp/mq/snaps/custom-head.bdlt"))
         );
     }
 

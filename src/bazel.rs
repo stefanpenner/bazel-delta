@@ -187,7 +187,7 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
                 .context("failed to decode streamed_proto from bazel cquery")
         }
     };
-    let graph = match decode_res {
+    let mut graph = match decode_res {
         Ok(g) => g,
         Err(e) => {
             let _ = child.kill();
@@ -204,7 +204,8 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     // Bazel returns exit code 3 for partial success when --keep_going is set.
-    let ok_exit = status.success() || (opts.keep_going && status.code() == Some(3));
+    let partial_keep_going = opts.keep_going && status.code() == Some(3);
+    let ok_exit = status.success() || partial_keep_going;
     if !ok_exit {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!(
@@ -213,8 +214,9 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
             stderr.trim()
         );
     }
+    graph.partial_keep_going = partial_keep_going;
 
-    info!(targets = graph.nodes.len(), "ingested build graph from bazel");
+    info!(targets = graph.nodes.len(), partial_keep_going, "ingested build graph from bazel");
     Ok(graph)
 }
 

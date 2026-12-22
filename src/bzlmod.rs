@@ -32,7 +32,13 @@ impl BzlmodDigests {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
                 tracing::warn!(path = %lock_path.display(), error = %e, "failed to read MODULE.bazel.lock");
-                Self::default()
+                let mut h = blake3::Hasher::new();
+                h.update(b"BZLMOD_READ_ERR\0");
+                h.update(e.to_string().as_bytes());
+                Self {
+                    repo_digests: FxHashMap::default(),
+                    global_digest: *h.finalize().as_bytes(),
+                }
             }
         }
     }
@@ -196,12 +202,20 @@ impl BzlmodDigests {
     }
 
     /// Parses raw `MODULE.bazel.lock` JSON bytes into per-repo digests.
+    /// On malformed JSON, folds the raw bytes into `global_digest` so distinct corrupt
+    /// lockfiles never alias as unchanged `[0; 32]`.
     pub fn from_lockfile_bytes(bytes: &[u8]) -> Self {
         match Self::try_from_lockfile_bytes(bytes) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to parse MODULE.bazel.lock JSON");
-                Self::default()
+                let mut h = blake3::Hasher::new();
+                h.update(b"BZLMOD_CORRUPT\0");
+                h.update(bytes);
+                Self {
+                    repo_digests: FxHashMap::default(),
+                    global_digest: *h.finalize().as_bytes(),
+                }
             }
         }
     }

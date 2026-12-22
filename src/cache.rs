@@ -1,11 +1,12 @@
-//! Persistent `(mtime_ns, size, ino) -> [u8; 32]` BLAKE3 stat cache.
+//! Persistent `(mtime_ns, ctime_ns, size, ino, dev, exec) -> [u8; 32]` BLAKE3 stat cache.
 //!
 //! Skips re-reading unchanged source files from disk on incremental runs.
-//! Stored in a compact zstd-compressed binary file (`BDLC` v1).
+//! Stored in a compact zstd-compressed binary file (`BDLC` v3), written atomically.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use rustc_hash::FxHashMap;
@@ -13,13 +14,19 @@ use rustc_hash::FxHashMap;
 use crate::hasher::hash_file;
 
 const MAGIC: &[u8; 4] = b"BDLC";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+const MAX_BDLC_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BDLC_ENTRIES: usize = 2_000_000;
+const MAX_BDLC_PATH_BYTES: usize = 1024 * 1024;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStatKey {
     pub mtime_ns: i128,
+    pub ctime_ns: i128,
     pub size: u64,
     pub ino: u64,
+    pub dev: u64,
     pub exec: bool,
 }
 
@@ -48,8 +55,34 @@ impl FileHashCache {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let file = File::create(path)?;
-        self.write_to(BufWriter::with_capacity(256 * 1024, file))
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> io::Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            self.write_to(&mut writer)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -104,8 +137,10 @@ impl FileHashCache {
             enc.write_all(&(b.len() as u32).to_le_bytes())?;
             enc.write_all(b)?;
             enc.write_all(&key.mtime_ns.to_le_bytes())?;
+            enc.write_all(&key.ctime_ns.to_le_bytes())?;
             enc.write_all(&key.size.to_le_bytes())?;
             enc.write_all(&key.ino.to_le_bytes())?;
+            enc.write_all(&key.dev.to_le_bytes())?;
             enc.write_all(&[u8::from(key.exec)])?;
             enc.write_all(digest)?;
         }
@@ -119,11 +154,20 @@ impl FileHashCache {
         if &hdr[..4] != MAGIC || hdr[4] != VERSION {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad BDLC header"));
         }
-        let mut dec = zstd::Decoder::new(input)?;
+        let mut dec = zstd::Decoder::new(input)?.take(MAX_BDLC_DECOMPRESSED_BYTES + 1);
         let mut cnt_buf = [0u8; 8];
         dec.read_exact(&mut cnt_buf)?;
-        let cnt = u64::from_le_bytes(cnt_buf) as usize;
-        let mut entries = FxHashMap::with_capacity_and_hasher(cnt, Default::default());
+        let raw_cnt = u64::from_le_bytes(cnt_buf);
+        let cnt = usize::try_from(raw_cnt).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BDLC entry count overflows usize")
+        })?;
+        if cnt > MAX_BDLC_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("BDLC entry count {cnt} exceeds cap {MAX_BDLC_ENTRIES}"),
+            ));
+        }
+        let mut entries = FxHashMap::with_capacity_and_hasher(cnt.min(4096), Default::default());
 
         let mut u32_buf = [0u8; 4];
         let mut i128_buf = [0u8; 16];
@@ -133,6 +177,12 @@ impl FileHashCache {
         for _ in 0..cnt {
             dec.read_exact(&mut u32_buf)?;
             let len = u32::from_le_bytes(u32_buf) as usize;
+            if len > MAX_BDLC_PATH_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BDLC path length {len} exceeds cap {MAX_BDLC_PATH_BYTES}"),
+                ));
+            }
             let mut sbuf = vec![0u8; len];
             dec.read_exact(&mut sbuf)?;
             let path = String::from_utf8(sbuf)
@@ -140,16 +190,41 @@ impl FileHashCache {
 
             dec.read_exact(&mut i128_buf)?;
             let mtime_ns = i128::from_le_bytes(i128_buf);
+            dec.read_exact(&mut i128_buf)?;
+            let ctime_ns = i128::from_le_bytes(i128_buf);
             dec.read_exact(&mut u64_buf)?;
             let size = u64::from_le_bytes(u64_buf);
             dec.read_exact(&mut u64_buf)?;
             let ino = u64::from_le_bytes(u64_buf);
+            dec.read_exact(&mut u64_buf)?;
+            let dev = u64::from_le_bytes(u64_buf);
             let mut exec_buf = [0u8; 1];
             dec.read_exact(&mut exec_buf)?;
             let exec = exec_buf[0] != 0;
             dec.read_exact(&mut digest)?;
 
-            entries.insert(path, (FileStatKey { mtime_ns, size, ino, exec }, digest));
+            entries.insert(
+                path,
+                (
+                    FileStatKey {
+                        mtime_ns,
+                        ctime_ns,
+                        size,
+                        ino,
+                        dev,
+                        exec,
+                    },
+                    digest,
+                ),
+            );
+        }
+
+        let mut trailing = [0u8; 1];
+        if dec.read(&mut trailing)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes after BDLC stat cache entries",
+            ));
         }
 
         Ok(Self { entries })
@@ -168,17 +243,25 @@ fn stat_key(path: &Path) -> io::Result<Option<FileStatKey>> {
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0);
     #[cfg(unix)]
-    let (ino, exec) = (
-        std::os::unix::fs::MetadataExt::ino(&meta),
-        (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100) != 0,
-    );
+    let (ctime_ns, ino, dev, exec) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        (
+            ctime_ns,
+            meta.ino(),
+            meta.dev(),
+            (meta.permissions().mode() & 0o100) != 0,
+        )
+    };
     #[cfg(not(unix))]
-    let (ino, exec) = (0u64, false);
+    let (ctime_ns, ino, dev, exec) = (0i128, 0u64, 0u64, false);
 
     Ok(Some(FileStatKey {
         mtime_ns,
+        ctime_ns,
         size: meta.len(),
         ino,
+        dev,
         exec,
     }))
 }

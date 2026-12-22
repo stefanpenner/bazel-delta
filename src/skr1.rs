@@ -221,8 +221,8 @@ pub enum Skr1EvalOutcome {
 }
 
 impl Skr1EvalOutcome {
-    /// Combined Bazel target patterns ready for `--target_pattern_file`.
-    pub fn patterns(&self) -> Option<Vec<String>> {
+    /// Combined Bazel target patterns ready for `--target_pattern_file`, preserving explicit suites.
+    pub fn patterns_with_suites(&self, include_suites: &[String]) -> Option<Vec<String>> {
         match self {
             Skr1EvalOutcome::Fallback(_) => None,
             Skr1EvalOutcome::Resolved {
@@ -232,21 +232,23 @@ impl Skr1EvalOutcome {
                 ..
             } => {
                 if *full_rebuild {
-                    return Some(vec!["//...".to_string()]);
+                    return Some(tcb::full_rebuild_patterns(include_suites));
                 }
                 let mut out: BTreeSet<String> = BTreeSet::new();
                 for w in wildcards {
                     out.insert(w.clone());
                 }
                 for t in targets {
-                    // If `//pkg:all` is already emitted and this target isn't special/manual,
-                    // keeping both is still valid for Bazel (and ensures manual targets in `targets`
-                    // aren't dropped by `//pkg:all`).
                     out.insert(t.clone());
                 }
                 Some(out.into_iter().collect())
             }
         }
+    }
+
+    /// Combined Bazel target patterns ready for `--target_pattern_file`.
+    pub fn patterns(&self) -> Option<Vec<String>> {
+        self.patterns_with_suites(&[])
     }
 }
 
@@ -1605,7 +1607,7 @@ impl Skr1Index {
         let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("skr1.tmp.{}.{seq}", std::process::id()));
-        {
+        let write_res = (|| -> Result<()> {
             let file = File::create(&tmp)?;
             let mut w = BufWriter::new(file);
             if use_zst {
@@ -1617,8 +1619,27 @@ impl Skr1Index {
             }
             w.flush()?;
             w.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, path)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(df) = File::open(dir) {
+                let _ = df.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -2276,44 +2297,63 @@ pub fn canonicalize_file_changes(changes: &[FileChange]) -> Result<Vec<Canonical
     Ok(out)
 }
 
-/// Resolves either a direct `.skr1`/`.skr1.zst` file OR a unified `.git/mq/cache` directory
-/// (`baselines/latest/*/rdeps.skr1` or legacy `v5/rdeps/*.skr1`).
-pub fn resolve_skr1_path(path: &Path) -> Result<PathBuf> {
+/// Resolves all candidate `.tgr1`/`.skr1` files under `path` in priority order (newest first).
+/// For a unified `.git/mq/cache` directory, returns EVERY baseline under `baselines/latest/*`
+/// so callers can skip mismatched `flags_hash` or corrupt candidates instead of stopping at one.
+pub fn resolve_all_skr1_paths(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
-        return Ok(path.to_path_buf());
+        return vec![path.to_path_buf()];
     }
+    let mut out = Vec::new();
     if path.is_dir() {
         // 1. Direct `<baseline_dir>/rdeps.{tgr1,skr1}`
         for name in ["rdeps.tgr1", "rdeps.tgr1.zst", "rdeps.skr1", "rdeps.skr1.zst"] {
             let cand = path.join(name);
             if cand.is_file() {
-                return Ok(cand);
+                out.push(cand);
             }
         }
-        // 2. Unified `.git/mq/cache/baselines/latest/<key>/rdeps.{tgr1,skr1}`
+        // 2. Unified `.git/mq/cache/baselines/latest/<key>/rdeps.{tgr1,skr1}` (all keys, newest first)
         let latest_dir = path.join("baselines").join("latest");
-        if latest_dir.is_dir() {
-            let mut best: Option<(SystemTime, PathBuf)> = None;
-            for entry in fs::read_dir(&latest_dir)? {
-                let entry = entry?;
+        if let Ok(entries) = fs::read_dir(&latest_dir) {
+            let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                // Ignore transient dotfile temp symlinks (`.link.*`, `.*.tmp.*`) created during atomic publish!
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                // Resolve the `latest/<key>` symlink to the immutable `baselines/<manifest_id>`
+                // directory ONCE so concurrent symlink flips between `rdeps.skr1` and
+                // `rdeps.skr1.zst` can never cause a TOCTOU `ENOENT`!
+                let resolved_dir = fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
                 for name in ["rdeps.tgr1", "rdeps.tgr1.zst", "rdeps.skr1", "rdeps.skr1.zst"] {
-                    let cand = entry.path().join(name);
+                    let cand = resolved_dir.join(name);
                     if cand.is_file() {
                         let mtime = fs::metadata(&cand)
                             .and_then(|m| m.modified())
                             .unwrap_or(UNIX_EPOCH);
-                        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                            best = Some((mtime, cand));
-                        }
+                        found.push((mtime, cand));
                     }
                 }
             }
-            if let Some((_, p)) = best {
-                return Ok(p);
+            found.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in found {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
     }
-    bail!("no SKR1 index found at {}", path.display())
+    out
+}
+
+/// Resolves either a direct `.skr1`/`.skr1.zst` file OR a unified `.git/mq/cache` directory
+/// (`baselines/latest/*/rdeps.skr1` or legacy `v5/rdeps/*.skr1`).
+pub fn resolve_skr1_path(path: &Path) -> Result<PathBuf> {
+    resolve_all_skr1_paths(path)
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no SKR1 index found at {}", path.display()))
 }
 
 /// Publishes `rdeps.skr1` + `manifest.json` atomically into `.git/mq/cache/baselines/<id>/`
@@ -2510,7 +2550,7 @@ pub fn write_tgr1_atomic(index: &Tgr1Index, path: &Path, compress: bool) -> Resu
     let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tgr1.tmp.{}.{seq}", std::process::id()));
-    {
+    let write_res = (|| -> Result<()> {
         let file = File::create(&tmp)?;
         let mut w = BufWriter::new(file);
         if use_zst {
@@ -2522,8 +2562,27 @@ pub fn write_tgr1_atomic(index: &Tgr1Index, path: &Path, compress: bool) -> Resu
         }
         w.flush()?;
         w.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(df) = File::open(dir) {
+            let _ = df.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -2723,7 +2782,7 @@ pub fn evaluate_mq_batch_tgr1(
             Err(err) => {
                 results.insert(
                     item.id.clone(),
-                    ItemImpact::barrier_with(BarrierClass::Untracked, err.to_string()),
+                    ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, err.to_string()),
                 );
                 continue;
             }
@@ -2906,16 +2965,18 @@ pub fn evaluate_mq_batch_tgr1(
     Ok(results)
 }
 
-/// Runs `git -c core.quotePath=false diff --name-status --no-renames --relative -z <base>..<head>`
+/// Runs `git -c core.quotePath=false diff --raw --no-renames --relative -z <base>..<head>`
 /// (or `<base>` vs working tree + untracked files if `head` is empty) and strictly parses every
-/// status byte and UTF-8 path (R2-#10: rejects unknown statuses, truncated records, and non-UTF8).
+/// mode, status byte, and UTF-8 path (R2-#10: rejects unknown statuses, truncated records, and
+/// non-UTF8; P0.6: upgrades symlink `120000` modifications to `TypeChanged` so stale-drift
+/// widening fails closed when symlink targets change).
 pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<FileChange>> {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(workspace)
         .arg("-c")
         .arg("core.quotePath=false")
         .arg("diff")
-        .arg("--name-status")
+        .arg("--raw")
         .arg("--no-renames")
         .arg("--relative")
         .arg("-z");
@@ -2924,39 +2985,51 @@ pub fn git_name_status(workspace: &Path, base: &str, head: &str) -> Result<Vec<F
     } else {
         cmd.arg(format!("{base}..{head}"));
     }
-    let out = cmd.output().context("failed to run git diff --name-status")?;
+    let out = cmd.output().context("failed to run git diff --raw")?;
     if !out.status.success() {
         bail!(
-            "git diff --name-status failed: {}",
+            "git diff --raw failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     let mut changes = Vec::new();
     let mut parts = out.stdout.split(|&b| b == 0);
-    while let Some(status_bytes) = parts.next() {
-        if status_bytes.is_empty() {
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
             continue;
         }
-        let [status_byte] = status_bytes else {
-            bail!(
-                "invalid git diff --name-status token: {:?}",
-                String::from_utf8_lossy(status_bytes)
-            );
+        let meta_str = std::str::from_utf8(meta_bytes)
+            .context("non-UTF8 metadata in git diff --raw")?;
+        let Some(rest) = meta_str.strip_prefix(':') else {
+            bail!("invalid git diff --raw header: {meta_str:?}");
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() != 5 {
+            bail!("unexpected git diff --raw field count ({}): {meta_str:?}", fields.len());
+        }
+        let (old_mode, new_mode, status_str) = (fields[0], fields[1], fields[4]);
+        let [status_byte] = status_str.as_bytes() else {
+            bail!("invalid git diff --raw status token: {status_str:?}");
         };
         let Some(path_bytes) = parts.next() else {
-            bail!("truncated git diff --name-status record (missing path after status)");
+            bail!("truncated git diff --raw record (missing path after status)");
         };
         if path_bytes.is_empty() {
-            bail!("empty path in git diff --name-status record");
+            bail!("empty path in git diff --raw record");
         }
-        let kind = match tcb::parse_git_status_strict(Some(*status_byte))? {
+        let mut kind = match tcb::parse_git_status_strict(Some(*status_byte))? {
             ChangeKind::Added => FileChangeKind::Added,
             ChangeKind::Modified => FileChangeKind::Modified,
             ChangeKind::Deleted => FileChangeKind::Deleted,
             ChangeKind::TypeChanged => FileChangeKind::TypeChanged,
         };
+        // P0.6: Retargeting a symlink (120000 -> 120000) alters referent topology even when Git
+        // reports `M`; upgrade to TypeChanged so stale drift fails closed to Bazel!
+        if kind == FileChangeKind::Modified && (old_mode == "120000" || new_mode == "120000") {
+            kind = FileChangeKind::TypeChanged;
+        }
         let path = std::str::from_utf8(path_bytes)
-            .context("non-UTF8 path in git diff --name-status")?
+            .context("non-UTF8 path in git diff --raw")?
             .to_owned();
         changes.push(FileChange { kind, path });
     }
@@ -3235,445 +3308,12 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mq_impact::ImpactMode;
 
     #[test]
     fn crc32_matches_standard_check_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
-
-    #[test]
-    fn skr1_roundtrip_raw_and_zstd() {
-        let idx = Skr1Index {
-            feature_flags: FEAT_FILE_DEPS | FEAT_LISTING_DEPS | FEAT_TARGET_META,
-            created_at_secs: 1_700_000_000,
-            baseline_sha: "abc1234567890".into(),
-            flags_hash: "linux_x86_64".into(),
-            packages: vec!["app".into(), "lib".into()],
-            targets: vec![Skr1Target {
-                label: "//app:add_test".into(),
-                pkg_id: 0,
-                rule_class: "cc_test".into(),
-                flags: TARGET_IS_TEST,
-                tags: vec!["unit".into()],
-            }],
-            artifacts: vec![
-                Skr1Artifact {
-                    path: "lib/add.h".into(),
-                    is_tree: false,
-                },
-                Skr1Artifact {
-                    path: "bazel-out/bin/app/add_test".into(),
-                    is_tree: false,
-                },
-            ],
-            dep_set_count: 1,
-            art_to_depsets: Csr::from_adj(&[vec![0], vec![]]),
-            depset_to_parents: Csr::from_adj(&[vec![]]),
-            depset_to_actions: Csr::from_adj(&[vec![0]]),
-            declared_depset_to_actions: Csr::from_adj(&[vec![]]),
-            actions: vec![Skr1Action {
-                target_id: 0,
-                mnemonic: "CppCompile".into(),
-                discovers_inputs: true,
-                is_no_cache: false,
-            }],
-            action_outputs: Csr::from_adj(&[vec![1]]),
-            file_dep_paths: vec!["app/BUILD.bazel".into(), "lib/defs.bzl".into()],
-            file_dep_pkgs: Csr::from_adj(&[vec![0], vec![0]]),
-            file_dep_targets: Csr::from_adj(&[vec![0], vec![0]]),
-            listing_dir_paths: vec!["app/src".into()],
-            listing_dir_pkgs: Csr::from_adj(&[vec![0]]),
-            listing_dir_targets: Csr::from_adj(&[vec![0]]),
-            ext_repo_names: vec!["rules_rust++crate+serde".into()],
-            ext_repo_targets: Csr::from_adj(&[vec![0]]),
-            include_root_dirs: vec!["lib".into()],
-            include_root_targets: Csr::from_adj(&[vec![0]]),
-            ..Default::default()
-        };
-
-        let raw = idx.to_bytes();
-        let decoded = Skr1Index::from_bytes(&raw).unwrap();
-        assert_eq!(decoded.baseline_sha, "abc1234567890");
-        assert_eq!(decoded.targets.len(), 1);
-        assert_eq!(decoded.targets[0].tags, vec!["unit"]);
-
-        let zst = zstd::encode_all(raw.as_slice(), 3).unwrap();
-        let decoded_zst = Skr1Index::from_bytes(&zst).unwrap();
-        assert_eq!(decoded_zst.file_dep_paths, idx.file_dep_paths);
-        assert_eq!(decoded_zst.listing_dir_paths, idx.listing_dir_paths);
-
-        // Verify 0-ms lookups across all 4 layers!
-        let opts = Skr1EvalOptions::default();
-        // M source edit
-        let r1 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "lib/add.h".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert_eq!(r1.patterns().unwrap(), vec!["//app:add_test"]);
-
-        // .bzl edit -> //app:all + //app:add_test
-        let r2 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "lib/defs.bzl".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert_eq!(
-            r2.patterns().unwrap(),
-            vec!["//app:add_test", "//app:all"]
-        );
-
-        // Added file in non-glob dir (`docs/x.md`) -> 0 targets!
-        let r3 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Added,
-                path: "docs/x.md".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert!(r3.patterns().unwrap().is_empty());
-
-        // Added file inside `glob()` dir (`app/src/new.cc`) -> //app:all + //app:add_test!
-        let r4 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Added,
-                path: "app/src/new.cc".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert_eq!(
-            r4.patterns().unwrap(),
-            vec!["//app:add_test", "//app:all"]
-        );
-
-        // Brand-new package (`A new_pkg/BUILD.bazel`) -> `//new_pkg:all`!
-        let r5 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Added,
-                path: "new_pkg/BUILD.bazel".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert_eq!(r5.patterns().unwrap(), vec!["//new_pkg:all"]);
-
-        // External repo bump (`MODULE.bazel.lock`) -> `//app:add_test`!
-        let r6 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "MODULE.bazel.lock".into(),
-            }],
-            &["rules_rust++crate+serde".into()],
-            &opts,
-        );
-        assert_eq!(r6.patterns().unwrap(), vec!["//app:add_test"]);
-
-        // Any non-modify drift (`A`/`D`/`R`/`T`) MUST fall back cleanly to Bazel so
-        // cross-package `glob(["**/*"])` and non-`.h` includes can never be missed!
-        let r7 = decoded_zst.evaluate_diff(
-            "newer_sha_999",
-            "linux_x86_64",
-            &[FileChange {
-                kind: FileChangeKind::Added,
-                path: "app/src/added_in_drift.rs".into(),
-            }],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "app/src/added_in_drift.rs".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert!(
-            matches!(r7, Skr1EvalOutcome::Fallback(_)),
-            "non-modify drift must fail closed to Bazel, got {:?}",
-            r7
-        );
-
-        let r8 = decoded_zst.evaluate_diff(
-            "newer_sha_999",
-            "linux_x86_64",
-            &[FileChange {
-                kind: FileChangeKind::Added,
-                path: "app/src/shadow.h".into(),
-            }],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "app/src/main.cc".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert!(
-            matches!(r8, Skr1EvalOutcome::Fallback(_)),
-            "drift-added C++ header must still fall back, got {:?}",
-            r8
-        );
-
-        // Stale drift touching a `discovers_inputs` action WITHOUT `FEAT_DECLARED_OVERLAY`
-        // MUST fall back (prevents missing newly-included pruned headers!).
-        let r9 = decoded_zst.evaluate_diff(
-            "newer_sha_999",
-            "linux_x86_64",
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "lib/add.h".into(),
-            }],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "lib/add.h".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert!(
-            matches!(r9, Skr1EvalOutcome::Fallback(_)),
-            "stale drift hitting discovers_inputs without FEAT_DECLARED_OVERLAY must fail closed, got {:?}",
-            r9
-        );
-
-        // Unmatched external repo in `MODULE.bazel.lock` MUST fail closed!
-        let r10 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "MODULE.bazel.lock".into(),
-            }],
-            &["bazel_skylib".into()],
-            &opts,
-        );
-        assert!(
-            matches!(r10, Skr1EvalOutcome::Fallback(_)),
-            "unindexed external repo must fail closed, got {:?}",
-            r10
-        );
-
-        // `MODULE.bazel.lock` with empty `changed_ext_repos` MUST fail closed!
-        let r11 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "MODULE.bazel.lock".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert!(
-            matches!(r11, Skr1EvalOutcome::Fallback(_)),
-            "MODULE.bazel.lock without changed_ext_repos must fail closed, got {:?}",
-            r11
-        );
-
-        // BCR module name matching (`rules_rust` matches `rules_rust++crate+serde`).
-        let r12 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "MODULE.bazel.lock".into(),
-            }],
-            &["rules_rust".into()],
-            &opts,
-        );
-        assert_eq!(r12.patterns().unwrap(), vec!["//app:add_test"]);
-
-        // `REPO.bazel` triggers full rebuild.
-        let r13 = decoded_zst.evaluate_diff(
-            "abc1234567890",
-            "linux_x86_64",
-            &[],
-            &[FileChange {
-                kind: FileChangeKind::Modified,
-                path: "REPO.bazel".into(),
-            }],
-            &[],
-            &opts,
-        );
-        assert_eq!(r13.patterns().unwrap(), vec!["//..."]);
-    }
-
-    #[test]
-    fn skr1_rejects_corrupt_csr_and_bounds() {
-        let mut bad = vec![0u8; 32];
-        bad[0..4].copy_from_slice(SKR1_MAGIC);
-        bad[4..8].copy_from_slice(&SKR1_VERSION.to_le_bytes());
-        // Payload with huge string count (u32::MAX) -> must return Err, NOT abort/OOM!
-        let mut payload = Vec::new();
-        write_u64(&mut payload, 0);
-        write_lp_str(&mut payload, "sha");
-        write_lp_str(&mut payload, "flags");
-        write_u32(&mut payload, u32::MAX);
-        let mut raw = Vec::new();
-        raw.extend_from_slice(SKR1_MAGIC);
-        write_u32(&mut raw, SKR1_VERSION);
-        write_u32(&mut raw, 0);
-        let crc = crc32_ieee_two_part(&raw[0..12], &payload);
-        write_u32(&mut raw, crc);
-        raw.extend_from_slice(&payload);
-        assert!(Skr1Index::from_bytes(&raw).is_err());
-    }
-
-    #[test]
-    fn mq_batch_adversarial_regressions_lockfile_new_glob_and_manual_barrier() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path();
-        fs::create_dir_all(ws.join("app/src")).unwrap();
-        // `base_sha` checkout has `app/src/existing.rs`, NOT `app/src/brand_new.rs`!
-        fs::write(ws.join("app/src/existing.rs"), "fn a() {}\n").unwrap();
-        fs::write(ws.join("app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
-
-        let mut idx = Skr1Index {
-            feature_flags: FEAT_FILE_DEPS
-                | FEAT_LISTING_DEPS
-                | FEAT_TARGET_META
-                | FEAT_WORKSPACE_COMPLETE,
-            created_at_secs: 1_700_000_000,
-            baseline_sha: "base123".into(),
-            flags_hash: "rbe-verify".into(),
-            packages: vec!["".into(), "app".into()],
-            targets: vec![
-                Skr1Target {
-                    label: "//app:app_test".into(),
-                    pkg_id: 1,
-                    rule_class: "rust_test".into(),
-                    flags: TARGET_IS_TEST,
-                    tags: vec![],
-                },
-                // Manual `mq-barrier` filegroup (must NEVER be stripped by manual filter!).
-                Skr1Target {
-                    label: "//:mq_barrier_inputs".into(),
-                    pkg_id: 0,
-                    rule_class: "filegroup".into(),
-                    flags: TARGET_IS_MANUAL | TARGET_IS_MQ_BARRIER,
-                    tags: vec!["manual".into(), "mq-barrier".into()],
-                },
-            ],
-            artifacts: vec![
-                Skr1Artifact {
-                    path: "app/src/existing.rs".into(),
-                    is_tree: false,
-                },
-                Skr1Artifact {
-                    path: "app/Cargo.toml".into(),
-                    is_tree: false,
-                },
-            ],
-            dep_set_count: 2,
-            art_to_depsets: Csr::from_adj(&[vec![0], vec![1]]),
-            depset_to_parents: Csr::empty(2),
-            depset_to_actions: Csr::from_adj(&[vec![0], vec![1]]),
-            declared_depset_to_actions: Csr::empty(2),
-            actions: vec![
-                Skr1Action {
-                    target_id: 0,
-                    mnemonic: "Rustc".into(),
-                    discovers_inputs: false,
-                    is_no_cache: false,
-                },
-                Skr1Action {
-                    target_id: 1,
-                    mnemonic: "FilesToBuild".into(),
-                    discovers_inputs: false,
-                    is_no_cache: false,
-                },
-            ],
-            action_outputs: Csr::empty(2),
-            file_dep_paths: vec!["app/BUILD.bazel".into()],
-            file_dep_pkgs: Csr::from_adj(&[vec![1]]),
-            file_dep_targets: Csr::from_adj(&[vec![0]]),
-            listing_dir_paths: vec!["app/src".into()],
-            listing_dir_pkgs: Csr::from_adj(&[vec![1]]),
-            listing_dir_targets: Csr::from_adj(&[vec![0]]),
-            ext_repo_names: vec![],
-            ext_repo_targets: Csr::empty(0),
-            include_root_dirs: vec![],
-            include_root_targets: Csr::empty(0),
-            ..Default::default()
-        };
-        idx.rebuild_lookups();
-
-        let cfg = MqImpactConfig {
-            universe: vec!["//...".into()],
-            ..Default::default()
-        };
-        let changes = vec![
-            // F-01: `MODULE.bazel.lock` MUST trigger Structural barrier (never 0 targets!)
-            ImpactChange {
-                id: "lock_only".into(),
-                paths: vec!["MODULE.bazel.lock".into()],
-                file_changes: vec![],
-            },
-            // F-02: Brand-new file absent at `base_sha` MUST trigger glob ListingDeps (`//app:app_test`)!
-            ImpactChange {
-                id: "new_glob_file".into(),
-                paths: vec!["app/src/brand_new.rs".into()],
-                file_changes: vec![],
-            },
-            // F-03: Manual `mq-barrier` filegroup MUST trigger `BarrierClass::MqBarrierTag`!
-            ImpactChange {
-                id: "manual_barrier".into(),
-                paths: vec!["app/Cargo.toml".into()],
-                file_changes: vec![],
-            },
-        ];
-
-        let res = idx
-            .evaluate_mq_batch(ws, "base123", &cfg, &changes, Some("rbe-verify"))
-            .unwrap();
-        assert_eq!(res["lock_only"].mode, ImpactMode::Barrier);
-        assert_eq!(res["lock_only"].barrier_class, BarrierClass::Structural);
-
-        assert_eq!(res["new_glob_file"].mode, ImpactMode::Scoped);
-        assert!(
-            res["new_glob_file"]
-                .affected
-                .contains(&"//app:app_test".to_string()),
-            "newly added file in glob dir must hit //app:app_test, got {:?}",
-            res["new_glob_file"]
-        );
-
-        assert_eq!(res["manual_barrier"].mode, ImpactMode::Barrier);
-        assert_eq!(
-            res["manual_barrier"].barrier_class,
-            BarrierClass::MqBarrierTag
-        );
-
-        // F-07: Wrong `flags_hash` MUST fail closed (Err -> fallback to Bazel)!
-        assert!(
-            idx.evaluate_mq_batch(ws, "base123", &cfg, &changes, Some("wrong-config"))
-                .is_err()
-        );
-    }
+    // Roundtrip, CSR/bounds/CRC corruption, and MQ batch regressions are consolidated in
+    // `tests/nemesis_model.rs` (`named_precision_policy_and_migrated_regression_corpus`,
+    // `nemesis_structured_binary_corruption_all_formats`, `nemesis_mq_metamorphic_and_fallback_conservatism`).
 }
