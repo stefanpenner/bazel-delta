@@ -1,6 +1,6 @@
 [package]
 name = "bazel-delta"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Absurdly fast Bazel 8 & 9 target determinator and bazel-diff alternative for supermassive repositories"
 license = "MIT OR Apache-2.0"
