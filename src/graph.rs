@@ -671,18 +671,28 @@ impl BuildGraph {
                         }
                     }
                     AttributeDiscriminator::LabelListDict => {
-                        for e in &attr.label_list_dict_value {
-                            for lbl in &e.value {
-                                if lbl.starts_with("//") || lbl.starts_with('@') {
-                                    let dep_id = self.get_or_create_node(lbl);
-                                    let norm_lbl = self
-                                        .interner
-                                        .resolve(self.nodes[dep_id.0 as usize].label)
-                                        .to_owned();
-                                    cfg_edges.push((norm_lbl, String::new()));
-                                    if dep_id != id {
-                                        dep_ids.push(dep_id);
-                                    }
+                        // Real Bazel `build.proto` encodes `LABEL_LIST_DICT` entries in
+                        // `string_list_dict_value` (tag 11); also check `label_list_dict_value`
+                        // (tag 10) for compatibility with synthetic proto fixtures.
+                        for lbl in attr
+                            .string_list_dict_value
+                            .iter()
+                            .flat_map(|e| e.value.iter())
+                            .chain(
+                                attr.label_list_dict_value
+                                    .iter()
+                                    .flat_map(|e| e.value.iter()),
+                            )
+                        {
+                            if lbl.starts_with("//") || lbl.starts_with('@') {
+                                let dep_id = self.get_or_create_node(lbl);
+                                let norm_lbl = self
+                                    .interner
+                                    .resolve(self.nodes[dep_id.0 as usize].label)
+                                    .to_owned();
+                                cfg_edges.push((norm_lbl, String::new()));
+                                if dep_id != id {
+                                    dep_ids.push(dep_id);
                                 }
                             }
                         }
