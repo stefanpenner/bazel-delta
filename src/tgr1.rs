@@ -904,15 +904,15 @@ impl Tgr1Index {
         if &data[0..4] != TGR1_MAGIC {
             bail!("TGR1 bad magic: {:?}", &data[0..4]);
         }
-        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let version = crate::wire::read_u32_le(&data, 4)?;
         if version != TGR1_VERSION {
             bail!("TGR1 unsupported version {version} (expected {TGR1_VERSION})");
         }
-        let feature_flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let feature_flags = crate::wire::read_u32_le(&data, 8)?;
         if (feature_flags & !TGR1_KNOWN_FEATURES) != 0 {
             bail!("TGR1 unknown feature flags: 0x{feature_flags:08x}");
         }
-        let stored_crc = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        let stored_crc = crate::wire::read_u32_le(&data, 12)?;
         let payload = &data[16..];
         let actual_crc = crc32_ieee_two_part(&data[0..12], payload);
         if stored_crc != actual_crc {

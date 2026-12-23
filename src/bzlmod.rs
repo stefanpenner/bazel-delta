@@ -63,11 +63,10 @@ impl BzlmodDigests {
         for k in other_keys {
             global_hasher.update(k.as_bytes());
             global_hasher.update(b"=");
-            let canonical = serde_json::to_vec(&root_obj[k]).unwrap_or_default();
+            let canonical = serde_json::to_vec(&root_obj[k])?;
             global_hasher.update(&canonical);
             global_hasher.update(b"\0");
         }
-        let global_digest = *global_hasher.finalize().as_bytes();
 
         // Collect all chunks per repo name so multiple OS/arch factors or extensions sharing
         // the same apparent `repo_name` NEVER overwrite each other.
@@ -148,9 +147,7 @@ impl BzlmodDigests {
                         global_hasher.update(b"\0");
                         global_hasher.update(ek.as_bytes());
                         global_hasher.update(b"=");
-                        global_hasher.update(
-                            &serde_json::to_vec(&eval_obj[ek]).unwrap_or_default(),
-                        );
+                        global_hasher.update(&serde_json::to_vec(&eval_obj[ek])?);
                         global_hasher.update(b"\0");
                     }
                     let Some(specs_val) = eval_obj.get("generatedRepoSpecs") else {
@@ -162,7 +159,7 @@ impl BzlmodDigests {
                         );
                     };
                     for (repo_name, spec_val) in specs {
-                        let canonical_json = serde_json::to_vec(spec_val).unwrap_or_default();
+                        let canonical_json = serde_json::to_vec(spec_val)?;
                         let mut buf = Vec::with_capacity(
                             16 + ext_id.len() + factors_key.len() + canonical_json.len(),
                         );
@@ -182,7 +179,6 @@ impl BzlmodDigests {
         }
 
         let final_global_digest = *global_hasher.finalize().as_bytes();
-        let _ = global_digest;
 
         let mut repo_digests = FxHashMap::default();
         for (repo_name, mut chunks) in per_repo_chunks {

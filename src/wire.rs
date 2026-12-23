@@ -218,17 +218,40 @@ impl<'a> Cursor<'a> {
         self.pos += n;
         Ok(s)
     }
+}
 
+/// Reads a little-endian `u32` at `offset` from `data` without panicking.
+pub fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("wire u32 offset overflow at {offset}"))?;
+    let bytes: [u8; 4] = data
+        .get(offset..end)
+        .ok_or_else(|| anyhow::anyhow!("wire truncated u32 at offset {offset}"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("wire u32 slice length mismatch at {offset}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+impl<'a> Cursor<'a> {
     pub fn read_u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
     pub fn read_u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let bytes: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{} truncated u32", self.fmt))?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
     pub fn read_u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let bytes: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{} truncated u64", self.fmt))?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
     pub fn read_checked_count(&mut self, section: &str, min_bytes: usize) -> Result<usize> {

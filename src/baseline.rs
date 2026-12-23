@@ -1,6 +1,6 @@
 //! Baseline cache discovery, `ReverseIndex` loader, and atomic `TGR1`/`SKR1` publication.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -277,11 +277,10 @@ pub fn publish_baseline_tgr1(
         "files": index.file_paths().len(),
         "packages": index.packages().len(),
     });
-    {
-        let mut mf = File::create(stage_dir.join("manifest.json"))?;
-        mf.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-        mf.sync_all()?;
-    }
+    crate::fs_atomic::write_atomic_bytes(
+        &stage_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?.as_bytes(),
+    )?;
 
     let final_dir = baselines_dir.join(&manifest_id);
     fs::rename(&stage_dir, &final_dir)?;

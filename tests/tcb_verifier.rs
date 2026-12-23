@@ -1879,3 +1879,214 @@ fn architecture_acyclic_dag_and_transitive_tcb_perimeter_lock() {
         }
     }
 }
+
+/// Strips `#[cfg(test)]` tail, line comments, and quoted string literals from a Rust source file
+/// so static bug-class detectors test only production code (never comments, strings, or tests).
+fn strip_prod_comments_and_strings(src: &str) -> String {
+    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    let mut out = String::with_capacity(prod.len());
+    for line in prod.lines() {
+        let mut chars = line.chars().peekable();
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    in_str = false;
+                    out.push('"');
+                }
+                continue;
+            }
+            if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if c == '"' {
+                in_str = true;
+                out.push('"');
+                continue;
+            }
+            out.push(c);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Permanent hard-`0` bug-class bans across `src/*.rs` production code (with positive + negative
+/// fixtures verifying detector hygiene on clean code, tests, comments, and string literals):
+/// - `0` production `.unwrap()` calls (use `Result` + `?`)
+/// - `0` `unsafe` code
+/// - `0` raw `fs::write` / `File::create` outside `src/fs_atomic.rs` (no torn writes)
+/// - `0` `Command::new("git")` outside `src/git.rs` (`--no-replace-objects` enforced centrally)
+#[test]
+fn production_hard_zero_bug_class_bans_lock() {
+    let scan_violations = |stem: &str, src: &str| -> Vec<String> {
+        let code = strip_prod_comments_and_strings(src);
+        let prod_raw = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut hits = Vec::new();
+        for (i, line) in code.lines().enumerate() {
+            if line.contains(".unwrap()") {
+                hits.push(format!("src/{stem}.rs:{}: forbidden .unwrap()", i + 1));
+            }
+            if line.contains("unsafe ") || line.contains("unsafe{") {
+                hits.push(format!("src/{stem}.rs:{}: forbidden unsafe", i + 1));
+            }
+            if stem != "fs_atomic"
+                && (line.contains("fs::write(") || line.contains("File::create("))
+            {
+                hits.push(format!(
+                    "src/{stem}.rs:{}: raw non-atomic write outside fs_atomic.rs",
+                    i + 1
+                ));
+            }
+        }
+        if stem != "git" {
+            for (i, raw_line) in prod_raw.lines().enumerate() {
+                let before_comment = raw_line.split("//").next().unwrap_or(raw_line);
+                if before_comment.contains("Command::new(\"git\")") {
+                    hits.push(format!(
+                        "src/{stem}.rs:{}: raw Command::new(\"git\") outside git.rs",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        hits
+    };
+
+    // 1. Positive fixtures (detector MUST fire on every banned pattern in production code).
+    assert!(!scan_violations("demo", "fn f() { let _ = Some(1).unwrap(); }\n").is_empty());
+    assert!(!scan_violations("demo", "fn f() { unsafe { } }\n").is_empty());
+    assert!(!scan_violations("demo", "fn f() { let _ = fs::write(\"a\", b\"x\"); }\n").is_empty());
+    assert!(!scan_violations("demo", "fn f() { let _ = File::create(\"a\"); }\n").is_empty());
+    assert!(!scan_violations("demo", "fn f() { let _ = Command::new(\"git\"); }\n").is_empty());
+
+    // 2. Negative fixtures (detector MUST ignore comments, strings, #[cfg(test)], and owners).
+    let clean_fixture = r#"
+// Comment mentioning .unwrap(), unsafe { }, fs::write("a", b), File::create("a"), Command::new("git")
+fn safe() -> &'static str {
+    "literal .unwrap() fs::write( File::create("
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok_in_tests() {
+        let _ = Some(1).unwrap();
+        let _ = std::fs::write("x", b"y");
+    }
+}
+"#;
+    assert!(scan_violations("demo", clean_fixture).is_empty());
+    assert!(scan_violations("fs_atomic", "fn f() { let _ = File::create(\"a\"); }\n").is_empty());
+    assert!(scan_violations("git", "fn f() { let _ = Command::new(\"git\"); }\n").is_empty());
+
+    // 3. Enforce hard `0` across every real production module in `src/*.rs`.
+    let mut all_hits = Vec::new();
+    for entry in fs::read_dir("src").expect("read src/") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let src = fs::read_to_string(&path).unwrap();
+        all_hits.extend(scan_violations(stem, &src));
+    }
+    assert!(
+        all_hits.is_empty(),
+        "Hard-0 production bug-class bans violated:\n{}",
+        all_hits.join("\n")
+    );
+}
+
+/// Deterministic Git spawn-budget & differential parity lock for batched `rev-parse` and
+/// `cat-file --batch-check` object resolution (non-flaky counter + stdin-injection + tag parity).
+#[test]
+fn git_batch_resolution_parity_and_spawn_budget_lock() {
+    use bazel_delta::git::{
+        GitObjectKind, git_spawn_count, probe_git_worktree, reset_git_spawn_count,
+        resolve_git_object, resolve_git_objects_batch,
+    };
+    use bazel_delta::policy::{
+        BaselineMatch, observe_git_revision_state_with_probe, resolve_baseline_match_against,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git");
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "t@e.com"]);
+    git(&["config", "user.name", "T"]);
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "c1"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+    let t1 = git(&["rev-parse", "HEAD^{tree}"]);
+    let b1 = git(&["rev-parse", "HEAD:a.txt"]);
+    git(&["tag", "-a", "v1", "-m", "annotated tag"]);
+
+    // 1. Differential parity: batched resolution matches single-object resolution across commit,
+    //    tree, annotated tag, blob (rejected), nonexistent 40-hex (rejected), and stdin injection.
+    let queries = [
+        Some(c1.as_str()),
+        Some(t1.as_str()),
+        Some("v1"),
+        Some(b1.as_str()),
+        Some("1111111111111111111111111111111111111111"),
+        Some("HEAD\nHEAD^{object}"),
+        Some("--all"),
+    ];
+    let batch = resolve_git_objects_batch(repo, &queries);
+    for (q, b_res) in queries.iter().zip(batch.iter()) {
+        let single = q.and_then(|s| resolve_git_object(repo, s));
+        assert_eq!(b_res, &single, "batch vs single mismatch for {q:?}");
+    }
+    assert_eq!(batch[0].as_ref().unwrap().kind, GitObjectKind::Commit);
+    assert_eq!(batch[1].as_ref().unwrap().kind, GitObjectKind::Tree);
+    assert_eq!(batch[2].as_ref().unwrap().oid, c1);
+    assert_eq!(batch[3], None, "blob must be rejected");
+    assert_eq!(batch[4], None, "nonexistent 40-hex must be rejected");
+    assert_eq!(batch[5], None, "newline stdin injection must be rejected");
+    assert_eq!(batch[6], None, "leading-dash option must be rejected");
+
+    // 2. Deterministic spawn-count budgets (run sequentially on this thread):
+    //    - `probe_git_worktree` + `observe_git_revision_state_with_probe` = 5 spawns total
+    //      (1 rev-parse + 1 cat-file batch + 1 config + 1 ls-files + 1 status).
+    //    - `resolve_baseline_match_against` on exact commit AND exact tree = 0 extra spawns!
+    reset_git_spawn_count();
+    let probe = probe_git_worktree(repo);
+    let spawns_after_probe = git_spawn_count();
+    assert_eq!(spawns_after_probe, 1, "probe_git_worktree must use 1 git spawn");
+
+    let (rev, base_obj, _) =
+        observe_git_revision_state_with_probe(repo, &probe, Some(&c1), None);
+    assert!(rev.workspace_clean && rev.base_matches_checkout);
+    let spawns_after_observe = git_spawn_count();
+    assert_eq!(
+        spawns_after_observe, 5,
+        "probe + observe_git_revision_state_with_probe must use exactly 5 git spawns"
+    );
+
+    let base_obj = base_obj.unwrap();
+    assert_eq!(
+        resolve_baseline_match_against(repo, &c1, &base_obj),
+        BaselineMatch::Exact { eval_base_sha: c1.clone() }
+    );
+    assert_eq!(
+        resolve_baseline_match_against(repo, &t1, &base_obj),
+        BaselineMatch::Exact { eval_base_sha: t1.clone() }
+    );
+    assert_eq!(
+        git_spawn_count(),
+        spawns_after_observe,
+        "exact commit/tree match against VerifiedGitObject must use 0 extra git spawns"
+    );
+}

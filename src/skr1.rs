@@ -467,15 +467,15 @@ impl Skr1Index {
         if &data[0..4] != SKR1_MAGIC {
             bail!("invalid SKR1 magic: {:?}", &data[0..4]);
         }
-        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let version = crate::wire::read_u32_le(&data, 4)?;
         if version != SKR1_VERSION {
             bail!("unsupported SKR1 version {version} (expected {SKR1_VERSION})");
         }
-        let feature_flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let feature_flags = crate::wire::read_u32_le(&data, 8)?;
         if (feature_flags & !ALL_KNOWN_FEAT_BITS) != 0 {
             bail!("SKR1 contains unknown feature_flags bits: {feature_flags:#010x}");
         }
-        let expected_crc = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        let expected_crc = crate::wire::read_u32_le(&data, 12)?;
         let payload = &data[16..];
         let actual_crc = crc32_ieee_two_part(&data[0..12], payload);
         if actual_crc != expected_crc {

@@ -12,8 +12,8 @@ use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
 use bazel_delta::bzlmod::build_external_pushdown_query;
 use bazel_delta::fs_atomic::write_atomic_bytes;
 use bazel_delta::git::{
-    self, canonicalize_file_changes, git_common_dir, git_name_status_with_gitlinks,
-    resolve_git_object,
+    self, VerifiedGitObject, canonicalize_file_changes, git_common_dir,
+    git_name_status_with_gitlinks, resolve_git_objects_batch,
 };
 use bazel_delta::glob::matches_glob;
 use bazel_delta::graph::{NodeId, TargetKind};
@@ -21,7 +21,7 @@ use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
 use bazel_delta::policy::{
     BaselineMatch, SnapshotAdmission, admit_base_snapshot, capture_clean_attribution,
-    discover_global_seeds, observe_git_revision_state, resolve_baseline_match,
+    discover_global_seeds, observe_git_revision_state, resolve_baseline_match_against,
     resolve_expected_index_flags, snapshot_flags_fingerprint_for_workspace,
     verify_clean_attribution_stable,
 };
@@ -163,17 +163,24 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
     let mut extra_full_globs = args.full_if.clone();
     extra_full_globs.extend(ws_seeds.posix_paths);
 
-    // Resolve and freeze Git endpoints ONCE at command entry (P1-11/12/13):
+    // Resolve and freeze Git endpoints ONCE at command entry in ONE batched `cat-file` spawn:
     // rejects empty, option-shaped, or unresolvable refs before any engine invokes `git diff`.
-    let frozen_base = resolve_git_object(&args.workspace_path, &resolved.base)
-        .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git base revision `{}`", resolved.base))?
-        .oid;
+    if let Some(h) = resolved.head.as_deref()
+        && h.trim().is_empty()
+    {
+        anyhow::bail!("explicit --head revision must not be empty");
+    }
+    let mut batch_objs = resolve_git_objects_batch(
+        &args.workspace_path,
+        &[Some(resolved.base.as_str()), resolved.head.as_deref()],
+    );
+    let head_obj = batch_objs.pop().flatten();
+    let base_obj = batch_objs.pop().flatten().ok_or_else(|| {
+        anyhow::anyhow!("failed to resolve verified Git base revision `{}`", resolved.base)
+    })?;
     let frozen_head: Option<String> = match resolved.head.as_deref() {
-        Some(h) if h.trim().is_empty() => {
-            anyhow::bail!("explicit --head revision must not be empty");
-        }
         Some(h) => Some(
-            resolve_git_object(&args.workspace_path, h)
+            head_obj
                 .ok_or_else(|| anyhow::anyhow!("failed to resolve verified Git head revision `{h}`"))?
                 .oid,
         ),
@@ -182,7 +189,7 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
 
     let out = if let Some(fast) = try_tgr1_fast_path(
         &args.workspace_path,
-        &frozen_base,
+        &base_obj,
         frozen_head.as_deref(),
         args.git_mq,
         explicit_write_head_snapshot,
@@ -203,7 +210,7 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
         diff_via_bazel(
             &args.workspace_path,
             &args.bazel_path,
-            &frozen_base,
+            &base_obj.oid,
             frozen_head.as_deref(),
             resolved.base_snapshot,
             resolved.write_head_snapshot,
@@ -228,7 +235,7 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn try_tgr1_fast_path(
     workspace_path: &Path,
-    frozen_base: &str,
+    base_obj: &VerifiedGitObject,
     frozen_head: Option<&str>,
     git_mq: bool,
     explicit_write_head_snapshot: bool,
@@ -244,6 +251,7 @@ fn try_tgr1_fast_path(
     flags_hash: Option<String>,
     t0: Instant,
 ) -> Option<DiffOutput> {
+    let frozen_base = base_obj.oid.as_str();
     // Zero-Bazel TGR1 fast path (explicit `--skr1` or auto-discovered `.git/mq/{cache,analysis-cache}`).
     // Legacy `.skr1` files auto-convert into `Tgr1Index` inside `ReverseIndex::read_from_path`.
     let auto_skr1_candidates: Vec<PathBuf> = if let Some(p) = skr1 {
@@ -272,8 +280,14 @@ fn try_tgr1_fast_path(
         && let Ok((pr_changes, gitlink_paths)) =
             git_name_status_with_gitlinks(workspace_path, frozen_base, frozen_head)
         && let Ok(canon_pr) = canonicalize_file_changes(&pr_changes)
-        && let Ok(lock_change) =
+        && let Ok(lock_change) = if canon_pr
+            .iter()
+            .any(|c| c.path.as_str() == "MODULE.bazel.lock")
+        {
             git::diff_bzlmod_lockfile_strict(workspace_path, frozen_base, frozen_head)
+        } else {
+            Ok(LockChange::Unchanged)
+        }
     {
         let mut full_triggers = Vec::new();
         for ch in &canon_pr {
@@ -323,7 +337,7 @@ fn try_tgr1_fast_path(
             }
             let tgr1_idx = &rev_idx.index;
             let (eval_base_sha, drift_vec) =
-                match resolve_baseline_match(workspace_path, tgr1_idx.baseline_sha(), frozen_base)
+                match resolve_baseline_match_against(workspace_path, tgr1_idx.baseline_sha(), base_obj)
                 {
                     BaselineMatch::Exact { eval_base_sha } => (eval_base_sha, Some(Vec::new())),
                     BaselineMatch::Stale {
@@ -532,8 +546,14 @@ fn diff_via_bazel(
         .iter()
         .map(|c| c.path.as_str().to_string())
         .collect();
-    let lock_change =
-        git::diff_bzlmod_lockfile_strict(&workspace_path, &frozen_base, frozen_head.as_deref())?;
+    let lock_change = if canon_changes
+        .iter()
+        .any(|c| c.path.as_str() == "MODULE.bazel.lock")
+    {
+        git::diff_bzlmod_lockfile_strict(&workspace_path, &frozen_base, frozen_head.as_deref())?
+    } else {
+        LockChange::Unchanged
+    };
     let (changed_repos, lock_global_changed) = match lock_change {
         LockChange::Unchanged => (Vec::new(), false),
         LockChange::ChangedExact(repos) => (repos, false),

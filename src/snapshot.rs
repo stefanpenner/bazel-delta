@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 
 use rustc_hash::FxHashSet;
@@ -123,14 +123,10 @@ impl Snapshot {
         }
     }
 
-    /// Writes the snapshot to `path` in either zstd-compressed `BDLT` binary or `bazel-diff` JSON format.
+    /// Writes the snapshot atomically to `path` in either zstd-compressed `BDLT` binary or
+    /// `bazel-diff` JSON format (delegates to `write_to_path_atomic` so torn writes are impossible).
     pub fn write_to_path(&self, path: &Path, format: SnapshotFormat) -> io::Result<()> {
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(256 * 1024, file);
-        match format {
-            SnapshotFormat::Binary => self.write_binary(writer),
-            SnapshotFormat::Json => self.write_json(writer),
-        }
+        self.write_to_path_atomic(path, format)
     }
 
     /// Atomically writes the snapshot to `path` via a sibling temp file + `rename`.

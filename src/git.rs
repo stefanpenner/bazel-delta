@@ -1,17 +1,35 @@
 //! Git helpers for PR-aware changed-file and `MODULE.bazel.lock` diffing.
 
+use std::cell::Cell;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
 use crate::bzlmod::BzlmodDigests;
 use crate::tcb::{self, CanonicalChange, CanonicalPath, ChangeKind, LockChange};
 
+thread_local! {
+    static GIT_SPAWN_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Deterministic thread-local counter of `git` subprocesses prepared via `git_cmd`
+/// (immune to parallel test threads; used for non-flaky spawn-budget locks).
+pub fn git_spawn_count() -> u64 {
+    GIT_SPAWN_COUNT.with(Cell::get)
+}
+
+/// Resets the deterministic thread-local `git` subprocess counter (intended for tests/benchmarks).
+pub fn reset_git_spawn_count() {
+    GIT_SPAWN_COUNT.with(|c| c.set(0));
+}
+
 /// Creates a `git` command anchored at `workspace` with replacement objects disabled
 /// (`--no-replace-objects`) so local `refs/replace/*` can never spoof immutable OIDs.
 fn git_cmd(workspace: &Path) -> Command {
+    GIT_SPAWN_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let mut cmd = Command::new("git");
     cmd.current_dir(workspace).arg("--no-replace-objects");
     cmd
@@ -23,8 +41,12 @@ fn validate_git_rev_arg(rev: &str, label: &str) -> Result<()> {
     if trimmed.is_empty() {
         bail!("git {label} revision must not be empty");
     }
-    if trimmed.starts_with('-') {
-        bail!("git {label} revision `{trimmed}` must not start with `-`");
+    if trimmed.starts_with('-')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        bail!("git {label} revision `{trimmed}` is invalid");
     }
     Ok(())
 }
@@ -363,29 +385,78 @@ pub enum WorkspaceGitState {
     Unavailable(String),
 }
 
-/// Detects whether `workspace` is inside a Git worktree, genuinely outside Git, or in a broken/bare
-/// Git state.
-pub fn detect_git_workspace(workspace: &Path) -> WorkspaceGitState {
+/// Result of a single batched `git rev-parse --is-inside-work-tree --show-toplevel --show-prefix`
+/// probe (replaces 3–4 separate Git subprocess spawns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeProbe {
+    InsideWorkTree {
+        toplevel: PathBuf,
+        scope: WorkspaceScope,
+    },
+    NotGit,
+    Unavailable(String),
+}
+
+/// Probes Git worktree membership, repository top-level, and exact workspace prefix in ONE spawn.
+pub fn probe_git_worktree(workspace: &Path) -> WorktreeProbe {
     let out = match git_cmd(workspace)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--show-prefix",
+        ])
         .output()
     {
         Ok(o) => o,
-        Err(e) => return WorkspaceGitState::Unavailable(format!("failed to invoke git: {e}")),
+        Err(e) => return WorktreeProbe::Unavailable(format!("failed to invoke git: {e}")),
     };
-    if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        return if s.trim() == "true" {
-            WorkspaceGitState::InsideWorkTree
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return if stderr.contains("not a git repository") {
+            WorktreeProbe::NotGit
         } else {
-            WorkspaceGitState::Unavailable("workspace is not inside a Git work tree (e.g. bare repo)".into())
+            WorktreeProbe::Unavailable(stderr.trim().to_string())
         };
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("not a git repository") {
-        WorkspaceGitState::NotGit
+    let Ok(raw) = String::from_utf8(out.stdout) else {
+        return WorktreeProbe::Unavailable("non-UTF8 output from git rev-parse".into());
+    };
+    let mut parts = raw.split('\n');
+    fn strip_cr(s: &str) -> &str {
+        s.strip_suffix('\r').unwrap_or(s)
+    }
+    let inside = parts.next().map(strip_cr).unwrap_or("");
+    if inside != "true" {
+        return WorktreeProbe::Unavailable(
+            "workspace is not inside a Git work tree (e.g. bare repo)".into(),
+        );
+    }
+    let toplevel_str = parts.next().map(strip_cr).unwrap_or("");
+    if toplevel_str.is_empty() {
+        return WorktreeProbe::Unavailable("empty --show-toplevel from git rev-parse".into());
+    }
+    // Preserve leading/trailing spaces & POSIX backslashes in `--show-prefix`; strip only trailing `/`.
+    let raw_prefix = parts.next().map(strip_cr).unwrap_or("");
+    let prefix = raw_prefix.strip_suffix('/').unwrap_or(raw_prefix);
+    let scope = if prefix.is_empty() {
+        WorkspaceScope::Root
     } else {
-        WorkspaceGitState::Unavailable(stderr.trim().to_string())
+        WorkspaceScope::Nested(prefix.to_string())
+    };
+    WorktreeProbe::InsideWorkTree {
+        toplevel: PathBuf::from(toplevel_str),
+        scope,
+    }
+}
+
+/// Detects whether `workspace` is inside a Git worktree, genuinely outside Git, or in a broken/bare
+/// Git state.
+pub fn detect_git_workspace(workspace: &Path) -> WorkspaceGitState {
+    match probe_git_worktree(workspace) {
+        WorktreeProbe::InsideWorkTree { .. } => WorkspaceGitState::InsideWorkTree,
+        WorktreeProbe::NotGit => WorkspaceGitState::NotGit,
+        WorktreeProbe::Unavailable(reason) => WorkspaceGitState::Unavailable(reason),
     }
 }
 
@@ -424,121 +495,185 @@ pub fn is_canonical_hex_oid(s: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn git_rev_parse_peeled(workspace: &Path, spec: &str) -> Option<String> {
-    if spec.is_empty() || spec.starts_with('-') {
-        return None;
+fn cat_file_batch_check(workspace: &Path, queries: &[String]) -> Option<Vec<Option<(String, String)>>> {
+    if queries.is_empty() {
+        return Some(Vec::new());
     }
-    let out = git_cmd(workspace)
-        .args(["rev-parse", "--verify", "--end-of-options", spec])
-        .output()
+    let mut child = git_cmd(workspace)
+        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        let mut buf = String::with_capacity(queries.len() * 48);
+        for q in queries {
+            buf.push_str(q);
+            buf.push('\n');
+        }
+        stdin.write_all(buf.as_bytes()).ok()?;
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    is_canonical_hex_oid(&s).then_some(s)
+    let stdout = String::from_utf8(out.stdout).ok()?;
+    let mut results = Vec::with_capacity(queries.len());
+    for line in stdout.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+            results.push(None);
+            continue;
+        }
+        if let Some((oid, ty)) = line.split_once(' ')
+            && is_canonical_hex_oid(oid)
+            && matches!(ty, "commit" | "tree" | "tag" | "blob")
+        {
+            results.push(Some((oid.to_string(), ty.to_string())));
+        } else {
+            results.push(None);
+        }
+    }
+    (results.len() == queries.len()).then_some(results)
 }
 
-fn git_object_type(workspace: &Path, oid: &str) -> Option<String> {
-    if !is_canonical_hex_oid(oid) {
-        return None;
+fn is_safe_rev_token(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains('\n')
+        && !rev.contains('\r')
+        && !rev.contains('\0')
+        && !rev.chars().any(char::is_whitespace)
+}
+
+/// Resolves a slice of user-supplied Git refs/OIDs in ONE `git cat-file --batch-check` spawn
+/// (peeling annotated tags only if encountered). Proves object existence and exact full OIDs.
+pub fn resolve_git_objects_batch(
+    workspace: &Path,
+    revs: &[Option<&str>],
+) -> Vec<Option<VerifiedGitObject>> {
+    let mut out = vec![None; revs.len()];
+    let mut valid_indices: Vec<usize> = Vec::new();
+    let mut queries: Vec<String> = Vec::new();
+    for (i, r) in revs.iter().enumerate() {
+        if let Some(raw) = r {
+            let trimmed = raw.trim();
+            if is_safe_rev_token(trimmed) {
+                valid_indices.push(i);
+                queries.push(format!("{trimmed}^{{object}}"));
+                queries.push(format!("{trimmed}^{{tree}}"));
+            }
+        }
     }
-    let out = git_cmd(workspace)
-        .args(["cat-file", "-t", oid])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    if queries.is_empty() {
+        return out;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let Some(batch) = cat_file_batch_check(workspace, &queries) else {
+        return out;
+    };
+    let mut tag_peels: Vec<(usize, String, String)> = Vec::new();
+    for (k, &orig_idx) in valid_indices.iter().enumerate() {
+        let obj = &batch[2 * k];
+        let tree = &batch[2 * k + 1];
+        match (obj, tree) {
+            (Some((oid, ty)), Some((tree_oid, tree_ty)))
+                if ty == "commit" && tree_ty == "tree" =>
+            {
+                out[orig_idx] = Some(VerifiedGitObject {
+                    oid: oid.clone(),
+                    kind: GitObjectKind::Commit,
+                    tree_oid: tree_oid.clone(),
+                });
+            }
+            (Some((oid, ty)), Some((tree_oid, tree_ty)))
+                if ty == "tree" && tree_ty == "tree" && oid == tree_oid =>
+            {
+                out[orig_idx] = Some(VerifiedGitObject {
+                    oid: oid.clone(),
+                    kind: GitObjectKind::Tree,
+                    tree_oid: tree_oid.clone(),
+                });
+            }
+            (Some((tag_oid, ty)), Some((tree_oid, tree_ty)))
+                if ty == "tag" && tree_ty == "tree" =>
+            {
+                tag_peels.push((orig_idx, tag_oid.clone(), tree_oid.clone()));
+            }
+            _ => {}
+        }
+    }
+    if !tag_peels.is_empty() {
+        let peel_queries: Vec<String> = tag_peels
+            .iter()
+            .map(|(_, tag_oid, _)| format!("{tag_oid}^{{commit}}"))
+            .collect();
+        if let Some(peeled) = cat_file_batch_check(workspace, &peel_queries) {
+            for ((orig_idx, _, tree_oid), res) in tag_peels.into_iter().zip(peeled.into_iter()) {
+                match res {
+                    Some((commit_oid, ty)) if ty == "commit" => {
+                        out[orig_idx] = Some(VerifiedGitObject {
+                            oid: commit_oid,
+                            kind: GitObjectKind::Commit,
+                            tree_oid,
+                        });
+                    }
+                    _ => {
+                        out[orig_idx] = Some(VerifiedGitObject {
+                            oid: tree_oid.clone(),
+                            kind: GitObjectKind::Tree,
+                            tree_oid,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resolves any user-supplied Git ref/OID (`HEAD`, branch, tag, commit SHA, or tree SHA) to a
-/// **verified existing** commit or tree object in the local Git ODB.
-/// Rejects nonexistent 40-hex OIDs (which bare `git rev-parse --verify` accepts!).
+/// **verified existing** commit or tree object in the local Git ODB (1 batched spawn).
 pub fn resolve_git_object(workspace: &Path, rev: &str) -> Option<VerifiedGitObject> {
-    let rev = rev.trim();
-    if rev.is_empty() || rev.starts_with('-') {
-        return None;
-    }
-    let raw_oid = git_rev_parse_peeled(workspace, &format!("{rev}^{{object}}"))?;
-    match git_object_type(workspace, &raw_oid)?.as_str() {
-        "commit" => {
-            let tree_oid = git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{tree}}"))?;
-            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
-                return None;
-            }
-            Some(VerifiedGitObject {
-                oid: raw_oid,
-                kind: GitObjectKind::Commit,
-                tree_oid,
-            })
-        }
-        "tree" => Some(VerifiedGitObject {
-            oid: raw_oid.clone(),
-            kind: GitObjectKind::Tree,
-            tree_oid: raw_oid,
-        }),
-        "tag" => {
-            if let Some(commit_oid) =
-                git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{commit}}"))
-                && git_object_type(workspace, &commit_oid).as_deref() == Some("commit")
-            {
-                let tree_oid =
-                    git_rev_parse_peeled(workspace, &format!("{commit_oid}^{{tree}}"))?;
-                if git_object_type(workspace, &tree_oid).as_deref() == Some("tree") {
-                    return Some(VerifiedGitObject {
-                        oid: commit_oid,
-                        kind: GitObjectKind::Commit,
-                        tree_oid,
-                    });
-                }
-            }
-            let tree_oid = git_rev_parse_peeled(workspace, &format!("{raw_oid}^{{tree}}"))?;
-            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
-                return None;
-            }
-            Some(VerifiedGitObject {
-                oid: tree_oid.clone(),
-                kind: GitObjectKind::Tree,
-                tree_oid,
-            })
-        }
-        _ => None,
-    }
+    resolve_git_objects_batch(workspace, &[Some(rev)])
+        .into_iter()
+        .next()
+        .flatten()
 }
 
-/// Resolves a **stored** artifact identity (`TGR1` `baseline_sha` or `BDLT` `provenance.base_sha`).
-/// Strictly requires a canonical immutable full hex OID matching the repository's object format
-/// byte-for-byte (rejecting symbolic names like `"HEAD"`, `"main"`, 40-char abbreviations inside
-/// SHA-256 repositories, or missing objects), and proves existence.
+/// Resolves a **stored** artifact identity (`TGR1` `baseline_sha` or `BDLT` `provenance.base_sha`)
+/// in ONE `git cat-file --batch-check` spawn. Strictly requires a canonical immutable full hex OID
+/// matching the repository's object format byte-for-byte (rejecting symbolic names like `"HEAD"`,
+/// `"main"`, 40-char abbreviations inside SHA-256 repositories, tags, blobs, or missing objects).
 pub fn resolve_stored_git_object(workspace: &Path, stored_oid: &str) -> Option<VerifiedGitObject> {
     if !is_canonical_hex_oid(stored_oid) {
         return None;
     }
-    // Verify exact full-OID equality against the repository's object format (rejects 40-char
-    // abbreviations inside 64-char SHA-256 repositories!).
-    let resolved_full = git_rev_parse_peeled(workspace, &format!("{stored_oid}^{{object}}"))?;
-    if resolved_full != stored_oid {
-        return None;
-    }
-    match git_object_type(workspace, stored_oid)?.as_str() {
-        "commit" => {
-            let tree_oid = git_rev_parse_peeled(workspace, &format!("{stored_oid}^{{tree}}"))?;
-            if git_object_type(workspace, &tree_oid).as_deref() != Some("tree") {
-                return None;
-            }
+    let queries = vec![
+        format!("{stored_oid}^{{object}}"),
+        format!("{stored_oid}^{{tree}}"),
+    ];
+    let batch = cat_file_batch_check(workspace, &queries)?;
+    match (&batch[0], &batch[1]) {
+        (Some((oid, ty)), Some((tree_oid, tree_ty)))
+            if oid == stored_oid && ty == "commit" && tree_ty == "tree" =>
+        {
             Some(VerifiedGitObject {
                 oid: stored_oid.to_string(),
                 kind: GitObjectKind::Commit,
-                tree_oid,
+                tree_oid: tree_oid.clone(),
             })
         }
-        "tree" => Some(VerifiedGitObject {
-            oid: stored_oid.to_string(),
-            kind: GitObjectKind::Tree,
-            tree_oid: stored_oid.to_string(),
-        }),
+        (Some((oid, ty)), Some((tree_oid, tree_ty)))
+            if oid == stored_oid && ty == "tree" && tree_ty == "tree" && tree_oid == stored_oid =>
+        {
+            Some(VerifiedGitObject {
+                oid: stored_oid.to_string(),
+                kind: GitObjectKind::Tree,
+                tree_oid: stored_oid.to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -556,37 +691,10 @@ pub fn git_tree_sha(workspace: &Path, rev: &str) -> Option<String> {
 /// Returns the structured Git-relative workspace root scope without trimming spaces or rewriting
 /// literal POSIX backslashes, distinguishing `Root`, `Nested`, `NotGit`, and `Invalid`.
 pub fn git_workspace_scope(workspace: &Path) -> WorkspaceScope {
-    match detect_git_workspace(workspace) {
-        WorkspaceGitState::NotGit => return WorkspaceScope::NotGit,
-        WorkspaceGitState::Unavailable(reason) => return WorkspaceScope::Invalid(reason),
-        WorkspaceGitState::InsideWorkTree => {}
-    }
-    let out = match git_cmd(workspace)
-        .args(["rev-parse", "--show-prefix"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return WorkspaceScope::Invalid(format!("failed to run git --show-prefix: {e}")),
-    };
-    if !out.status.success() {
-        return WorkspaceScope::Invalid(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        );
-    }
-    let Ok(raw) = String::from_utf8(out.stdout) else {
-        return WorkspaceScope::Invalid("non-UTF8 workspace prefix".into());
-    };
-    // Strip ONLY Git's trailing newline (`\r\n` or `\n`) and trailing directory slash `/` —
-    // never trim leading/trailing spaces or collapse POSIX backslashes!
-    let no_nl = raw
-        .strip_suffix("\r\n")
-        .or_else(|| raw.strip_suffix('\n'))
-        .unwrap_or(&raw);
-    let prefix = no_nl.strip_suffix('/').unwrap_or(no_nl);
-    if prefix.is_empty() {
-        WorkspaceScope::Root
-    } else {
-        WorkspaceScope::Nested(prefix.to_string())
+    match probe_git_worktree(workspace) {
+        WorktreeProbe::InsideWorkTree { scope, .. } => scope,
+        WorktreeProbe::NotGit => WorkspaceScope::NotGit,
+        WorktreeProbe::Unavailable(reason) => WorkspaceScope::Invalid(reason),
     }
 }
 
@@ -617,43 +725,21 @@ pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p } else { workspace.join(p) })
 }
 
-fn git_toplevel(workspace: &Path) -> Option<PathBuf> {
-    let out = git_cmd(workspace)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8(out.stdout).ok()?;
-    let no_nl = raw
-        .strip_suffix("\r\n")
-        .or_else(|| raw.strip_suffix('\n'))
-        .unwrap_or(&raw);
-    (!no_nl.is_empty()).then(|| PathBuf::from(no_nl))
-}
-
-/// Returns true iff `workspace` is inside a complete, non-sparse, clean Git worktree with zero
-/// skip-worktree or assume-unchanged index entries, zero dirty/untracked submodules, and zero
-/// untracked files (ignoring only Bazel's exact root convenience symlinks `bazel-bin`, `bazel-out`,
-/// `bazel-testlogs`, and `bazel-<ws_dirname>`).
-/// Note: `.gitignore`d files are not checked by Git status — authoritative shared baselines should
-/// be built from an isolated clean checkout (see `spec/AXIOMS.md` `AX-GIT-10`).
-pub fn git_workspace_is_clean(workspace: &Path) -> bool {
-    if detect_git_workspace(workspace) != WorkspaceGitState::InsideWorkTree {
-        return false;
-    }
-    let Some(toplevel) = git_toplevel(workspace) else {
-        return false;
-    };
-    let ws_prefix = match git_workspace_scope(workspace) {
-        WorkspaceScope::Root => String::new(),
-        WorkspaceScope::Nested(p) => p,
+/// Checks working-tree cleanliness using an already-probed `(toplevel, scope)` (3 Git spawns:
+/// sparse config + repo-wide `ls-files -v -z` + `status --porcelain=v1 -z`).
+pub fn git_workspace_is_clean_with_probe(
+    workspace: &Path,
+    toplevel: &Path,
+    scope: &WorkspaceScope,
+) -> bool {
+    let ws_prefix = match scope {
+        WorkspaceScope::Root => "",
+        WorkspaceScope::Nested(p) => p.as_str(),
         WorkspaceScope::NotGit | WorkspaceScope::Invalid(_) => return false,
     };
 
     // 1. Reject sparse checkouts (`core.sparseCheckout=true`), which omit tracked packages cleanly.
-    if let Ok(sparse_out) = git_cmd(&toplevel)
+    if let Ok(sparse_out) = git_cmd(toplevel)
         .args(["config", "--bool", "core.sparseCheckout"])
         .output()
         && sparse_out.status.success()
@@ -665,7 +751,7 @@ pub fn git_workspace_is_clean(workspace: &Path) -> bool {
     // 2. Scan the ENTIRE repository index with NUL-delimited `git ls-files -v -z`:
     //    only ordinary uppercase `H ` records are clean; reject skip-worktree (`S`/`s`),
     //    assume-unchanged (any lowercase flag `h`/`s`/`r`/`c`/`k`/`m`), and any unexpected tag!
-    let Ok(ls_out) = git_cmd(&toplevel).args(["ls-files", "-v", "-z"]).output() else {
+    let Ok(ls_out) = git_cmd(toplevel).args(["ls-files", "-v", "-z"]).output() else {
         return false;
     };
     if !ls_out.status.success() {
@@ -681,7 +767,7 @@ pub fn git_workspace_is_clean(workspace: &Path) -> bool {
     }
 
     // 3. Check working tree + untracked + submodules with NUL-delimited porcelain output.
-    let Ok(out) = git_cmd(&toplevel)
+    let Ok(out) = git_cmd(toplevel)
         .args([
             "-c",
             "core.quotePath=false",
@@ -740,4 +826,19 @@ pub fn git_workspace_is_clean(workspace: &Path) -> bool {
         }
     }
     true
+}
+
+/// Returns true iff `workspace` is inside a complete, non-sparse, clean Git worktree with zero
+/// skip-worktree or assume-unchanged index entries, zero dirty/untracked submodules, and zero
+/// untracked files (ignoring only Bazel's exact root convenience symlinks `bazel-bin`, `bazel-out`,
+/// `bazel-testlogs`, and `bazel-<ws_dirname>`).
+/// Note: `.gitignore`d files are not checked by Git status — authoritative shared baselines should
+/// be built from an isolated clean checkout (see `spec/AXIOMS.md` `AX-GIT-10`).
+pub fn git_workspace_is_clean(workspace: &Path) -> bool {
+    match probe_git_worktree(workspace) {
+        WorktreeProbe::InsideWorkTree { toplevel, scope } => {
+            git_workspace_is_clean_with_probe(workspace, &toplevel, &scope)
+        }
+        WorktreeProbe::NotGit | WorktreeProbe::Unavailable(_) => false,
+    }
 }

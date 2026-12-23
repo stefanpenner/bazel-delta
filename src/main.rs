@@ -604,7 +604,7 @@ fn run_get_impacted_targets(args: GetImpactedTargetsArgs) -> Result<()> {
     };
 
     if let Some(out_path) = output {
-        std::fs::write(&out_path, format!("{rendered}\n"))?;
+        bazel_delta::fs_atomic::write_atomic_bytes(&out_path, format!("{rendered}\n").as_bytes())?;
     } else if !rendered.is_empty() {
         println!("{rendered}");
     }

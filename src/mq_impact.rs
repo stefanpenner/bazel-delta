@@ -14,9 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::bazel::{BazelQueryOptions, query_build_graph};
 use crate::graph::{BuildGraph, NodeId, TargetKind};
 use crate::label::parse_label;
-use crate::policy::{
-    discover_global_seeds, extract_explicit_universe_suites, observe_git_revision_state,
-};
+use crate::policy::{discover_global_seeds, extract_explicit_universe_suites};
 use crate::tcb::{
     self, CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, MqTargetMeta,
     Skr1RawOutcome, classify_mq_item, precheck_mq_path, validate_mq_item_paths,
@@ -138,9 +136,10 @@ pub fn run_mq_impact(
     // 1. Git state is not broken/unborn/bare (`Unavailable` -> fail closed!)
     // 2. Checked-out `HEAD` aligns with `req.base_sha` (`AX-GIT-07`)
     // 3. Working tree is clean and non-sparse (P0-07: live graph matches `base_sha`).
-    match crate::policy::detect_git_workspace(workspace) {
-        crate::policy::WorkspaceGitState::NotGit => {}
-        crate::policy::WorkspaceGitState::Unavailable(reason) => {
+    let probe = crate::policy::probe_git_worktree(workspace);
+    match &probe {
+        crate::policy::WorktreeProbe::NotGit => {}
+        crate::policy::WorktreeProbe::Unavailable(reason) => {
             for change in needs_graph {
                 results.insert(
                     change.id.clone(),
@@ -155,9 +154,10 @@ pub fn run_mq_impact(
                 results,
             });
         }
-        crate::policy::WorkspaceGitState::InsideWorkTree => {
-            let rev = observe_git_revision_state(
+        crate::policy::WorktreeProbe::InsideWorkTree { .. } => {
+            let (rev, _, _) = crate::policy::observe_git_revision_state_with_probe(
                 workspace,
+                &probe,
                 (!req.base_sha.is_empty()).then_some(req.base_sha.as_str()),
                 None,
             );
@@ -578,13 +578,19 @@ pub fn evaluate_mq_batch_tgr1(
 
     // AX-GIT-07 & P0-06/P0-07: Distinguish genuine non-Git directories from broken/unborn Git
     // repos; inside a Git worktree require verified HEAD alignment AND clean non-sparse tree
-    // BEFORE reading workspace seeds or `workspace.join(norm).exists()`.
-    let (eval_base_sha, canon_drift) = match crate::policy::detect_git_workspace(workspace) {
-        crate::policy::WorkspaceGitState::Unavailable(reason) => {
+    // BEFORE reading workspace seeds or `workspace.join(norm).exists()` (reusing one probe!).
+    let probe = crate::policy::probe_git_worktree(workspace);
+    let (eval_base_sha, canon_drift) = match &probe {
+        crate::policy::WorktreeProbe::Unavailable(reason) => {
             bail!("Git workspace unavailable for TGR1 mq-impact: {reason}");
         }
-        crate::policy::WorkspaceGitState::InsideWorkTree => {
-            let rev = observe_git_revision_state(workspace, Some(base_sha), None);
+        crate::policy::WorktreeProbe::InsideWorkTree { .. } => {
+            let (rev, base_obj, _) = crate::policy::observe_git_revision_state_with_probe(
+                workspace,
+                &probe,
+                Some(base_sha),
+                None,
+            );
             let Some(head_sha) = rev.checkout_head_sha.as_deref() else {
                 bail!("workspace HEAD could not be resolved (unborn or corrupt Git HEAD)");
             };
@@ -597,12 +603,10 @@ pub fn evaluate_mq_batch_tgr1(
             if !rev.workspace_clean {
                 bail!("workspace is dirty, sparse, or has skip-worktree/assume-unchanged entries");
             }
-            // Use the ALREADY-VERIFIED frozen base OID observed above (P1-13: no second ref resolution!).
-            let frozen_base = rev
-                .base_sha
-                .as_deref()
+            // Use the ALREADY-VERIFIED frozen base object observed above (0 extra spawns on exact hit!).
+            let base_obj = base_obj
                 .ok_or_else(|| anyhow::anyhow!("requested base_sha `{base_sha}` could not be resolved"))?;
-            match crate::policy::resolve_baseline_match(workspace, idx.baseline_sha(), frozen_base)
+            match crate::policy::resolve_baseline_match_against(workspace, idx.baseline_sha(), &base_obj)
             {
                 crate::policy::BaselineMatch::Exact { eval_base_sha } => {
                     (eval_base_sha, Vec::new())
@@ -634,7 +638,7 @@ pub fn evaluate_mq_batch_tgr1(
                 }
             }
         }
-        crate::policy::WorkspaceGitState::NotGit => {
+        crate::policy::WorktreeProbe::NotGit => {
             if idx.baseline_sha() != base_sha {
                 bail!(
                     "stale TGR1 ({} != {base_sha}) cannot compute Git drift outside a Git repository",

@@ -243,9 +243,11 @@ pub struct GitRevisionState {
 }
 
 pub use crate::git::{
-    GitObjectKind, VerifiedGitObject, WorkspaceGitState, WorkspaceScope, detect_git_workspace,
-    git_common_dir, git_rev_parse, git_tree_sha, git_workspace_is_clean, git_workspace_prefix,
-    git_workspace_scope, is_canonical_hex_oid, resolve_git_object, resolve_stored_git_object,
+    GitObjectKind, VerifiedGitObject, WorkspaceGitState, WorkspaceScope, WorktreeProbe,
+    detect_git_workspace, git_common_dir, git_rev_parse, git_spawn_count, git_tree_sha,
+    git_workspace_is_clean, git_workspace_is_clean_with_probe, git_workspace_prefix,
+    git_workspace_scope, is_canonical_hex_oid, probe_git_worktree, reset_git_spawn_count,
+    resolve_git_object, resolve_git_objects_batch, resolve_stored_git_object,
 };
 
 /// Result of matching a stored baseline/snapshot OID against a requested target revision.
@@ -257,6 +259,69 @@ pub enum BaselineMatch {
     Stale { stored_oid: String, target_oid: String },
     /// Stored or target identity is non-canonical, missing, or incompatible — must fail closed.
     Unavailable(String),
+}
+
+/// Matches a stored artifact OID against an ALREADY-VERIFIED target Git object.
+/// Zero extra Git spawns on exact commit or exact tree hit (because `target` already proves the
+/// OID's canonical format, existence in Git ODB, and object type); 1 batched `cat-file` spawn
+/// only on stale or invalid stored OIDs.
+pub fn resolve_baseline_match_against(
+    workspace: &Path,
+    stored_oid: &str,
+    target: &VerifiedGitObject,
+) -> BaselineMatch {
+    if !is_canonical_hex_oid(stored_oid) {
+        return BaselineMatch::Unavailable(format!(
+            "stored baseline OID `{stored_oid}` is non-canonical or absent from Git ODB"
+        ));
+    }
+    // Fast exact match against already-verified `target` (0 extra Git spawns!):
+    // - `target.kind == Commit` proves `target.oid` exists as a Commit AND `target.tree_oid` exists as a Tree.
+    // - `target.kind == Tree` proves `target.oid == target.tree_oid` exists as a Tree.
+    if stored_oid == target.tree_oid {
+        return BaselineMatch::Exact {
+            eval_base_sha: target.tree_oid.clone(),
+        };
+    }
+    if target.kind == GitObjectKind::Commit && stored_oid == target.oid {
+        return BaselineMatch::Exact {
+            eval_base_sha: target.oid.clone(),
+        };
+    }
+    let Some(stored) = resolve_stored_git_object(workspace, stored_oid) else {
+        return BaselineMatch::Unavailable(format!(
+            "stored baseline OID `{stored_oid}` is non-canonical or absent from Git ODB"
+        ));
+    };
+    match (stored.kind, target.kind) {
+        (GitObjectKind::Tree, _) => {
+            if stored.oid == target.tree_oid {
+                BaselineMatch::Exact {
+                    eval_base_sha: stored.oid,
+                }
+            } else {
+                BaselineMatch::Stale {
+                    stored_oid: stored.oid,
+                    target_oid: target.tree_oid.clone(),
+                }
+            }
+        }
+        (GitObjectKind::Commit, GitObjectKind::Commit) => {
+            if stored.oid == target.oid {
+                BaselineMatch::Exact {
+                    eval_base_sha: stored.oid,
+                }
+            } else {
+                BaselineMatch::Stale {
+                    stored_oid: stored.oid,
+                    target_oid: target.oid.clone(),
+                }
+            }
+        }
+        (GitObjectKind::Commit, GitObjectKind::Tree) => BaselineMatch::Unavailable(
+            "commit-addressed baseline cannot match tree-only target revision".to_string(),
+        ),
+    }
 }
 
 /// Single shared policy matching a stored artifact identity (`TGR1` `baseline_sha` or `BDLT` v4
@@ -273,45 +338,17 @@ pub fn resolve_baseline_match(
     stored_oid: &str,
     target_rev: &str,
 ) -> BaselineMatch {
-    let Some(stored) = resolve_stored_git_object(workspace, stored_oid) else {
+    if !is_canonical_hex_oid(stored_oid) {
         return BaselineMatch::Unavailable(format!(
             "stored baseline OID `{stored_oid}` is non-canonical or absent from Git ODB"
         ));
-    };
+    }
     let Some(target) = resolve_git_object(workspace, target_rev) else {
         return BaselineMatch::Unavailable(format!(
             "target revision `{target_rev}` could not be resolved in Git ODB"
         ));
     };
-    match (stored.kind, target.kind) {
-        (GitObjectKind::Tree, _) => {
-            if stored.oid == target.tree_oid {
-                BaselineMatch::Exact {
-                    eval_base_sha: stored.oid,
-                }
-            } else {
-                BaselineMatch::Stale {
-                    stored_oid: stored.oid,
-                    target_oid: target.tree_oid,
-                }
-            }
-        }
-        (GitObjectKind::Commit, GitObjectKind::Commit) => {
-            if stored.oid == target.oid {
-                BaselineMatch::Exact {
-                    eval_base_sha: stored.oid,
-                }
-            } else {
-                BaselineMatch::Stale {
-                    stored_oid: stored.oid,
-                    target_oid: target.oid,
-                }
-            }
-        }
-        (GitObjectKind::Commit, GitObjectKind::Tree) => BaselineMatch::Unavailable(
-            "commit-addressed baseline cannot match tree-only target revision".to_string(),
-        ),
-    }
+    resolve_baseline_match_against(workspace, stored_oid, &target)
 }
 
 /// Unified base-snapshot admission decision (single policy for both rejection and
@@ -400,27 +437,23 @@ pub fn verify_clean_attribution_stable(
     }
 }
 
-/// Observes `HEAD`, optional `base`/`head` verified OIDs, checkout alignment, and cleanliness.
-pub fn observe_git_revision_state(
+/// Observes `HEAD`, optional `base`/`head` verified OIDs, checkout alignment, and cleanliness
+/// in a single batched `cat-file` spawn + single `rev-parse` probe.
+pub fn observe_git_revision_state_with_probe(
     workspace: &Path,
+    probe: &WorktreeProbe,
     base: Option<&str>,
     head: Option<&str>,
-) -> GitRevisionState {
-    let checkout_obj = resolve_git_object(workspace, "HEAD");
+) -> (GitRevisionState, Option<VerifiedGitObject>, Option<VerifiedGitObject>) {
+    let base_arg = base.map(str::trim).filter(|s| !s.is_empty());
+    let head_arg = head.map(str::trim).filter(|s| !s.is_empty());
+    let mut resolved = resolve_git_objects_batch(workspace, &[Some("HEAD"), base_arg, head_arg]);
+    let head_obj = resolved.pop().flatten();
+    let base_obj = resolved.pop().flatten();
+    let checkout_obj = resolved.pop().flatten();
+
     let checkout_head_sha = checkout_obj.as_ref().map(|o| o.oid.clone());
     let checkout_tree_sha = checkout_obj.as_ref().map(|o| o.tree_oid.clone());
-    let resolve_opt = |r: Option<&str>| -> Option<VerifiedGitObject> {
-        let rev = r?.trim();
-        if rev.is_empty() {
-            return None;
-        }
-        if rev == "HEAD" {
-            return checkout_obj.clone();
-        }
-        resolve_git_object(workspace, rev)
-    };
-    let base_obj = resolve_opt(base);
-    let head_obj = resolve_opt(head);
     let head_matches_checkout = match (&checkout_obj, head, &head_obj) {
         (Some(_), None, _) => true,
         (Some(ch), Some(_), Some(ho)) => match ho.kind {
@@ -438,16 +471,32 @@ pub fn observe_git_revision_state(
         },
         _ => false,
     };
-    let workspace_clean = checkout_head_sha.is_some() && git_workspace_is_clean(workspace);
-    GitRevisionState {
-        base_sha: base_obj.map(|o| o.oid),
-        head_sha: head_obj.map(|o| o.oid),
+    let workspace_clean = match (checkout_head_sha.is_some(), probe) {
+        (true, WorktreeProbe::InsideWorkTree { toplevel, scope }) => {
+            git_workspace_is_clean_with_probe(workspace, toplevel, scope)
+        }
+        _ => false,
+    };
+    let state = GitRevisionState {
+        base_sha: base_obj.as_ref().map(|o| o.oid.clone()),
+        head_sha: head_obj.as_ref().map(|o| o.oid.clone()),
         checkout_head_sha,
         checkout_tree_sha,
         head_matches_checkout,
         base_matches_checkout,
         workspace_clean,
-    }
+    };
+    (state, base_obj, head_obj)
+}
+
+/// Observes `HEAD`, optional `base`/`head` verified OIDs, checkout alignment, and cleanliness.
+pub fn observe_git_revision_state(
+    workspace: &Path,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> GitRevisionState {
+    let probe = probe_git_worktree(workspace);
+    observe_git_revision_state_with_probe(workspace, &probe, base, head).0
 }
 
 /// Deterministic query/cquery flags fingerprint embedded in snapshot provenance.
