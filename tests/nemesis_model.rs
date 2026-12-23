@@ -2909,3 +2909,189 @@ fn nemesis_r4_exhaustive_soundness_and_decoder_hardening() {
         );
     }
 }
+
+/// Round 3 Boundary Fault Membrane (`SplitMix64` across EVERY binary/wire/text parser):
+/// - Asserts 0 panics, 0 OOMs, 0 silent invalid-flag acceptance across `Tgr1Index`, `Skr1Index`,
+///   `ReverseIndex`, `Snapshot` (`BDLT` + JSON), `FileHashCache` (`BDLC`), `StreamedProtoReader`,
+///   `StreamedAqueryReader`, `BzlmodDigests`, `CanonicalPath`, `parse_git_status_strict`, and `glob`.
+/// - Explicitly catches non-boolean reserved flag bytes (`0x02`) in `BDLT` provenance and `BDLC`
+///   `exec`, duplicate `BDLC` paths, truncated huge-length string amplification, and pathological
+///   glob patterns (`**/**/**/**` / `****a****b****`).
+#[test]
+fn nemesis_round3_boundary_fault_membrane_all_parsers() {
+    use bazel_delta::aquery::StreamedAqueryReader;
+    use bazel_delta::baseline::ReverseIndex;
+    use bazel_delta::bzlmod::BzlmodDigests;
+    use bazel_delta::cache::FileHashCache;
+    use bazel_delta::glob::matches_glob;
+    use bazel_delta::proto::StreamedProtoReader;
+    use bazel_delta::snapshot::Snapshot;
+    use bazel_delta::tcb::parse_git_status_strict;
+    use std::io::{Cursor, Write};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Strict reserved-bit / non-boolean flag & duplicate-key contracts on BDLT v4 & BDLC v3:
+    // (a) BDLT v4 with `workspace_clean = 0x02` (non-boolean reserved bit) MUST fail closed!
+    {
+        let mut payload = Vec::new();
+        payload.push(1u8); // has_prov = 1
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut payload, SHA_A);
+        push_str(&mut payload, "//...:*");
+        push_str(&mut payload, "query:default");
+        payload.push(2u8); // INVALID workspace_clean byte (must be 0 or 1!)
+        payload.push(0u8); // partial_keep_going = 0
+        payload.extend_from_slice(&0u64.to_le_bytes()); // 0 entries
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(b"BDLT");
+        framed.push(4u8);
+        let mut enc = zstd::Encoder::new(&mut framed, 1).unwrap();
+        enc.write_all(&payload).unwrap();
+        enc.finish().unwrap();
+
+        let p = tmp.path().join("bad_prov_flag.bdlt");
+        std::fs::write(&p, &framed).unwrap();
+        assert!(
+            Snapshot::read_from_path(&p).is_err(),
+            "BDLT v4 must reject non-boolean provenance flag byte (0x02)"
+        );
+    }
+
+    // (b) BDLT v4 truncated huge string length (claims 16 MiB, only 8 bytes exist): must return Err
+    //     immediately without allocating 16 MiB!
+    {
+        let mut payload = Vec::new();
+        payload.push(1u8); // has_prov = 1
+        payload.extend_from_slice(&(16_000_000u32).to_le_bytes());
+        payload.extend_from_slice(b"short");
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(b"BDLT");
+        framed.push(4u8);
+        let mut enc = zstd::Encoder::new(&mut framed, 1).unwrap();
+        enc.write_all(&payload).unwrap();
+        enc.finish().unwrap();
+
+        let p = tmp.path().join("trunc_huge_str.bdlt");
+        std::fs::write(&p, &framed).unwrap();
+        assert!(
+            Snapshot::read_from_path(&p).is_err(),
+            "BDLT v4 must reject truncated huge-length string cleanly"
+        );
+    }
+
+    // (c) BDLC v3 with `exec = 0x02` (non-boolean byte) AND duplicate path MUST fail closed!
+    for (label, exec_byte, dup_entry) in [
+        ("non_bool_exec", 2u8, false),
+        ("duplicate_path", 1u8, true),
+    ] {
+        let mut payload = Vec::new();
+        let cnt = if dup_entry { 2u64 } else { 1u64 };
+        payload.extend_from_slice(&cnt.to_le_bytes());
+        for _ in 0..cnt {
+            let path = b"src/a.rs";
+            payload.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            payload.extend_from_slice(path);
+            payload.extend_from_slice(&100i128.to_le_bytes()); // mtime_ns
+            payload.extend_from_slice(&100i128.to_le_bytes()); // ctime_ns
+            payload.extend_from_slice(&10u64.to_le_bytes()); // size
+            payload.extend_from_slice(&1u64.to_le_bytes()); // ino
+            payload.extend_from_slice(&1u64.to_le_bytes()); // dev
+            payload.push(exec_byte);
+            payload.extend_from_slice(&[0xAAu8; 32]);
+        }
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(b"BDLC");
+        framed.push(3u8);
+        let mut enc = zstd::Encoder::new(&mut framed, 1).unwrap();
+        enc.write_all(&payload).unwrap();
+        enc.finish().unwrap();
+
+        let p = tmp.path().join(format!("bad_{label}.bdlc"));
+        std::fs::write(&p, &framed).unwrap();
+        let loaded = FileHashCache::load(&p);
+        assert!(
+            loaded.is_empty(),
+            "BDLC v3 must reject {label} and fall back to empty cache, got {} entries",
+            loaded.len()
+        );
+    }
+
+    // 2. SplitMix64 Fault Membrane: 600 adversarial byte streams sprayed across ALL parsers!
+    let mut rng = Rng::new(0xBEEF_CAFE_2026_0003);
+    let magic_prefixes: &[&[u8]] = &[
+        b"",
+        b"TGR1",
+        b"SKR1",
+        b"BDLT\x04",
+        b"BDLT\x03",
+        b"BDLC\x03",
+        b"\x28\xb5\x2f\xfd", // zstd magic
+        b"{",
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", // 10-byte varint overflow
+    ];
+    let fuzz_path = tmp.path().join("fuzz_input.bin");
+    for iter in 0..600usize {
+        let prefix = magic_prefixes[rng.gen_range(magic_prefixes.len())];
+        let body_len = rng.gen_range(96);
+        let mut bytes = Vec::with_capacity(prefix.len() + body_len);
+        bytes.extend_from_slice(prefix);
+        for _ in 0..body_len {
+            bytes.push((rng.next_u64() & 0xff) as u8);
+        }
+
+        // Binary wire & protobuf decoders: must NEVER panic or OOM.
+        let _ = Tgr1Index::from_bytes(&bytes);
+        let _ = Skr1Index::from_bytes(&bytes);
+        let _ = ReverseIndex::from_bytes(&bytes);
+        let _ = BzlmodDigests::try_from_lockfile_bytes(&bytes);
+
+        let mut pr = StreamedProtoReader::new(Cursor::new(&bytes));
+        for _ in 0..8 {
+            match pr.next_target() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let mut ar = StreamedAqueryReader::new(Cursor::new(&bytes));
+        for _ in 0..8 {
+            match ar.next_container() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        if iter % 5 == 0 {
+            std::fs::write(&fuzz_path, &bytes).unwrap();
+            let _ = Snapshot::read_from_path(&fuzz_path);
+            let _ = FileHashCache::load(&fuzz_path);
+        }
+
+        // Text/path/status boundaries: must NEVER panic.
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            let _ = CanonicalPath::parse(s);
+            let _ = matches_glob(s, "a/b/c/d/file.rs");
+        }
+        let _ = parse_git_status_strict(bytes.first().copied());
+    }
+
+    // 3. Pathological glob stress (must complete in milliseconds with zero exponential blowup!).
+    let evil_pat = "**/**/**/**/**/**/**/**/**/**/****a****b****c****d****e.rs";
+    let evil_path = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/aaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt";
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        assert!(!matches_glob(evil_pat, evil_path));
+    }
+    assert!(
+        t0.elapsed().as_millis() < 500,
+        "glob matcher exhibited super-linear blowup: {:?}",
+        t0.elapsed()
+    );
+}

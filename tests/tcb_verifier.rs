@@ -1917,7 +1917,8 @@ fn strip_prod_comments_and_strings(src: &str) -> String {
 /// fixtures verifying detector hygiene on clean code, tests, comments, and string literals):
 /// - `0` production `.unwrap()` calls (use `Result` + `?`)
 /// - `0` `unsafe` code
-/// - `0` raw `fs::write` / `File::create` outside `src/fs_atomic.rs` (no torn writes)
+/// - `0` raw `fs::write` outside `src/fs_atomic.rs` (no torn writes)
+/// - `0` `File::create` anywhere in `src/` (`fs_atomic.rs` uses `OpenOptions::create_new(true)`)
 /// - `0` `Command::new("git")` outside `src/git.rs` (`--no-replace-objects` enforced centrally)
 #[test]
 fn production_hard_zero_bug_class_bans_lock() {
@@ -1932,9 +1933,13 @@ fn production_hard_zero_bug_class_bans_lock() {
             if line.contains("unsafe ") || line.contains("unsafe{") {
                 hits.push(format!("src/{stem}.rs:{}: forbidden unsafe", i + 1));
             }
-            if stem != "fs_atomic"
-                && (line.contains("fs::write(") || line.contains("File::create("))
-            {
+            if line.contains("File::create(") {
+                hits.push(format!(
+                    "src/{stem}.rs:{}: forbidden File::create (use fs_atomic OpenOptions::create_new)",
+                    i + 1
+                ));
+            }
+            if stem != "fs_atomic" && line.contains("fs::write(") {
                 hits.push(format!(
                     "src/{stem}.rs:{}: raw non-atomic write outside fs_atomic.rs",
                     i + 1
@@ -1978,7 +1983,7 @@ mod tests {
 }
 "#;
     assert!(scan_violations("demo", clean_fixture).is_empty());
-    assert!(scan_violations("fs_atomic", "fn f() { let _ = File::create(\"a\"); }\n").is_empty());
+    assert!(!scan_violations("fs_atomic", "fn f() { let _ = File::create(\"a\"); }\n").is_empty());
     assert!(scan_violations("git", "fn f() { let _ = Command::new(\"git\"); }\n").is_empty());
 
     // 3. Enforce hard `0` across every real production module in `src/*.rs`.
@@ -2015,6 +2020,7 @@ fn git_batch_resolution_parity_and_spawn_budget_lock() {
     let repo = tmp.path();
     let git = |args: &[&str]| -> String {
         let o = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(repo)
             .output()

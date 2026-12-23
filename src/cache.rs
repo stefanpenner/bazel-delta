@@ -161,8 +161,17 @@ impl FileHashCache {
                     format!("BDLC path length {len} exceeds cap {MAX_BDLC_PATH_BYTES}"),
                 ));
             }
-            let mut sbuf = vec![0u8; len];
-            dec.read_exact(&mut sbuf)?;
+            let mut sbuf = Vec::with_capacity(len.min(4096));
+            dec.by_ref().take(len as u64).read_to_end(&mut sbuf)?;
+            if sbuf.len() != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "truncated BDLC path: expected {len} bytes, got {}",
+                        sbuf.len()
+                    ),
+                ));
+            }
             let path = String::from_utf8(sbuf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -178,23 +187,40 @@ impl FileHashCache {
             let dev = u64::from_le_bytes(u64_buf);
             let mut exec_buf = [0u8; 1];
             dec.read_exact(&mut exec_buf)?;
-            let exec = exec_buf[0] != 0;
+            let exec = match exec_buf[0] {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid BDLC exec flag: {other}"),
+                    ));
+                }
+            };
             dec.read_exact(&mut digest)?;
 
-            entries.insert(
-                path,
-                (
-                    FileStatKey {
-                        mtime_ns,
-                        ctime_ns,
-                        size,
-                        ino,
-                        dev,
-                        exec,
-                    },
-                    digest,
-                ),
-            );
+            if entries
+                .insert(
+                    path,
+                    (
+                        FileStatKey {
+                            mtime_ns,
+                            ctime_ns,
+                            size,
+                            ino,
+                            dev,
+                            exec,
+                        },
+                        digest,
+                    ),
+                )
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate path entry in BDLC stat cache",
+                ));
+            }
         }
 
         let mut trailing = [0u8; 1];

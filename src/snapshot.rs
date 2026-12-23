@@ -205,12 +205,22 @@ impl Snapshot {
                     let flags_hash = read_str(&mut decoder)?;
                     let mut flags = [0u8; 2];
                     decoder.read_exact(&mut flags)?;
+                    let parse_bool = |b: u8, name: &str| -> io::Result<bool> {
+                        match b {
+                            0 => Ok(false),
+                            1 => Ok(true),
+                            other => Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid BDLT provenance {name} flag: {other}"),
+                            )),
+                        }
+                    };
                     Some(SnapshotProvenance {
                         base_sha,
                         query_expr,
                         flags_hash,
-                        workspace_clean: flags[0] != 0,
-                        partial_keep_going: flags[1] != 0,
+                        workspace_clean: parse_bool(flags[0], "workspace_clean")?,
+                        partial_keep_going: parse_bool(flags[1], "partial_keep_going")?,
                     })
                 }
                 other => {
@@ -368,8 +378,14 @@ fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
             format!("BDLT string length {len} exceeds cap {MAX_BDLT_STR_BYTES}"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(4096));
+    r.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("truncated BDLT string: expected {len} bytes, got {}", buf.len()),
+        ));
+    }
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

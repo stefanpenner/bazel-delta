@@ -1924,6 +1924,7 @@ fn real_bazel_tree_sha_squash_merge_depth1_clone_and_ax_git_07_e2e() {
 
     let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .output()
@@ -2283,4 +2284,286 @@ genrule(
         st_resp["results"]["same-tree"]["barrier_class"],
         "error_or_timeout"
     );
+}
+
+/// Round 3 Real-Bazel adversarial witnesses:
+/// 1. Deleting a `glob()`ed source file with a `--tree-sha` `BDLT` v4 snapshot across a squash-merge
+///    (`base_snapshot_hit == true` AND consumer `//app:app_gen` is selected, never dropped!).
+/// 2. Real stale **tree-to-tree** drift (`stored_tree T0 -> target_tree T1 -> pr T2`, both `T0`
+///    and `T1` present in repo) exercising `TGR1` stale-drift widening with 0 Bazel calls!
+/// 3. Real submodule gitlink (`160000`) bump triggers full rebuild (`//...` +
+///    `gitlink_submodule_change`) in BOTH `diff --skr1` AND live Bazel `diff`!
+#[test]
+fn real_bazel_round3_gitlink_deleted_glob_tree_snap_and_stale_tree_drift() {
+    if !has_bazel() {
+        return;
+    }
+
+    let ws_dir = TempDir::new().unwrap();
+    let ws = ws_dir.path();
+    let _guard = common::BazelShutdownGuard::new(ws);
+
+    let sub_dir = TempDir::new().unwrap();
+    let sub = sub_dir.path();
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(sub, &["init", "-b", "main"]);
+    run_git(sub, &["config", "user.email", "t@e.com"]);
+    run_git(sub, &["config", "user.name", "T"]);
+    write_file(sub, "inc.h", "#define V 1\n");
+    run_git(sub, &["add", "."]);
+    run_git(sub, &["commit", "-m", "sub1"]);
+    let sub_c1 = run_git(sub, &["rev-parse", "HEAD"]);
+    write_file(sub, "inc.h", "#define V 2\n");
+    run_git(sub, &["add", "."]);
+    run_git(sub, &["commit", "-m", "sub2"]);
+    let sub_c2 = run_git(sub, &["rev-parse", "HEAD"]);
+
+    run_git(ws, &["init", "-b", "main"]);
+    run_git(ws, &["config", "user.email", "t@e.com"]);
+    run_git(ws, &["config", "user.name", "T"]);
+    write_file(ws, "MODULE.bazel", "module(name = \"r3_e2e\")\n");
+    write_file(ws, "lib/a.txt", "alpha\n");
+    write_file(ws, "lib/b.txt", "beta\n");
+    write_file(ws, "other/x.txt", "x0\n");
+    write_file(
+        ws,
+        "lib/BUILD.bazel",
+        r#"
+filegroup(
+    name = "txts",
+    srcs = glob(["*.txt"]),
+    visibility = ["//visibility:public"],
+)
+"#,
+    );
+    write_file(
+        ws,
+        "other/BUILD.bazel",
+        r#"
+genrule(
+    name = "other_gen",
+    srcs = ["x.txt"],
+    outs = ["x.out"],
+    cmd = "cp $(location x.txt) $@",
+)
+"#,
+    );
+    write_file(
+        ws,
+        "app/BUILD.bazel",
+        r#"
+genrule(
+    name = "app_gen",
+    srcs = ["//lib:txts"],
+    outs = ["app.out"],
+    cmd = "cat $(locations //lib:txts) > $@",
+)
+"#,
+    );
+    run_git(ws, &["add", "."]);
+    run_git(ws, &["commit", "-m", "c0"]);
+    let c0 = run_git(ws, &["rev-parse", "HEAD"]);
+    let t0 = run_git(ws, &["rev-parse", "HEAD^{tree}"]);
+
+    let artifacts = TempDir::new().unwrap();
+    let tgr1_t0 = artifacts.path().join("t0.tgr1.zst");
+    let snap_t0 = artifacts.path().join("t0.bdlt");
+    let bin = env!("CARGO_BIN_EXE_bazel-delta");
+
+    for (args, label) in [
+        (
+            vec![
+                "index-skr1",
+                "-w",
+                ws.to_str().unwrap(),
+                "--tree-sha",
+                "--require-clean-attribution",
+                "--compress",
+                "--bazel-arg=--lockfile_mode=off",
+                "-o",
+                tgr1_t0.to_str().unwrap(),
+            ],
+            "index-skr1 --tree-sha t0",
+        ),
+        (
+            vec![
+                "generate-hashes",
+                snap_t0.to_str().unwrap(),
+                "-w",
+                ws.to_str().unwrap(),
+                "--tree-sha",
+                "--require-clean-attribution",
+                "--bazelCommandOptions=--lockfile_mode=off",
+            ],
+            "generate-hashes --tree-sha t0",
+        ),
+    ] {
+        let out = Command::new(bin).args(&args).output().expect(label);
+        assert!(
+            out.status.success(),
+            "{label} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 1. Squash-merge commit `c0_sq` sharing IDENTICAL tree `t0`, then PR `c_del` deletes
+    //    globbed file `lib/b.txt`: `--base-snapshot snap_t0` MUST hit (`base_snapshot_hit == true`)
+    //    AND select `//app:app_gen` (never drop deleted-glob consumers)!
+    run_git(ws, &["commit", "--allow-empty", "-m", "squash same tree t0"]);
+    let c0_sq = run_git(ws, &["rev-parse", "HEAD"]);
+    assert_ne!(c0_sq, c0);
+    assert_eq!(run_git(ws, &["rev-parse", "HEAD^{tree}"]), t0);
+
+    fs::remove_file(ws.join("lib/b.txt")).unwrap();
+    run_git(ws, &["add", "-A"]);
+    run_git(ws, &["commit", "-m", "delete globbed lib/b.txt"]);
+    let c_del = run_git(ws, &["rev-parse", "HEAD"]);
+
+    let del_out = Command::new(bin)
+        .args([
+            "diff",
+            "-w",
+            ws.to_str().unwrap(),
+            "--base",
+            &c0_sq,
+            "--head",
+            &c_del,
+            "--base-snapshot",
+            snap_t0.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("diff deleted glob with tree snapshot");
+    assert!(del_out.status.success(), "{}", String::from_utf8_lossy(&del_out.stderr));
+    let del_j: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(del_j["base_snapshot_hit"], serde_json::Value::Bool(true));
+    let del_targets: Vec<&str> = del_j["impacted_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        del_targets.contains(&"//app:app_gen"),
+        "deleted glob with tree-SHA BDLT v4 snapshot must select //app:app_gen, got {del_targets:?}"
+    );
+
+    // 2. Stale **tree-to-tree** drift (`stored_tree t0` -> `base c_drift` with tree `t1` -> PR `c_pr`):
+    //    `diff --skr1 tgr1_t0` with `/nonexistent/bazel` MUST widen safely with 0 Bazel calls!
+    run_git(ws, &["checkout", "-f", &c0]);
+    run_git(ws, &["clean", "-fd"]);
+    write_file(ws, "other/x.txt", "x1_drifted\n");
+    run_git(ws, &["add", "."]);
+    run_git(ws, &["commit", "-m", "drift commit t1"]);
+    let c_drift = run_git(ws, &["rev-parse", "HEAD"]);
+    assert_ne!(run_git(ws, &["rev-parse", "HEAD^{tree}"]), t0);
+
+    write_file(ws, "lib/a.txt", "alpha_pr\n");
+    run_git(ws, &["add", "."]);
+    run_git(ws, &["commit", "-m", "pr edit after tree drift"]);
+    let c_pr = run_git(ws, &["rev-parse", "HEAD"]);
+
+    let stale_tree_out = Command::new(bin)
+        .args([
+            "diff",
+            "-w",
+            ws.to_str().unwrap(),
+            "--bazelPath",
+            "/nonexistent/bazel",
+            "--base",
+            &c_drift,
+            "--head",
+            &c_pr,
+            "--skr1",
+            tgr1_t0.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("stale tree-to-tree TGR1 diff");
+    assert!(
+        stale_tree_out.status.success(),
+        "stale tree-to-tree TGR1 diff failed:\n{}",
+        String::from_utf8_lossy(&stale_tree_out.stderr)
+    );
+    let stale_j: serde_json::Value = serde_json::from_slice(&stale_tree_out.stdout).unwrap();
+    assert_eq!(stale_j["skr1_fast_path"], serde_json::Value::Bool(true));
+    let stale_targets: Vec<&str> = stale_j["impacted_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        stale_targets.contains(&"//app:app_gen") && !stale_targets.contains(&"//other:other_gen"),
+        "stale tree-to-tree diff should hit //app:app_gen only, got {stale_targets:?}"
+    );
+
+    // 3. Real submodule gitlink (`160000`) bump forces full rebuild (`//...` +
+    //    `gitlink_submodule_change`) in BOTH `diff --skr1` AND live Bazel `diff`!
+    run_git(ws, &["checkout", "-f", &c0]);
+    run_git(ws, &["clean", "-fd"]);
+    run_git(
+        ws,
+        &["update-index", "--add", "--cacheinfo", &format!("160000,{sub_c1},vendor/sub")],
+    );
+    run_git(ws, &["commit", "-m", "add gitlink"]);
+    let c_gl1 = run_git(ws, &["rev-parse", "HEAD"]);
+    run_git(
+        ws,
+        &["update-index", "--cacheinfo", &format!("160000,{sub_c2},vendor/sub")],
+    );
+    run_git(ws, &["commit", "-m", "bump gitlink"]);
+    let c_gl2 = run_git(ws, &["rev-parse", "HEAD"]);
+
+    for (engine, extra_args) in [
+        (
+            "diff --skr1",
+            vec!["--skr1", tgr1_t0.to_str().unwrap(), "--bazelPath", "/nonexistent/bazel"],
+        ),
+        ("diff live", vec!["--bazelPath", "/nonexistent/bazel"]),
+    ] {
+        let mut args = vec![
+            "diff",
+            "-w",
+            ws.to_str().unwrap(),
+            "--base",
+            &c_gl1,
+            "--head",
+            &c_gl2,
+            "--json",
+        ];
+        args.extend(extra_args);
+        let out = Command::new(bin).args(&args).output().expect(engine);
+        assert!(
+            out.status.success(),
+            "{engine} gitlink diff failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["full_rebuild"], serde_json::Value::Bool(true), "{engine}: {j}");
+        assert!(
+            j["full_rebuild_triggers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["pattern"].as_str() == Some("gitlink_submodule_change")),
+            "{engine}: expected gitlink_submodule_change trigger, got {j}"
+        );
+    }
 }

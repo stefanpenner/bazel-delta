@@ -1,11 +1,12 @@
 //! Single owner for atomic same-directory file writes (`tmp -> fsync -> rename -> sync_dir`).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_TMP_RETRIES: usize = 4096;
 
 /// Best-effort parent-directory sync after an atomic rename.
 pub fn sync_parent_dir(path: &Path) {
@@ -34,14 +35,40 @@ where
     {
         fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("artifact");
-    let tmp = path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let pid = std::process::id();
+    let (tmp, file) = {
+        let mut created = None;
+        for _ in 0..MAX_TMP_RETRIES {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_file_name(format!(".{name}.tmp.{pid}.{seq}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        created.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "exhausted {MAX_TMP_RETRIES} unique temp-file attempts for {}",
+                    path.display()
+                ),
+            )
+        })?
+    };
     let write_res = (|| -> io::Result<()> {
-        let file = File::create(&tmp)?;
         let mut writer = BufWriter::with_capacity(buf_capacity, file);
         write_fn(&mut writer)?;
         writer.flush()?;
