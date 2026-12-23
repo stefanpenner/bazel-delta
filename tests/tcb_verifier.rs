@@ -439,6 +439,8 @@ fn a16_scc_hash_captures_internal_and_external_topology() {
     ];
     let out_base = hash_merkle_scc(&seed, &global, &base_scc);
     let out_head = hash_merkle_scc(&seed, &global, &head_scc);
+    assert_eq!(out_base.len(), 3, "A16: SCC output must include all 3 members");
+    assert_eq!(out_head.len(), 3, "A16: SCC output must include all 3 members");
     for (b, h) in out_base.iter().zip(out_head.iter()) {
         assert_eq!(b.0, h.0);
         assert_ne!(b.1, h.1, "A16: adding internal SCC edge A->C must change hash of {}", b.0);
@@ -2095,4 +2097,229 @@ fn git_batch_resolution_parity_and_spawn_budget_lock() {
         spawns_after_observe,
         "exact commit/tree match against VerifiedGitObject must use 0 extra git spawns"
     );
+}
+
+/// Direct mutation-hardening matrix covering every TCB & Merkle boundary predicate so
+/// `cargo mutants` kills inverted/bypassed checks across `src/tcb.rs` and `src/merkle.rs`.
+#[test]
+fn tcb_and_merkle_mutation_boundary_matrix() {
+    use bazel_delta::tcb::{
+        BarrierClass, ImpactMode, MqTargetMeta, TargetFilter, build_external_pushdown_regex,
+        classify_mq_item, csr_neighbors, diff_sorted_entries, ext_repo_matches, hash_merkle_node,
+        is_build_file, is_buildable_rule_class, is_bzl_file, is_test_rule_class, precheck_mq_path,
+        target_matches_filter, validate_mq_item_paths,
+    };
+
+    // 1. Merkle content-digest domain separation & >8-dep heap buffer + dep order invariance.
+    let seed = [1u8; 32];
+    let glob = [2u8; 32];
+    let intr = [3u8; 32];
+    let d1 = [4u8; 32];
+    let d2 = [5u8; 32];
+    let h_none = hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::None, &[]);
+    let h_src1 =
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::SourceFile(d1), &[]);
+    let h_src2 =
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::SourceFile(d2), &[]);
+    let h_ext1 =
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::ExternalRepo(d1), &[]);
+    assert_ne!(h_none, h_src1);
+    assert_ne!(h_src1, h_src2);
+    assert_ne!(h_src1, h_ext1);
+    assert_ne!(h_none, h_ext1);
+
+    let deps_fwd = [[10u8; 32], [20u8; 32]];
+    let deps_rev = [[20u8; 32], [10u8; 32]];
+    assert_eq!(
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::None, &deps_fwd),
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::None, &deps_rev)
+    );
+    let many_deps_fwd: Vec<[u8; 32]> = (0u8..9).map(|i| [i; 32]).collect();
+    let many_deps_rev: Vec<[u8; 32]> = (0u8..9).rev().map(|i| [i; 32]).collect();
+    assert_eq!(
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::None, &many_deps_fwd),
+        hash_merkle_node("//a:t", &seed, &glob, &intr, NodeContentDigest::None, &many_deps_rev)
+    );
+
+    // 2. diff_sorted_entries: hits Ordering::Less, Ordering::Greater, Ordering::Equal inside loop.
+    let base_e = vec![
+        ("//a:rem", [1u8; 32], true),
+        ("//c:same", [2u8; 32], true),
+        ("//d:mod", [3u8; 32], true),
+        ("//z:tail_rem", [4u8; 32], true),
+    ];
+    let head_e = vec![
+        ("//b:add", [9u8; 32], true),
+        ("//c:same", [2u8; 32], true),
+        ("//d:mod", [8u8; 32], true),
+    ];
+    let d = diff_sorted_entries(&base_e, &head_e, |e| e.0, |e| &e.1, |e| e.2).unwrap();
+    assert_eq!(d.removed, vec!["//a:rem", "//z:tail_rem"]);
+    assert_eq!(d.added, vec!["//b:add"]);
+    assert_eq!(d.modified, vec!["//d:mod"]);
+
+    // 3. csr_neighbors bounds guard on both inverted (s > e) and out-of-range (e > edges.len()).
+    assert!(csr_neighbors(&[0, 2, 1], &[0, 0], 1).is_empty());
+    assert!(csr_neighbors(&[0, 5], &[0, 0], 0).is_empty());
+    assert_eq!(csr_neighbors(&[0, 2], &[7, 8], 0), &[7, 8]);
+
+    // 4. is_build_file / is_bzl_file positive & negative.
+    assert!(is_build_file("BUILD"));
+    assert!(is_build_file("a/BUILD.bazel"));
+    assert!(!is_build_file("a/BUILD.txt"));
+    assert!(is_bzl_file("defs.bzl"));
+    assert!(is_bzl_file("a/b.bzl"));
+    assert!(!is_bzl_file("a/b.rs"));
+
+    // 5. ext_repo_matches & build_external_pushdown_regex.
+    assert!(!ext_repo_matches("", "foo"));
+    assert!(!ext_repo_matches("foo", ""));
+    assert!(ext_repo_matches("foo", "foo"));
+    assert!(ext_repo_matches("foo+1.0", "foo"));
+    assert!(ext_repo_matches("foo~1.0", "foo"));
+    assert!(ext_repo_matches("mod+ext+foo", "foo"));
+    assert!(ext_repo_matches("mod~ext~foo", "foo"));
+    assert!(!ext_repo_matches("foobar", "foo"));
+    assert!(!ext_repo_matches("barfoo", "foo"));
+    assert!(!ext_repo_matches("a+b+c", "b"));
+    assert_eq!(
+        build_external_pushdown_regex(&["foo".into(), "bar".into()]),
+        "^@@([^/]*[+~])?(foo|bar)([+~][^/]*)?//"
+    );
+
+    // 6. target_matches_filter: include_tags, manual exemption, non-manual exclude_tags.
+    let allow_t1 = |lbl: &str| lbl == "//p:t1";
+    let f_inc = TargetFilter {
+        rule_classes: &[],
+        include_tags: &["smoke".into()],
+        exclude_tags: &["manual".into(), "flaky".into()],
+        allow_manual_label: &allow_t1,
+        drop_test_suites: true,
+    };
+    assert!(target_matches_filter(
+        "//p:t1",
+        "rust_test",
+        &["smoke".into(), "manual".into()],
+        &f_inc
+    ));
+    assert!(!target_matches_filter("//p:t1", "rust_test", &["unit".into()], &f_inc));
+    assert!(!target_matches_filter(
+        "//p:t1",
+        "rust_test",
+        &["smoke".into(), "flaky".into()],
+        &f_inc
+    ));
+    assert!(!target_matches_filter(
+        "//p:t2",
+        "rust_test",
+        &["smoke".into(), "manual".into()],
+        &f_inc
+    ));
+
+    // 7. is_test_rule_class & is_buildable_rule_class.
+    assert!(is_test_rule_class("rust_test"));
+    assert!(is_test_rule_class("sh test"));
+    assert!(!is_test_rule_class("rust_library"));
+    assert!(is_buildable_rule_class("rust_library"));
+    assert!(!is_buildable_rule_class("string_flag"));
+    assert!(!is_buildable_rule_class("filegroup"));
+    assert!(!is_buildable_rule_class("alias"));
+    assert!(!is_buildable_rule_class(""));
+
+    // 8. precheck_mq_path: lockfile, .mq.toml, root global, barrier globs w/ blanks, unknown pkg, module_ref, clean.
+    let mut mod_refs = HashSet::new();
+    mod_refs.insert("deps/defs.bzl".to_string());
+    let bglobs = vec!["   ".to_string(), "deploy/**".to_string()];
+    assert!(matches!(
+        precheck_mq_path("MODULE.bazel.lock", &[], &[], &mod_refs, |_| true),
+        Some((BarrierClass::Structural, _))
+    ));
+    assert!(matches!(
+        precheck_mq_path(".mq.toml", &[], &[], &mod_refs, |_| true),
+        Some((BarrierClass::Structural, _))
+    ));
+    assert!(matches!(
+        precheck_mq_path("deploy/prod.yaml", &[], &bglobs, &mod_refs, |_| true),
+        Some((BarrierClass::Structural, _))
+    ));
+    assert!(matches!(
+        precheck_mq_path("newpkg/BUILD.bazel", &[], &[], &mod_refs, |p| p == "known"),
+        Some((BarrierClass::Structural, _))
+    ));
+    assert!(matches!(
+        precheck_mq_path("deps/defs.bzl", &[], &[], &mod_refs, |_| true),
+        Some((BarrierClass::ModuleRef, _))
+    ));
+    assert_eq!(
+        precheck_mq_path("known/lib.rs", &[], &bglobs, &mod_refs, |p| p == "known"),
+        None
+    );
+
+    // 9. validate_mq_item_paths: paths-only and file_changes-only both succeed; mismatch fails.
+    let (ps, cs) = validate_mq_item_paths(&["a/b.rs".into()], &[]).unwrap();
+    assert_eq!(ps.len(), 1);
+    assert!(cs.is_empty());
+    let (ps2, cs2) =
+        validate_mq_item_paths(&[], &[("M".into(), "a/b.rs".into())]).unwrap();
+    assert!(ps2.is_empty());
+    assert_eq!(cs2.len(), 1);
+    assert!(validate_mq_item_paths(&["a/b.rs".into()], &[("M".into(), "c/d.rs".into())]).is_err());
+
+    // 10. classify_mq_item: ignored, manual test in/out of suite, buildable vs non-buildable, rule_class test.
+    let empty_set: BTreeSet<String> = BTreeSet::new();
+    let mut ignore_set: HashSet<String> = HashSet::new();
+    ignore_set.insert("//p:ignored_by_set".into());
+    let meta = |label: &'static str, rc: &'static str| MqTargetMeta {
+        label,
+        rule_class: rc,
+        is_test: false,
+        is_manual: false,
+        is_suite: false,
+        is_mq_barrier: false,
+        is_mq_always_verify: false,
+        is_mq_ignore_affected: false,
+        in_explicit_suite: false,
+    };
+    let mut t_ign = meta("//p:ign_flag", "rust_test");
+    t_ign.is_mq_ignore_affected = true;
+    let t_ign_set = meta("//p:ignored_by_set", "rust_test");
+    let t_rc_test = meta("//p:rc_test", "rust_test"); // is_test=false, detected via rule_class!
+    let mut t_flag_test = meta("//p:custom_check", "filegroup"); // is_test=true, non-_test rc!
+    t_flag_test.is_test = true;
+    let mut t_man_suite = meta("//p:man_suite_test", "rust_test");
+    t_man_suite.is_test = true;
+    t_man_suite.is_manual = true;
+    t_man_suite.in_explicit_suite = true;
+    let mut t_man_lib = meta("//p:man_lib", "rust_library");
+    t_man_lib.is_manual = true;
+    let t_fg = meta("//p:fg", "filegroup");
+    let t_lib = meta("//p:lib", "rust_library");
+
+    let impact = classify_mq_item(
+        None,
+        false,
+        [
+            t_ign,
+            t_ign_set,
+            t_rc_test,
+            t_flag_test,
+            t_man_suite,
+            t_man_lib,
+            t_fg,
+            t_lib,
+        ],
+        &empty_set,
+        &empty_set,
+        &ignore_set,
+    );
+    assert_eq!(impact.mode, ImpactMode::Scoped);
+    assert!(!impact.affected.contains(&"//p:ign_flag".to_string()));
+    assert!(!impact.affected.contains(&"//p:ignored_by_set".to_string()));
+    assert!(impact.affected.contains(&"//p:fg".to_string()));
+    assert!(impact.verify.contains(&"//p:rc_test".to_string()));
+    assert!(impact.verify.contains(&"//p:custom_check".to_string()));
+    assert!(impact.verify.contains(&"//p:man_suite_test".to_string()));
+    assert!(impact.verify.contains(&"//p:lib".to_string()));
+    assert!(!impact.verify.contains(&"//p:man_lib".to_string()));
+    assert!(!impact.verify.contains(&"//p:fg".to_string()));
 }

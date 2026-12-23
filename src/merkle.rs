@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::wire::TcbError;
+pub use crate::wire::{csr_neighbors, validate_csr_raw as validate_csr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeContentDigest {
@@ -68,9 +69,7 @@ pub fn hash_merkle_node_mut(
     h.update(intrinsic_hash);
     feed_content(&mut h, content);
     h.update(&(dep_hashes.len() as u64).to_le_bytes());
-    if dep_hashes.len() > 1 {
-        dep_hashes.sort_unstable();
-    }
+    dep_hashes.sort_unstable();
     for dh in dep_hashes.iter() {
         h.update(dh);
     }
@@ -231,49 +230,6 @@ pub fn diff_sorted_entries<T>(
     Ok(out)
 }
 
-pub fn validate_csr(
-    name: &'static str,
-    offsets: &[u32],
-    edges: &[u32],
-    expected_rows: usize,
-    max_edge_val: usize,
-) -> Result<(), TcbError> {
-    let err = |detail: String| Err(TcbError::InvalidCsr { name, detail });
-    if offsets.len() != expected_rows + 1 {
-        return err(format!(
-            "offsets len {} != {}",
-            offsets.len(),
-            expected_rows + 1
-        ));
-    }
-    if offsets[0] != 0 {
-        return err(format!("offsets[0] == {} != 0", offsets[0]));
-    }
-    if let Some(w) = offsets.windows(2).find(|w| w[1] < w[0]) {
-        return err(format!("non-monotone {} > {}", w[0], w[1]));
-    }
-    if (*offsets.last().unwrap_or(&0) as usize) != edges.len() {
-        return err("final offset != edges.len()".into());
-    }
-    if let Some(&bad) = edges.iter().find(|&&e| (e as usize) >= max_edge_val) {
-        return err(format!("edge {bad} >= {max_edge_val}"));
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn csr_neighbors<'a>(offsets: &'a [u32], edges: &'a [u32], node: usize) -> &'a [u32] {
-    if node.checked_add(1).is_none_or(|n1| n1 >= offsets.len()) {
-        return &[];
-    }
-    let (s, e) = (offsets[node] as usize, offsets[node + 1] as usize);
-    if s <= e && e <= edges.len() {
-        &edges[s..e]
-    } else {
-        &[]
-    }
-}
-
 pub fn reverse_bfs_graph(
     rdeps_offsets: &[u32],
     rdeps_edges: &[u32],
@@ -296,7 +252,7 @@ pub fn reverse_bfs_graph(
     while let Some(u) = q.pop_front() {
         out.push(u);
         for &v in csr_neighbors(rdeps_offsets, rdeps_edges, u as usize) {
-            if (v as usize) < num_nodes && !visited[v as usize] {
+            if !visited[v as usize] {
                 visited[v as usize] = true;
                 q.push_back(v);
             }

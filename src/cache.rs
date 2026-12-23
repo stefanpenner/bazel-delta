@@ -283,20 +283,72 @@ mod tests {
         fs::write(&f, "hello").unwrap();
 
         let mut cache = FileHashCache::default();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert!(cache.lookup(&f).is_none());
         let (h1, key1, hit1) = cache.hash_or_get(&f).unwrap();
         assert!(!hit1);
+        #[cfg(unix)]
+        assert!(!key1.unwrap().exec, "regular 0o644 file must report exec=false");
         cache.insert(&f, key1.unwrap(), h1);
+        assert!(!cache.is_empty());
+        assert_eq!(cache.len(), 1);
         cache.save(&cache_file).unwrap();
 
         let loaded = FileHashCache::load(&cache_file);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.lookup(&f).map(|(d, _)| d), Some(h1));
         let (h2, _, hit2) = loaded.hash_or_get(&f).unwrap();
         assert!(hit2);
         assert_eq!(h1, h2);
 
+        // Exec-bit toggle invalidates lookup & hash_or_get on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(loaded.lookup(&f).is_none());
+            let (h_exec, key_exec, hit_exec) = loaded.hash_or_get(&f).unwrap();
+            assert!(!hit_exec);
+            assert!(key_exec.unwrap().exec);
+            assert_ne!(h1, h_exec);
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         // Changing content & size invalidates cache.
         fs::write(&f, "hello world!").unwrap();
+        assert!(loaded.lookup(&f).is_none());
         let (h3, _, hit3) = loaded.hash_or_get(&f).unwrap();
         assert!(!hit3);
         assert_ne!(h1, h3);
+
+        // Bad version (valid magic) & bad magic (valid version) both rejected by read_from.
+        let mut raw = fs::read(&cache_file).unwrap();
+        let mut bad_ver = raw.clone();
+        bad_ver[4] = VERSION + 1;
+        assert!(FileHashCache::read_from(&bad_ver[..]).is_err());
+        raw[0] = b'X';
+        assert!(FileHashCache::read_from(&raw[..]).is_err());
+
+        // Oversized entry count and oversized path length caps must fail closed (> MAX).
+        let encode_bdlc = |payload: &[u8]| -> Vec<u8> {
+            let mut framed = Vec::new();
+            framed.extend_from_slice(MAGIC);
+            framed.push(VERSION);
+            let mut enc = zstd::Encoder::new(&mut framed, 1).unwrap();
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap();
+            framed
+        };
+        let huge_cnt = encode_bdlc(&((MAX_BDLC_ENTRIES as u64) + 1).to_le_bytes());
+        assert!(FileHashCache::read_from(&huge_cnt[..]).is_err());
+        let mut huge_path = Vec::new();
+        huge_path.extend_from_slice(&1u64.to_le_bytes());
+        huge_path.extend_from_slice(&((MAX_BDLC_PATH_BYTES as u32) + 1).to_le_bytes());
+        assert!(FileHashCache::read_from(&encode_bdlc(&huge_path)[..]).is_err());
+
+        // Missing file vs unreadable directory both fail closed to empty cache.
+        assert!(FileHashCache::load(&dir.path().join("missing.bdlc")).is_empty());
+        assert!(FileHashCache::load(dir.path()).is_empty());
     }
 }

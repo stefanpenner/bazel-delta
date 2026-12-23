@@ -593,6 +593,149 @@ mod tests {
         assert_eq!(diff_suite.added, vec!["//c:new_test"]);
         assert_eq!(diff_suite.modified, vec!["//b:test"]);
     }
+
+    #[test]
+    fn snapshot_provenance_target_kinds_filters_and_version_guards() {
+        let mut s = Snapshot {
+            entries: vec![
+                SnapshotEntry {
+                    label: "//a:1_rule".into(),
+                    hash: [1u8; 32],
+                    kind: TargetKind::Rule,
+                    rule_class: "rust_library".into(),
+                    tags: vec![],
+                },
+                SnapshotEntry {
+                    label: "//a:2_src".into(),
+                    hash: [2u8; 32],
+                    kind: TargetKind::SourceFile,
+                    rule_class: String::new(),
+                    tags: vec![],
+                },
+                SnapshotEntry {
+                    label: "//a:3_gen".into(),
+                    hash: [3u8; 32],
+                    kind: TargetKind::GeneratedFile,
+                    rule_class: String::new(),
+                    tags: vec![],
+                },
+                SnapshotEntry {
+                    label: "//a:4_pkg".into(),
+                    hash: [4u8; 32],
+                    kind: TargetKind::PackageGroup,
+                    rule_class: String::new(),
+                    tags: vec![],
+                },
+                SnapshotEntry {
+                    label: "//a:5_env".into(),
+                    hash: [5u8; 32],
+                    kind: TargetKind::EnvironmentGroup,
+                    rule_class: String::new(),
+                    tags: vec![],
+                },
+                SnapshotEntry {
+                    label: "//a:6_ext".into(),
+                    hash: [6u8; 32],
+                    kind: TargetKind::ExternalStub,
+                    rule_class: String::new(),
+                    tags: vec![],
+                },
+            ],
+            has_metadata: true,
+            provenance: Some(SnapshotProvenance {
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                query_expr: "//...:*".into(),
+                flags_hash: "query:default".into(),
+                workspace_clean: true,
+                partial_keep_going: false,
+            }),
+        };
+
+        // Round-trip all 6 TargetKind discriminants atomically.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("all_kinds.bdlt");
+        s.write_to_path_atomic(&p, SnapshotFormat::Binary).unwrap();
+        let loaded = Snapshot::read_from_path(&p).unwrap();
+        assert_eq!(loaded.entries, s.entries);
+
+        // Exercise every provenance_matches conjunct.
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(loaded.provenance_matches(sha, "//...:*", "query:default"));
+        assert!(!loaded.provenance_matches("", "//...:*", "query:default"));
+        assert!(!loaded.provenance_matches("HEAD", "//...:*", "query:default"));
+        assert!(!loaded.provenance_matches("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "//...:*", "query:default"));
+        assert!(!loaded.provenance_matches(sha, "//a/...", "query:default"));
+        assert!(!loaded.provenance_matches(sha, "//...:*", "cquery:other"));
+        s.provenance.as_mut().unwrap().workspace_clean = false;
+        assert!(!s.provenance_matches(sha, "//...:*", "query:default"));
+        s.provenance.as_mut().unwrap().workspace_clean = true;
+        s.provenance.as_mut().unwrap().partial_keep_going = true;
+        assert!(!s.provenance_matches(sha, "//...:*", "query:default"));
+        s.provenance = None;
+        assert!(!s.provenance_matches(sha, "//...:*", "query:default"));
+
+        // DiffFilter::target_kinds + mixed metadata-full vs metadata-less JSON rejection.
+        let kind_filter = DiffFilter {
+            target_kinds: vec![TargetKind::SourceFile],
+            ..Default::default()
+        };
+        assert!(!kind_filter.matches(&loaded.entries[0]));
+        assert!(kind_filter.matches(&loaded.entries[1]));
+
+        let mut json_like = loaded.clone();
+        json_like.has_metadata = false;
+        for f in [
+            DiffFilter { target_kinds: vec![TargetKind::Rule], ..Default::default() },
+            DiffFilter { rule_classes: vec!["rust_library".into()], ..Default::default() },
+            DiffFilter { include_tags: vec!["unit".into()], ..Default::default() },
+            DiffFilter { exclude_tags: vec!["manual".into()], ..Default::default() },
+        ] {
+            assert!(try_diff_snapshots(&loaded, &json_like, &f).is_err());
+            assert!(try_diff_snapshots(&json_like, &loaded, &f).is_err());
+        }
+
+        // BDLT v3 accepted; unsupported version v99 rejected; oversized entry/tag/str rejected.
+        let mut v3_bytes = Vec::new();
+        v3_bytes.extend_from_slice(MAGIC);
+        v3_bytes.push(FORMAT_VERSION_V3);
+        let mut enc = zstd::Encoder::new(&mut v3_bytes, 1).unwrap();
+        enc.write_all(&0u64.to_le_bytes()).unwrap();
+        enc.finish().unwrap();
+        let v3_path = dir.path().join("v3.bdlt");
+        std::fs::write(&v3_path, &v3_bytes).unwrap();
+        let v3_snap = Snapshot::read_from_path(&v3_path).unwrap();
+        assert!(v3_snap.entries.is_empty() && v3_snap.provenance.is_none());
+
+        let mut v99_bytes = v3_bytes.clone();
+        v99_bytes[4] = 99;
+        let v99_path = dir.path().join("v99.bdlt");
+        std::fs::write(&v99_path, &v99_bytes).unwrap();
+        assert!(Snapshot::read_from_path(&v99_path).is_err());
+
+        // Oversized entry count, tag count, and string length caps (> MAX) must fail closed.
+        let encode_v3 = |payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(MAGIC);
+            b.push(FORMAT_VERSION_V3);
+            let mut enc = zstd::Encoder::new(&mut b, 1).unwrap();
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap();
+            b
+        };
+        assert!(Snapshot::read_binary_after_magic(&encode_v3(&((MAX_BDLT_ENTRIES as u64) + 1).to_le_bytes())[4..]).is_err());
+        let mut huge_str = Vec::new();
+        huge_str.extend_from_slice(&1u64.to_le_bytes());
+        huge_str.extend_from_slice(&((MAX_BDLT_STR_BYTES as u32) + 1).to_le_bytes());
+        assert!(Snapshot::read_binary_after_magic(&encode_v3(&huge_str)[4..]).is_err());
+        let mut huge_tags = Vec::new();
+        huge_tags.extend_from_slice(&1u64.to_le_bytes());
+        write_str(&mut huge_tags, "//a:t").unwrap();
+        huge_tags.extend_from_slice(&[0u8; 32]);
+        huge_tags.push(1u8); // Rule
+        write_str(&mut huge_tags, "rust_library").unwrap();
+        huge_tags.extend_from_slice(&((MAX_BDLT_TAGS_PER_ENTRY as u32) + 1).to_le_bytes());
+        assert!(Snapshot::read_binary_after_magic(&encode_v3(&huge_tags)[4..]).is_err());
+    }
     // Atomic publication, concurrency, and provenance roundtrip tests live in
     // `tests/nemesis_system.rs` and `tests/nemesis_model.rs`.
 }

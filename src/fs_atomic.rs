@@ -93,3 +93,47 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         w.write_all(bytes)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_creates_nested_parents_skips_existing_tmp_and_fails_non_eexist() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Creates missing nested parent directories and writes exact bytes.
+        let nested = dir.path().join("a/b/out.bin");
+        write_atomic_bytes(&nested, b"hello-atomic").unwrap();
+        assert_eq!(fs::read(&nested).unwrap(), b"hello-atomic");
+
+        // 2. Colliding pre-existing file/symlink at next TMP_SEQ is skipped cleanly via O_EXCL.
+        let pid = std::process::id();
+        let next_seq = TMP_SEQ.load(Ordering::Relaxed);
+        let collider = dir.path().join(format!(".hit.bin.tmp.{pid}.{next_seq}"));
+        fs::write(&collider, b"keep-me").unwrap();
+        let target = dir.path().join("hit.bin");
+        write_atomic_bytes(&target, b"fresh-data").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh-data");
+        assert_eq!(fs::read(&collider).unwrap(), b"keep-me");
+
+        // 3. Non-AlreadyExists open error (read-only parent dir) fails fast without looping.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.path().join("readonly");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let seq_before = TMP_SEQ.load(Ordering::Relaxed);
+            let err = write_atomic_bytes(&ro_dir.join("child"), b"x").unwrap_err();
+            let seq_after = TMP_SEQ.load(Ordering::Relaxed);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                seq_after - seq_before,
+                1,
+                "non-AlreadyExists error must fail on first attempt without retrying"
+            );
+        }
+    }
+}

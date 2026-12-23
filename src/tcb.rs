@@ -181,7 +181,7 @@ pub fn ext_repo_matches(canonical_name: &str, changed_repo: &str) -> bool {
             || canonical_name
                 .split(['+', '~'])
                 .next()
-                .is_some_and(|b| !b.is_empty() && b == changed_repo)
+                .is_some_and(|b| b == changed_repo)
             || canonical_name
                 .strip_suffix(changed_repo)
                 .is_some_and(|p| p.ends_with('+') || p.ends_with('~')))

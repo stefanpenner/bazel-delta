@@ -97,5 +97,17 @@ mod tests {
         assert!(matches_glob("rbe/**/*.bzl", "rbe/defs.bzl"));
         assert!(matches_glob("rbe/**/*.bzl", "rbe/sub/defs.bzl"));
         assert!(!matches_glob("rbe/**/*.bzl", "rbe/sub/defs.rs"));
+        // Trailing `**` / `*` matching zero remaining segments/chars + multi-star backtracking.
+        assert!(matches_glob("rbe/**", "rbe"));
+        assert!(matches_glob("rbe/**/**", "rbe"));
+        assert!(matches_glob("a/**/b/**/c", "a/x/b/y/b/z/c"));
+        assert!(!matches_glob("a/**/b/**/c", "a/x/b/y/b/z/d"));
+        assert!(matches_glob("foo*", "foo"));
+        assert!(matches_glob("foo**", "foo"));
+        assert!(matches_glob("a*b*c", "axbxbxc"));
+        assert!(!matches_glob("a*b*c", "axbxbxd"));
+        // Backtracking when `star_pi` is at index > 1 (distinguishes `sp + 1` from `sp * 1`).
+        assert!(!matches_glob("x/y/**/z", "x/y/a/b"));
+        assert!(!matches_glob("ab*c", "abxy"));
     }
 }

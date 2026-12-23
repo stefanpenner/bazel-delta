@@ -72,16 +72,7 @@ impl Csr {
 
     #[inline]
     pub fn neighbors(&self, u: usize) -> &[u32] {
-        if u + 1 >= self.offsets.len() {
-            return &[];
-        }
-        let s = self.offsets[u] as usize;
-        let e = self.offsets[u + 1] as usize;
-        if s <= e && e <= self.edges.len() {
-            &self.edges[s..e]
-        } else {
-            &[]
-        }
+        csr_neighbors(&self.offsets, &self.edges, u)
     }
 
     pub fn validate(
@@ -123,6 +114,19 @@ pub fn validate_csr_raw(
         return err(format!("edge {bad} >= {max_edge_val}"));
     }
     Ok(())
+}
+
+#[inline]
+pub fn csr_neighbors<'a>(offsets: &'a [u32], edges: &'a [u32], node: usize) -> &'a [u32] {
+    if node.checked_add(1).is_none_or(|n1| n1 >= offsets.len()) {
+        return &[];
+    }
+    let (s, e) = (offsets[node] as usize, offsets[node + 1] as usize);
+    if s <= e && e <= edges.len() {
+        &edges[s..e]
+    } else {
+        &[]
+    }
 }
 
 pub fn read_csr(
@@ -323,5 +327,49 @@ mod tests {
     #[test]
     fn crc32_matches_standard_check_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee_two_part(b"1234", b"56789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn csr_and_cursor_boundary_invariants() {
+        let empty = Csr::default();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert!(empty.neighbors(0).is_empty());
+        assert!(empty.neighbors(usize::MAX).is_empty());
+
+        let csr = Csr::from_adj(&[vec![1, 2], vec![]]);
+        assert_eq!(csr.len(), 2);
+        assert!(!csr.is_empty());
+        assert_eq!(csr.neighbors(0), &[1, 2]);
+        assert!(csr.neighbors(1).is_empty());
+        assert!(csr.neighbors(2).is_empty());
+        let bad_inv = Csr {
+            offsets: vec![0, 2, 1],
+            edges: vec![0, 0],
+        };
+        assert!(bad_inv.neighbors(1).is_empty());
+        let bad_oob = Csr {
+            offsets: vec![0, 5],
+            edges: vec![0, 0],
+        };
+        assert!(bad_oob.neighbors(0).is_empty());
+
+        // Cursor::pos, read_u8, and read_checked_count (kills `/` -> `*` OOM guard bypass).
+        let mut buf = Vec::new();
+        buf.push(0xAB);
+        write_u32(&mut buf, 2);
+        buf.extend_from_slice(&[0u8; 8]);
+        let mut cur = Cursor::new(&buf, "TEST");
+        assert_eq!(cur.pos(), 0);
+        assert_eq!(cur.read_u8().unwrap(), 0xAB);
+        assert_eq!(cur.pos(), 1);
+        assert_eq!(cur.read_checked_count("ok", 4).unwrap(), 2);
+
+        let mut bad_buf = Vec::new();
+        write_u32(&mut bad_buf, 3); // claims 3 × 4 = 12 bytes, only 8 bytes follow!
+        bad_buf.extend_from_slice(&[0u8; 8]);
+        let mut bad_cur = Cursor::new(&bad_buf, "TEST");
+        assert!(bad_cur.read_checked_count("too_many", 4).is_err());
     }
 }
