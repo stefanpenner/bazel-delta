@@ -1196,20 +1196,15 @@ fn collect_symlink_aliases(
             let Ok(target) = std::fs::read_link(&cur) else {
                 break;
             };
-            let next_base = if target.is_absolute() {
-                target
-            } else {
-                cur.parent().unwrap_or(root).join(target)
-            };
-            // Re-assemble `next_base` + remaining path components and continue walking!
-            let mut next_full = next_base;
-            for tail in &rem[idx + 1..] {
-                next_full.push(tail);
-            }
             // If the target itself resolves inside `canon_root`, record its path and keep walking
             // from its parent so multi-hop chains are completely traced.
-            if let Ok(resolved_prefix) = std::fs::canonicalize(cur.parent().unwrap_or(root))
-                .map(|p| p.join(std::fs::read_link(&cur).unwrap_or_default()))
+            let parent_dir = cur.parent().unwrap_or(root);
+            let resolved_prefix = if target.is_absolute() {
+                Ok(target)
+            } else {
+                std::fs::canonicalize(parent_dir).map(|p| p.join(&target))
+            };
+            if let Ok(resolved_prefix) = resolved_prefix
                 && let Some(norm) = normalize_lexical_under_root(&resolved_prefix, canon_root)
             {
                 let mut rest_rel = norm;

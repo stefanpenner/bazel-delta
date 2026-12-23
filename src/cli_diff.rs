@@ -20,10 +20,10 @@ use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::label::parse_label;
 use bazel_delta::policy::{
-    BaselineMatch, SnapshotAdmission, admit_base_snapshot, capture_clean_attribution,
-    discover_global_seeds, observe_git_revision_state, resolve_baseline_match_against,
-    resolve_expected_index_flags, snapshot_flags_fingerprint_for_workspace,
-    verify_clean_attribution_stable,
+    BaselineMatch, SnapshotAdmission, WorkspaceScope, WorktreeProbe, admit_base_snapshot,
+    capture_clean_attribution, discover_global_seeds, observe_git_revision_state,
+    probe_git_worktree, resolve_baseline_match_against, resolve_expected_index_flags_with_scope,
+    snapshot_flags_fingerprint_for_workspace, verify_clean_attribution_stable,
 };
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotFormat, SnapshotProvenance, try_diff_snapshots,
@@ -163,17 +163,31 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
     let mut extra_full_globs = args.full_if.clone();
     extra_full_globs.extend(ws_seeds.posix_paths);
 
-    // Resolve and freeze Git endpoints ONCE at command entry in ONE batched `cat-file` spawn:
+    // Resolve and freeze Git endpoints + workspace scope CONCURRENTLY at command entry:
     // rejects empty, option-shaped, or unresolvable refs before any engine invokes `git diff`.
     if let Some(h) = resolved.head.as_deref()
         && h.trim().is_empty()
     {
         anyhow::bail!("explicit --head revision must not be empty");
     }
-    let mut batch_objs = resolve_git_objects_batch(
-        &args.workspace_path,
-        &[Some(resolved.base.as_str()), resolved.head.as_deref()],
-    );
+    let (ws_scope, mut batch_objs) = std::thread::scope(|s| {
+        let h_probe = s.spawn(|| match probe_git_worktree(&args.workspace_path) {
+            WorktreeProbe::InsideWorkTree { scope, .. } => scope,
+            WorktreeProbe::NotGit => WorkspaceScope::NotGit,
+            WorktreeProbe::Unavailable(reason) => WorkspaceScope::Invalid(reason),
+        });
+        let h_objs = s.spawn(|| {
+            resolve_git_objects_batch(
+                &args.workspace_path,
+                &[Some(resolved.base.as_str()), resolved.head.as_deref()],
+            )
+        });
+        let sc = h_probe
+            .join()
+            .unwrap_or_else(|_| WorkspaceScope::Invalid("probe panicked".into()));
+        let objs = h_objs.join().unwrap_or_else(|_| vec![None, None]);
+        (sc, objs)
+    });
     let head_obj = batch_objs.pop().flatten();
     let base_obj = batch_objs.pop().flatten().ok_or_else(|| {
         anyhow::anyhow!("failed to resolve verified Git base revision `{}`", resolved.base)
@@ -189,6 +203,7 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
 
     let out = if let Some(fast) = try_tgr1_fast_path(
         &args.workspace_path,
+        &ws_scope,
         &base_obj,
         frozen_head.as_deref(),
         args.git_mq,
@@ -235,6 +250,7 @@ pub fn run_diff(args: DiffArgs) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn try_tgr1_fast_path(
     workspace_path: &Path,
+    ws_scope: &WorkspaceScope,
     base_obj: &VerifiedGitObject,
     frozen_head: Option<&str>,
     git_mq: bool,
@@ -262,8 +278,8 @@ fn try_tgr1_fast_path(
     } else {
         Vec::new()
     };
-    let effective_flags_hash = resolve_expected_index_flags(
-        workspace_path,
+    let effective_flags_hash = resolve_expected_index_flags_with_scope(
+        ws_scope,
         flags_hash,
         std::env::var("MQ_SKR1_FLAGS_HASH").ok(),
         platforms,
@@ -274,11 +290,20 @@ fn try_tgr1_fast_path(
         || include_manual;
     // Only bypass TGR1 when the caller explicitly asked to write a head snapshot;
     // implicit `--git-mq` `MQ_LOCAL_BLOB_DIR` / `MQ_SNAPSHOT_DIR` paths are fallback caches.
-    if !explicit_write_head_snapshot
-        && workspace_wide_query
-        && !auto_skr1_candidates.is_empty()
-        && let Ok((pr_changes, gitlink_paths)) =
-            git_name_status_with_gitlinks(workspace_path, frozen_base, frozen_head)
+    if explicit_write_head_snapshot || !workspace_wide_query || auto_skr1_candidates.is_empty() {
+        return None;
+    }
+    // Overlap `git diff --raw` with decoding the primary TGR1 index!
+    let (diff_res, first_rev_idx) = std::thread::scope(|s| {
+        let h_diff = s.spawn(|| git_name_status_with_gitlinks(workspace_path, frozen_base, frozen_head));
+        let h_idx = s.spawn(|| ReverseIndex::read_from_path(&auto_skr1_candidates[0]).ok());
+        let d = h_diff
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("git diff thread panicked")));
+        let idx = h_idx.join().ok().flatten();
+        (d, idx)
+    });
+    if let Ok((pr_changes, gitlink_paths)) = diff_res
         && let Ok(canon_pr) = canonicalize_file_changes(&pr_changes)
         && let Ok(lock_change) = if canon_pr
             .iter()
@@ -314,9 +339,18 @@ fn try_tgr1_fast_path(
             LockChange::Unchanged | LockChange::Global => Vec::new(),
         };
 
-        for skr1_path in &auto_skr1_candidates {
-            let Ok(rev_idx) = ReverseIndex::read_from_path(skr1_path) else {
-                continue;
+        let mut first_idx_slot = first_rev_idx;
+        for (cand_i, skr1_path) in auto_skr1_candidates.iter().enumerate() {
+            let rev_idx = if cand_i == 0 {
+                let Some(idx) = first_idx_slot.take() else {
+                    continue;
+                };
+                idx
+            } else {
+                let Ok(idx) = ReverseIndex::read_from_path(skr1_path) else {
+                    continue;
+                };
+                idx
             };
             // Workspace-wide diff requires complete universe + target metadata.
             if !rev_idx.has_workspace_complete() {

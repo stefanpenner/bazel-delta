@@ -527,6 +527,51 @@ fn nearest_nonroot_pkg(
 // and `nemesis_mq_metamorphic_and_fallback_conservatism` across BuildGraph, SKR1, and TGR1.
 
 
+/// Pre-observed Git worktree + revision state shared across all `mq-impact` reverse-index
+/// candidates (eliminates redundant Git probes per candidate and overlaps cleanly with TGR1 load).
+#[derive(Debug, Clone)]
+pub struct PrecheckedMqGit {
+    pub probe: crate::policy::WorktreeProbe,
+    pub rev: Option<crate::policy::GitRevisionState>,
+    pub base_obj: Option<crate::policy::VerifiedGitObject>,
+}
+
+impl PrecheckedMqGit {
+    pub fn observe(workspace: &Path, base_sha: &str) -> Self {
+        let probe = crate::policy::probe_git_worktree(workspace);
+        match &probe {
+            crate::policy::WorktreeProbe::InsideWorkTree { .. } => {
+                let (rev, base_obj, _) = crate::policy::observe_git_revision_state_with_probe(
+                    workspace,
+                    &probe,
+                    Some(base_sha),
+                    None,
+                );
+                Self {
+                    probe,
+                    rev: Some(rev),
+                    base_obj,
+                }
+            }
+            _ => Self {
+                probe,
+                rev: None,
+                base_obj: None,
+            },
+        }
+    }
+
+    pub fn workspace_scope(&self) -> crate::policy::WorkspaceScope {
+        match &self.probe {
+            crate::policy::WorktreeProbe::InsideWorkTree { scope, .. } => scope.clone(),
+            crate::policy::WorktreeProbe::NotGit => crate::policy::WorkspaceScope::NotGit,
+            crate::policy::WorktreeProbe::Unavailable(reason) => {
+                crate::policy::WorkspaceScope::Invalid(reason.clone())
+            }
+        }
+    }
+}
+
 pub fn evaluate_mq_batch_tgr1(
     idx: &Tgr1Index,
     workspace: &Path,
@@ -534,6 +579,27 @@ pub fn evaluate_mq_batch_tgr1(
     cfg: &MqImpactConfig,
     changes: &[ImpactChange],
     expected_flags_hash: Option<&str>,
+) -> Result<BTreeMap<String, ItemImpact>> {
+    let git_ctx = PrecheckedMqGit::observe(workspace, base_sha);
+    evaluate_mq_batch_tgr1_with_git(
+        idx,
+        workspace,
+        base_sha,
+        cfg,
+        changes,
+        expected_flags_hash,
+        &git_ctx,
+    )
+}
+
+pub fn evaluate_mq_batch_tgr1_with_git(
+    idx: &Tgr1Index,
+    workspace: &Path,
+    base_sha: &str,
+    cfg: &MqImpactConfig,
+    changes: &[ImpactChange],
+    expected_flags_hash: Option<&str>,
+    git_ctx: &PrecheckedMqGit,
 ) -> Result<BTreeMap<String, ItemImpact>> {
     if (idx.feature_flags() & TGR1_FEAT_TARGET_META) == 0 {
         bail!("TGR1 index lacks FEAT_TARGET_META; falling back to Bazel for mq-impact");
@@ -578,19 +644,15 @@ pub fn evaluate_mq_batch_tgr1(
 
     // AX-GIT-07 & P0-06/P0-07: Distinguish genuine non-Git directories from broken/unborn Git
     // repos; inside a Git worktree require verified HEAD alignment AND clean non-sparse tree
-    // BEFORE reading workspace seeds or `workspace.join(norm).exists()` (reusing one probe!).
-    let probe = crate::policy::probe_git_worktree(workspace);
-    let (eval_base_sha, canon_drift) = match &probe {
+    // BEFORE reading workspace seeds or `workspace.join(norm).exists()` (reusing `git_ctx`!).
+    let (eval_base_sha, canon_drift) = match &git_ctx.probe {
         crate::policy::WorktreeProbe::Unavailable(reason) => {
             bail!("Git workspace unavailable for TGR1 mq-impact: {reason}");
         }
         crate::policy::WorktreeProbe::InsideWorkTree { .. } => {
-            let (rev, base_obj, _) = crate::policy::observe_git_revision_state_with_probe(
-                workspace,
-                &probe,
-                Some(base_sha),
-                None,
-            );
+            let Some(rev) = git_ctx.rev.as_ref() else {
+                bail!("missing Git revision observation for worktree");
+            };
             let Some(head_sha) = rev.checkout_head_sha.as_deref() else {
                 bail!("workspace HEAD could not be resolved (unborn or corrupt Git HEAD)");
             };
@@ -604,7 +666,9 @@ pub fn evaluate_mq_batch_tgr1(
                 bail!("workspace is dirty, sparse, or has skip-worktree/assume-unchanged entries");
             }
             // Use the ALREADY-VERIFIED frozen base object observed above (0 extra spawns on exact hit!).
-            let base_obj = base_obj
+            let base_obj = git_ctx
+                .base_obj
+                .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("requested base_sha `{base_sha}` could not be resolved"))?;
             match crate::policy::resolve_baseline_match_against(workspace, idx.baseline_sha(), &base_obj)
             {

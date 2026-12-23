@@ -26,6 +26,13 @@ pub fn reset_git_spawn_count() {
     GIT_SPAWN_COUNT.with(|c| c.set(0));
 }
 
+/// Rolls `delta` spawns from a scoped worker thread back into the calling thread's counter.
+pub(crate) fn add_git_spawns(delta: u64) {
+    if delta > 0 {
+        GIT_SPAWN_COUNT.with(|c| c.set(c.get().saturating_add(delta)));
+    }
+}
+
 /// Creates a `git` command anchored at `workspace` with replacement objects disabled
 /// (`--no-replace-objects`) so local `refs/replace/*` can never spoof immutable OIDs.
 fn git_cmd(workspace: &Path) -> Command {
@@ -725,8 +732,9 @@ pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p } else { workspace.join(p) })
 }
 
-/// Checks working-tree cleanliness using an already-probed `(toplevel, scope)` (3 Git spawns:
-/// sparse config + repo-wide `ls-files -v -z` + `status --porcelain=v1 -z`).
+/// Checks working-tree cleanliness using an already-probed `(toplevel, scope)` by running the
+/// 3 independent read-only Git checks (`config core.sparseCheckout`, repo-wide `ls-files -v -z`,
+/// and `status --porcelain=v1 -z`) concurrently in a `std::thread::scope`.
 pub fn git_workspace_is_clean_with_probe(
     workspace: &Path,
     toplevel: &Path,
@@ -738,10 +746,49 @@ pub fn git_workspace_is_clean_with_probe(
         WorkspaceScope::NotGit | WorkspaceScope::Invalid(_) => return false,
     };
 
+    let ((sparse_res, s1), (ls_res, s2), (status_res, s3)) = std::thread::scope(|s| {
+        let h_sparse = s.spawn(|| {
+            reset_git_spawn_count();
+            let out = git_cmd(toplevel)
+                .args(["config", "--bool", "core.sparseCheckout"])
+                .output();
+            (out, git_spawn_count())
+        });
+        let h_ls = s.spawn(|| {
+            reset_git_spawn_count();
+            let out = git_cmd(toplevel).args(["ls-files", "-v", "-z"]).output();
+            (out, git_spawn_count())
+        });
+        let h_status = s.spawn(|| {
+            reset_git_spawn_count();
+            let out = git_cmd(toplevel)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--ignore-submodules=none",
+                ])
+                .output();
+            (out, git_spawn_count())
+        });
+        let r1 = h_sparse.join().unwrap_or_else(|_| {
+            (Err(std::io::Error::other("sparse check panicked")), 0)
+        });
+        let r2 = h_ls
+            .join()
+            .unwrap_or_else(|_| (Err(std::io::Error::other("ls-files panicked")), 0));
+        let r3 = h_status
+            .join()
+            .unwrap_or_else(|_| (Err(std::io::Error::other("git status panicked")), 0));
+        (r1, r2, r3)
+    });
+    add_git_spawns(s1 + s2 + s3);
+
     // 1. Reject sparse checkouts (`core.sparseCheckout=true`), which omit tracked packages cleanly.
-    if let Ok(sparse_out) = git_cmd(toplevel)
-        .args(["config", "--bool", "core.sparseCheckout"])
-        .output()
+    if let Ok(sparse_out) = sparse_res
         && sparse_out.status.success()
         && String::from_utf8_lossy(&sparse_out.stdout).trim() == "true"
     {
@@ -751,7 +798,7 @@ pub fn git_workspace_is_clean_with_probe(
     // 2. Scan the ENTIRE repository index with NUL-delimited `git ls-files -v -z`:
     //    only ordinary uppercase `H ` records are clean; reject skip-worktree (`S`/`s`),
     //    assume-unchanged (any lowercase flag `h`/`s`/`r`/`c`/`k`/`m`), and any unexpected tag!
-    let Ok(ls_out) = git_cmd(toplevel).args(["ls-files", "-v", "-z"]).output() else {
+    let Ok(ls_out) = ls_res else {
         return false;
     };
     if !ls_out.status.success() {
@@ -767,18 +814,7 @@ pub fn git_workspace_is_clean_with_probe(
     }
 
     // 3. Check working tree + untracked + submodules with NUL-delimited porcelain output.
-    let Ok(out) = git_cmd(toplevel)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ])
-        .output()
-    else {
+    let Ok(out) = status_res else {
         return false;
     };
     if !out.status.success() {

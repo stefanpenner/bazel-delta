@@ -438,7 +438,7 @@ pub fn verify_clean_attribution_stable(
 }
 
 /// Observes `HEAD`, optional `base`/`head` verified OIDs, checkout alignment, and cleanliness
-/// in a single batched `cat-file` spawn + single `rev-parse` probe.
+/// concurrently (overlapping `cat-file --batch-check` with the 3 parallel cleanliness checks!).
 pub fn observe_git_revision_state_with_probe(
     workspace: &Path,
     probe: &WorktreeProbe,
@@ -447,7 +447,28 @@ pub fn observe_git_revision_state_with_probe(
 ) -> (GitRevisionState, Option<VerifiedGitObject>, Option<VerifiedGitObject>) {
     let base_arg = base.map(str::trim).filter(|s| !s.is_empty());
     let head_arg = head.map(str::trim).filter(|s| !s.is_empty());
-    let mut resolved = resolve_git_objects_batch(workspace, &[Some("HEAD"), base_arg, head_arg]);
+
+    let (mut resolved, clean_probe) = std::thread::scope(|s| {
+        let h_objs = s.spawn(|| {
+            reset_git_spawn_count();
+            let r = resolve_git_objects_batch(workspace, &[Some("HEAD"), base_arg, head_arg]);
+            (r, git_spawn_count())
+        });
+        let h_clean = s.spawn(|| {
+            reset_git_spawn_count();
+            let c = match probe {
+                WorktreeProbe::InsideWorkTree { toplevel, scope } => {
+                    git_workspace_is_clean_with_probe(workspace, toplevel, scope)
+                }
+                _ => false,
+            };
+            (c, git_spawn_count())
+        });
+        let (r, s1) = h_objs.join().unwrap_or_else(|_| (vec![None, None, None], 0));
+        let (c, s2) = h_clean.join().unwrap_or((false, 0));
+        crate::git::add_git_spawns(s1 + s2);
+        (r, c)
+    });
     let head_obj = resolved.pop().flatten();
     let base_obj = resolved.pop().flatten();
     let checkout_obj = resolved.pop().flatten();
@@ -471,12 +492,7 @@ pub fn observe_git_revision_state_with_probe(
         },
         _ => false,
     };
-    let workspace_clean = match (checkout_head_sha.is_some(), probe) {
-        (true, WorktreeProbe::InsideWorkTree { toplevel, scope }) => {
-            git_workspace_is_clean_with_probe(workspace, toplevel, scope)
-        }
-        _ => false,
-    };
+    let workspace_clean = checkout_head_sha.is_some() && clean_probe;
     let state = GitRevisionState {
         base_sha: base_obj.as_ref().map(|o| o.oid.clone()),
         head_sha: head_obj.as_ref().map(|o| o.oid.clone()),
@@ -520,8 +536,8 @@ pub struct SnapshotAnalysisOptions<'a> {
     pub extra_seed_paths: &'a [PathBuf],
 }
 
-fn append_workspace_scope(base: String, workspace: &Path) -> String {
-    match git_workspace_scope(workspace) {
+fn append_workspace_scope_from(base: String, scope: &WorkspaceScope) -> String {
+    match scope {
         WorkspaceScope::Root | WorkspaceScope::NotGit => base,
         WorkspaceScope::Nested(prefix) => {
             let mut h = blake3::Hasher::new();
@@ -540,6 +556,10 @@ fn append_workspace_scope(base: String, workspace: &Path) -> String {
             format!("{base}|ws_invalid:{}", &hex.as_str()[..16])
         }
     }
+}
+
+fn append_workspace_scope(base: String, workspace: &Path) -> String {
+    append_workspace_scope_from(base, &git_workspace_scope(workspace))
 }
 
 /// Workspace-scoped snapshot flags fingerprint: binds non-default query/hash options and nested
@@ -655,10 +675,10 @@ pub fn index_flags_fingerprint_for_workspace(
     append_workspace_scope(base, workspace)
 }
 
-/// Single shared consumer policy for deriving the expected `TGR1` `flags_hash` in `diff` and
-/// `mq-impact`, avoiding duplicated scoping branches across CLI subcommands.
-pub fn resolve_expected_index_flags(
-    workspace: &Path,
+/// Single shared consumer policy for deriving the expected `TGR1` `flags_hash` from an
+/// already-probed `WorkspaceScope` (zero extra Git spawns!).
+pub fn resolve_expected_index_flags_with_scope(
+    scope: &WorkspaceScope,
     cli_flags_hash: Option<String>,
     env_flags_hash: Option<String>,
     platforms: Option<&str>,
@@ -667,20 +687,32 @@ pub fn resolve_expected_index_flags(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| env_flags_hash.filter(|s| !s.trim().is_empty()))
         .or_else(|| platforms.map(str::to_string));
-    let needs_scope = matches!(
-        git_workspace_scope(workspace),
-        WorkspaceScope::Nested(_) | WorkspaceScope::Invalid(_)
-    );
+    let needs_scope = matches!(scope, WorkspaceScope::Nested(_) | WorkspaceScope::Invalid(_));
     match raw {
         Some(f) if f.contains("|ws:") || f.contains("|ws_invalid:") => Some(f),
-        Some(f) => Some(index_flags_fingerprint_for_workspace(workspace, &f, &[])),
-        None if needs_scope => Some(index_flags_fingerprint_for_workspace(
-            workspace,
-            "default",
-            &[],
+        Some(f) => Some(append_workspace_scope_from(
+            index_flags_fingerprint(&f, &[]),
+            scope,
         )),
+        None if needs_scope => Some(append_workspace_scope_from("default".to_string(), scope)),
         None => None,
     }
+}
+
+/// Single shared consumer policy for deriving the expected `TGR1` `flags_hash` in `diff` and
+/// `mq-impact`, avoiding duplicated scoping branches across CLI subcommands.
+pub fn resolve_expected_index_flags(
+    workspace: &Path,
+    cli_flags_hash: Option<String>,
+    env_flags_hash: Option<String>,
+    platforms: Option<&str>,
+) -> Option<String> {
+    resolve_expected_index_flags_with_scope(
+        &git_workspace_scope(workspace),
+        cli_flags_hash,
+        env_flags_hash,
+        platforms,
+    )
 }
 
 /// Returns true iff `q` is provably an additive union (`+`) of positive target patterns

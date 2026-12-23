@@ -368,7 +368,7 @@ impl InvertedActionIndex {
 
         // Populate known packages from target labels (`//pkg:name` -> `"pkg"`).
         for label in raw_targets.values() {
-            if let Some(pkg) = package_from_label(label) {
+            if let Some(pkg) = crate::label::package_of(label) {
                 idx.known_packages.insert(pkg.to_string());
             }
         }
@@ -877,15 +877,6 @@ fn resolve_fragment(
         memo.insert(fid, full);
     }
     memo.get(&id).cloned().unwrap_or_default()
-}
-
-fn package_from_label(label: &str) -> Option<&str> {
-    let rest = label
-        .strip_prefix("@@//")
-        .or_else(|| label.strip_prefix("@//"))
-        .or_else(|| label.strip_prefix("//"))?;
-    let (pkg, _) = rest.split_once(':').unwrap_or((rest, ""));
-    Some(pkg)
 }
 
 fn is_workspace_source_execpath(path: &str) -> bool {

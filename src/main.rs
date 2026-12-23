@@ -15,14 +15,15 @@ use bazel_delta::git::{canonicalize_file_changes, git_name_status_with_gitlinks}
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::mq_impact::{
-    ImpactRequest, ImpactResponse, MqImpactConfig, build_file_package,
-    run_mq_impact as query_mq_impact,
+    ImpactRequest, ImpactResponse, MqImpactConfig, PrecheckedMqGit, build_file_package,
+    evaluate_mq_batch_tgr1_with_git, run_mq_impact as query_mq_impact,
 };
 use bazel_delta::policy::{
     SnapshotAnalysisOptions, WorkspaceScope, capture_clean_attribution, discover_global_seeds,
     git_tree_sha, git_workspace_scope, index_flags_fingerprint_for_workspace,
-    is_workspace_complete_query, observe_git_revision_state, resolve_expected_index_flags,
-    resolve_git_object, snapshot_flags_fingerprint_full, verify_clean_attribution_stable,
+    is_workspace_complete_query, observe_git_revision_state,
+    resolve_expected_index_flags_with_scope, resolve_git_object, snapshot_flags_fingerprint_full,
+    verify_clean_attribution_stable,
 };
 use bazel_delta::skr1::{FEAT_WORKSPACE_COMPLETE, Skr1Index};
 use bazel_delta::snapshot::{
@@ -755,45 +756,67 @@ fn run_mq_impact(args: MqImpactArgs) -> Result<()> {
     } else {
         cli_diff::discover_mq_skr1_candidates(&workspace_path)
     };
-    let effective_flags_hash = resolve_expected_index_flags(
-        &workspace_path,
-        flags_hash,
-        std::env::var("MQ_SKR1_FLAGS_HASH").ok(),
-        None,
-    );
     let mut skr1_resp = None;
-    for p in &skr1_candidates {
-        let Ok(idx) = ReverseIndex::read_from_path(p) else {
-            continue;
-        };
-        match idx.evaluate_mq_batch(
-            &workspace_path,
-            &req.base_sha,
-            &cfg,
-            &req.changes,
-            effective_flags_hash.as_deref(),
-        ) {
-            Ok(results) => {
-                info!(
-                    items = results.len(),
-                    elapsed_us = t0.elapsed().as_micros(),
-                    format = idx.format_name(),
-                    skr1 = %p.display(),
-                    "computed git-mq batch impact via reverse index (0 Bazel calls)"
-                );
-                skr1_resp = Some(ImpactResponse {
-                    schema_version: 1,
-                    results,
-                });
-                break;
-            }
-            Err(err) => {
-                info!(
-                    skr1 = %p.display(),
-                    format = idx.format_name(),
-                    reason = %err,
-                    "reverse-index mq-impact candidate fell back"
-                );
+    if !skr1_candidates.is_empty() {
+        // Overlap Git worktree/cleanliness/OID observation with loading the primary TGR1 index!
+        let (git_ctx, mut first_idx_slot) = std::thread::scope(|s| {
+            let h_git = s.spawn(|| PrecheckedMqGit::observe(&workspace_path, &req.base_sha));
+            let h_idx = s.spawn(|| ReverseIndex::read_from_path(&skr1_candidates[0]).ok());
+            let g = h_git
+                .join()
+                .unwrap_or_else(|_| PrecheckedMqGit::observe(&workspace_path, &req.base_sha));
+            let idx = h_idx.join().ok().flatten();
+            (g, idx)
+        });
+        let effective_flags_hash = resolve_expected_index_flags_with_scope(
+            &git_ctx.workspace_scope(),
+            flags_hash,
+            std::env::var("MQ_SKR1_FLAGS_HASH").ok(),
+            None,
+        );
+        for (cand_i, p) in skr1_candidates.iter().enumerate() {
+            let idx = if cand_i == 0 {
+                let Some(idx) = first_idx_slot.take() else {
+                    continue;
+                };
+                idx
+            } else {
+                let Ok(idx) = ReverseIndex::read_from_path(p) else {
+                    continue;
+                };
+                idx
+            };
+            match evaluate_mq_batch_tgr1_with_git(
+                &idx.index,
+                &workspace_path,
+                &req.base_sha,
+                &cfg,
+                &req.changes,
+                effective_flags_hash.as_deref(),
+                &git_ctx,
+            ) {
+                Ok(results) => {
+                    info!(
+                        items = results.len(),
+                        elapsed_us = t0.elapsed().as_micros(),
+                        format = idx.format_name(),
+                        skr1 = %p.display(),
+                        "computed git-mq batch impact via reverse index (0 Bazel calls)"
+                    );
+                    skr1_resp = Some(ImpactResponse {
+                        schema_version: 1,
+                        results,
+                    });
+                    break;
+                }
+                Err(err) => {
+                    info!(
+                        skr1 = %p.display(),
+                        format = idx.format_name(),
+                        reason = %err,
+                        "reverse-index mq-impact candidate fell back"
+                    );
+                }
             }
         }
     }
