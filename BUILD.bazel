@@ -14,7 +14,7 @@ rust_library(
     ),
     crate_name = "bazel_delta",
     edition = "2024",
-    version = "0.2.0",
+    version = "0.3.0",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
 )
@@ -26,7 +26,7 @@ rust_binary(
         "src/cli_diff.rs",
     ],
     edition = "2024",
-    version = "0.2.0",
+    version = "0.3.0",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [":bazel_delta"] + all_crate_deps(normal = True),
 )

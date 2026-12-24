@@ -139,7 +139,6 @@ bazel test --target_pattern_file=.mq/targets.txt
 - Pass `--skr1 <file-or-cache-dir>` to auto-detect **`TGR1` v1** or legacy **`SKR1` v2** (raw or `.zst`) with **0 Bazel calls** and automatic fail-closed Bazel fallback on miss or structural drift.
 - Pass `--include-manual` to include `manual` targets, `--include-suite <label>` to retain affected `manual` members of a `test_suite`, or `--json` for structured output.
 - Pass `--base-snapshot <path-or-url>` and `--write-head-snapshot <path>` for `O(N+M)` `BDLT` v3 Merkle-DAG snapshot chaining alongside live Bazel queries.
-- See [examples/ci-github-actions.yml](examples/ci-github-actions.yml) for a complete CI workflow.
 
 ## How Each Change Type Is Handled (`TGR1`)
 
