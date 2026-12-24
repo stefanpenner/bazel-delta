@@ -10,11 +10,11 @@
 //! - Scoped incremental patching (for `git-mq` landed batches)
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use prost::Message;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -142,8 +142,6 @@ pub struct PathFragment {
 
 /// Maximum single protobuf frame accepted from `bazel aquery --output=streamed_proto` (256 MiB).
 const MAX_AQUERY_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum stderr bytes captured from `bazel aquery` while draining concurrently (256 KiB).
-const MAX_AQUERY_STDERR_BYTES: usize = 256 * 1024;
 
 pub struct StreamedAqueryReader<R: BufRead> {
     reader: R,
@@ -783,56 +781,9 @@ pub fn query_action_index(
         "--noinclude_pruned_inputs"
     });
     cmd.arg(expr);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn `{bazel_bin} aquery`"))?;
-    let stdout = child.stdout.take().context("failed to capture aquery stdout")?;
-    // Drain stderr concurrently on a bounded background thread so verbose Bazel output
-    // can never deadlock the pipe while we stream stdout.
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            use std::io::Read as _;
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = err.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let rem = MAX_AQUERY_STDERR_BYTES.saturating_sub(buf.len());
-                if rem > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(rem)]);
-                }
-            }
-            buf
-        })
-    });
-    let reader = BufReader::with_capacity(1024 * 1024, stdout);
-    let decode_res = InvertedActionIndex::from_streamed_proto(reader, index_sha, flags_fingerprint);
-    let mut idx = match decode_res {
-        Ok(idx) => idx,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            return Err(e).context("failed to decode streamed_proto from bazel aquery");
-        }
-    };
-    let status = child.wait()?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        bail!(
-            "bazel aquery failed with status {}:\n{}",
-            status,
-            stderr.trim()
-        );
-    }
+    let (mut idx, _) = crate::bazel::run_streaming(&mut cmd, "bazel aquery", false, |out| {
+        Ok(InvertedActionIndex::from_streamed_proto(out, index_sha, flags_fingerprint)?)
+    })?;
     idx.includes_declared_inputs = include_pruned_inputs;
     Ok(idx)
 }

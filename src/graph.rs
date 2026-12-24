@@ -220,7 +220,7 @@ impl BuildGraph {
                 {
                     let full = root.join(&rel);
                     if std::fs::symlink_metadata(&full).is_ok() {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        let rel_str = crate::label::posix_path(&rel.to_string_lossy()).into_owned();
                         self.nodes[i].kind = TargetKind::SourceFile;
                         self.nodes[i].source_path = Some(full);
                         self.path_to_source_node.insert(rel_str, NodeId(i as u32));
@@ -243,7 +243,7 @@ impl BuildGraph {
                 .strip_prefix(root)
                 .or_else(|_| sp.strip_prefix(&canon_root))
                 .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"));
+                .map(|p| crate::label::posix_path(&p.to_string_lossy()).into_owned());
 
             // R4-#8 & #9: Walk component-by-component to catch BOTH directory-component symlinks
             // (`p/vendor/input.txt` where `p/vendor -> ../shared`) AND intermediate symlink chain
@@ -253,7 +253,7 @@ impl BuildGraph {
             if let Ok(resolved) = std::fs::canonicalize(sp)
                 && let Ok(rel_target) = resolved.strip_prefix(&canon_root)
             {
-                let rel_str = rel_target.to_string_lossy().replace('\\', "/");
+                let rel_str = crate::label::posix_path(&rel_target.to_string_lossy()).into_owned();
                 if !rel_str.is_empty() && !aliases.contains(&rel_str) {
                     aliases.push(rel_str);
                 }
@@ -274,6 +274,7 @@ impl BuildGraph {
     /// Returns all `SourceFile` nodes directly matching `rel` OR pointing to `rel` (or an
     /// ancestor directory of `rel`) via a workspace symlink.
     pub fn source_nodes_for_path(&self, rel: &str) -> Vec<NodeId> {
+        let rel = &*crate::label::posix_path(rel);
         let mut out = Vec::new();
         if let Some(&id) = self.path_to_source_node.get(rel) {
             out.push(id);
@@ -337,7 +338,7 @@ impl BuildGraph {
                         if let Some(rel) = parsed.to_workspace_rel_path() {
                             let full = root.join(&rel);
                             if full.is_file() {
-                                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                let rel_str = crate::label::posix_path(&rel.to_string_lossy()).into_owned();
                                 self.nodes[idx].kind = TargetKind::SourceFile;
                                 self.nodes[idx].source_path = Some(full);
                                 self.path_to_source_node.insert(rel_str, dep_id);
@@ -473,7 +474,7 @@ impl BuildGraph {
                     // Register workspace-relative path for fast changed-file -> target lookup.
                     if let Some(parsed) = parse_label(name) {
                         if let Some(rel) = parsed.to_workspace_rel_path() {
-                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            let rel_str = crate::label::posix_path(&rel.to_string_lossy()).into_owned();
                             self.path_to_source_node.insert(rel_str, id);
                         }
                     }
@@ -1152,7 +1153,7 @@ fn feed_str(h: &mut blake3::Hasher, s: &str) {
 /// Walks `sp` component-by-component from `root` to record every workspace-internal symlink
 /// encountered along the path (both directory-component symlinks like `p/vendor -> ../shared`
 /// and intermediate symlink chains like `p/input -> ../links/current -> ../data/a`).
-fn collect_symlink_aliases(
+pub(crate) fn collect_symlink_aliases(
     root: &std::path::Path,
     canon_root: &std::path::Path,
     sp: &std::path::Path,
@@ -1188,7 +1189,7 @@ fn collect_symlink_aliases(
                 && let Ok(rel_parent) = canon_parent.strip_prefix(canon_root)
                 && let Some(fname) = cur.file_name()
             {
-                let link_rel = rel_parent.join(fname).to_string_lossy().replace('\\', "/");
+                let link_rel = crate::label::posix_path(&rel_parent.join(fname).to_string_lossy()).into_owned();
                 if !link_rel.is_empty() && !out.contains(&link_rel) {
                     out.push(link_rel);
                 }
@@ -1211,7 +1212,7 @@ fn collect_symlink_aliases(
                 for tail in &rem[idx + 1..] {
                     rest_rel.push(tail);
                 }
-                let s = rest_rel.to_string_lossy().replace('\\', "/");
+                let s = crate::label::posix_path(&rest_rel.to_string_lossy()).into_owned();
                 if !s.is_empty() && !out.contains(&s) {
                     out.push(s);
                 }

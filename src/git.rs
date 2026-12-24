@@ -34,11 +34,14 @@ pub(crate) fn add_git_spawns(delta: u64) {
 }
 
 /// Creates a `git` command anchored at `workspace` with replacement objects disabled
-/// (`--no-replace-objects`) so local `refs/replace/*` can never spoof immutable OIDs.
+/// (`--no-replace-objects`) so local `refs/replace/*` can never spoof immutable OIDs, and with
+/// untranslated messages because callers classify failures by their English text.
 fn git_cmd(workspace: &Path) -> Command {
     GIT_SPAWN_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let mut cmd = Command::new("git");
-    cmd.current_dir(workspace).arg("--no-replace-objects");
+    cmd.current_dir(workspace)
+        .env("LC_ALL", "C")
+        .arg("--no-replace-objects");
     cmd
 }
 
@@ -724,11 +727,12 @@ pub fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     if !out.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let raw = raw.strip_suffix('\n').unwrap_or(&raw);
     if raw.is_empty() {
         return None;
     }
-    let p = PathBuf::from(&raw);
+    let p = PathBuf::from(raw);
     Some(if p.is_absolute() { p } else { workspace.join(p) })
 }
 
@@ -788,10 +792,11 @@ pub fn git_workspace_is_clean_with_probe(
     add_git_spawns(s1 + s2 + s3);
 
     // 1. Reject sparse checkouts (`core.sparseCheckout=true`), which omit tracked packages cleanly.
-    if let Ok(sparse_out) = sparse_res
-        && sparse_out.status.success()
-        && String::from_utf8_lossy(&sparse_out.stdout).trim() == "true"
-    {
+    //    Exit code 1 means the key is unset. Any other failure proves nothing, so it is not clean.
+    let not_sparse = sparse_res.is_ok_and(|o| {
+        o.status.code() == Some(1) || (o.status.success() && o.stdout.trim_ascii() == b"false")
+    });
+    if !not_sparse {
         return false;
     }
 

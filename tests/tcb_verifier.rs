@@ -961,6 +961,7 @@ fn a01_deleted_globbed_source_without_base_snapshot_still_selects_consumer() {
         assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "-b", "main"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.email", "t@t.com"]);
     git(&["config", "user.name", "t"]);
     git(&["add", "."]);
@@ -1600,6 +1601,7 @@ fn r2_01_11_real_bazel_subpackage_boundary_and_mq_schema_version_e2e() {
         assert!(s.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&s.stderr));
     };
     git(&["init", "-q"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.email", "tcb@example.com"]);
     git(&["config", "user.name", "TCB"]);
     git(&["add", "."]);
@@ -1673,6 +1675,7 @@ fn real_bazel_stale_drift_symlinked_bzl_referent_fails_closed() {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     git(&["init", "-q"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.email", "tcb@example.com"]);
     git(&["config", "user.name", "TCB"]);
     // Settle MODULE.bazel.lock before baseline commit so workspace is clean.
@@ -1921,6 +1924,10 @@ fn strip_prod_comments_and_strings(src: &str) -> String {
 /// - `0` `unsafe` code
 /// - `0` raw `fs::write` outside `src/fs_atomic.rs` (no torn writes)
 /// - `0` `File::create` anywhere in `src/` (`fs_atomic.rs` uses `OpenOptions::create_new(true)`)
+/// - `0` backslash rewriting outside `src/label.rs` (stored keys and lookups must share one spelling)
+/// - `0` lossy path text in `src/hasher.rs` (two paths must not share one digest)
+/// - `0` piped-stderr children outside `src/bazel.rs` (its driver keeps the exit status and stderr)
+/// - `0` zstd writers outside the modules that enforce their reader's size limit
 /// - `0` `Command::new("git")` outside `src/git.rs` (`--no-replace-objects` enforced centrally)
 #[test]
 fn production_hard_zero_bug_class_bans_lock() {
@@ -1940,6 +1947,22 @@ fn production_hard_zero_bug_class_bans_lock() {
                     "src/{stem}.rs:{}: forbidden File::create (use fs_atomic OpenOptions::create_new)",
                     i + 1
                 ));
+            }
+            let owned: [(&str, bool, &str); 5] = [
+                ("('\\\\', ", stem != "label", "backslash rewrite outside label::posix_path"),
+                ("to_string_lossy(", stem == "hasher", "lossy path text in a digest"),
+                ("read_to_string(", true, "UTF-8-only read of a file Bazel reads as bytes"),
+                (".stderr(Stdio::piped())", stem != "bazel", "child outside bazel::run_streaming"),
+                (
+                    "zstd::Encoder::new(",
+                    !["fs_atomic", "snapshot", "cache"].contains(&stem),
+                    "zstd writer without a reader limit",
+                ),
+            ];
+            for (pat, banned, why) in owned {
+                if banned && line.contains(pat) {
+                    hits.push(format!("src/{stem}.rs:{}: {why}", i + 1));
+                }
             }
             if stem != "fs_atomic" && line.contains("fs::write(") {
                 hits.push(format!(
@@ -1968,6 +1991,18 @@ fn production_hard_zero_bug_class_bans_lock() {
     assert!(!scan_violations("demo", "fn f() { let _ = fs::write(\"a\", b\"x\"); }\n").is_empty());
     assert!(!scan_violations("demo", "fn f() { let _ = File::create(\"a\"); }\n").is_empty());
     assert!(!scan_violations("demo", "fn f() { let _ = Command::new(\"git\"); }\n").is_empty());
+    assert!(!scan_violations("demo", "fn f() { let _ = fs::read_to_string(\"a\"); }\n").is_empty());
+
+    for (stem, owner, src) in [
+        ("demo", "label", "fn f(p: &str) { p.replace('\\\\', \"/\"); }\n"),
+        ("hasher", "demo", "fn f(p: &Path) { p.to_string_lossy(); }\n"),
+        ("demo", "bazel", "fn f(c: &mut Command) { c.stderr(Stdio::piped()); }\n"),
+        ("demo", "snapshot", "fn f(w: W) { zstd::Encoder::new(w, 3); }\n"),
+    ] {
+        assert_eq!(scan_violations(stem, src).len(), 1, "{src}");
+        assert!(scan_violations(owner, src).is_empty(), "{src}");
+        assert!(scan_violations(stem, &format!("// {src}")).is_empty(), "{src}");
+    }
 
     // 2. Negative fixtures (detector MUST ignore comments, strings, #[cfg(test)], and owners).
     let clean_fixture = r#"
@@ -2031,6 +2066,7 @@ fn git_batch_resolution_parity_and_spawn_budget_lock() {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
     git(&["init", "-b", "main"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.email", "t@e.com"]);
     git(&["config", "user.name", "T"]);
     fs::write(repo.join("a.txt"), "hello\n").unwrap();

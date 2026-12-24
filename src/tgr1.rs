@@ -25,7 +25,7 @@ use crate::wire::{
 pub const TGR1_MAGIC: &[u8; 4] = b"TGR1";
 pub const TGR1_VERSION: u32 = 1;
 
-const MAX_TGR1_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_TGR1_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 pub const TGR1_FEAT_FILE_DEPS: u32 = 1 << 0;

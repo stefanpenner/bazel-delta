@@ -4,7 +4,7 @@
 //! `src/baseline.rs`, Git diffing in `src/git.rs`, and `mq-impact` in `src/mq_impact.rs`.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -769,18 +769,8 @@ impl Skr1Index {
     /// path ends with `.zst`).
     pub fn write_atomic(&self, path: &Path, compress: bool) -> Result<()> {
         let bytes = self.to_bytes();
-        let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
-        crate::fs_atomic::write_atomic_with(path, 256 * 1024, |w| {
-            if use_zst {
-                let mut enc = zstd::Encoder::new(w, 3)?;
-                enc.write_all(&bytes)?;
-                enc.finish()?;
-            } else {
-                w.write_all(&bytes)?;
-            }
-            Ok(())
-        })
-        .with_context(|| format!("failed to write SKR1 to {}", path.display()))
+        crate::fs_atomic::write_payload_atomic(path, &bytes, compress, MAX_SKR1_DECOMPRESSED_BYTES)
+            .with_context(|| format!("failed to write SKR1 to {}", path.display()))
     }
 
     /// Reverse BFS from artifact IDs through the inverted `DepSetOfFiles` + `Action` DAG.

@@ -776,7 +776,7 @@ fn diff_via_bazel(
                         if kind != ChangeKind::Modified {
                             let mut cur = std::path::Path::new(pkg).parent();
                             while let Some(d) = cur {
-                                let ps = d.to_string_lossy().replace('\\', "/");
+                                let ps = bazel_delta::label::posix_path(&d.to_string_lossy()).into_owned();
                                 if known_pkgs.contains(&ps) {
                                     seeds.extend(graph.rules_in_package(&ps));
                                     break;
@@ -794,7 +794,7 @@ fn diff_via_bazel(
                     if !in_graph && kind != ChangeKind::Modified {
                         let mut cur = std::path::Path::new(f).parent();
                         while let Some(d) = cur {
-                            let ps = d.to_string_lossy().replace('\\', "/");
+                            let ps = bazel_delta::label::posix_path(&d.to_string_lossy()).into_owned();
                             if known_pkgs.contains(&ps) {
                                 seeds.extend(graph.rules_in_package(&ps));
                                 break;

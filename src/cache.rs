@@ -14,7 +14,8 @@ use crate::fs_atomic::write_atomic_with;
 
 const MAGIC: &[u8; 4] = b"BDLC";
 const VERSION: u8 = 3;
-const MAX_BDLC_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Holds `MAX_BDLC_ENTRIES` entries with paths of up to 175 bytes each on average.
+const MAX_BDLC_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BDLC_ENTRIES: usize = 2_000_000;
 const MAX_BDLC_PATH_BYTES: usize = 1024 * 1024;
 

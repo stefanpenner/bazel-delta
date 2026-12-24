@@ -1,9 +1,9 @@
 //! Bazel 8 & 9 command execution and streaming `streamed_proto` ingestion.
 
-use std::io::BufReader;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
@@ -143,82 +143,87 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
     }
 
     cmd.arg(&opts.query_expression);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    debug!(?cmd, "spawning bazel");
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn `{}`", opts.bazel_bin))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .context("failed to capture bazel stdout")?;
-    // Drain stderr concurrently on a bounded background thread so verbose Bazel output
-    // can never deadlock the pipe while we stream stdout.
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            use std::io::Read as _;
-            const MAX_STDERR: usize = 256 * 1024;
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = err.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let rem = MAX_STDERR.saturating_sub(buf.len());
-                if rem > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(rem)]);
-                }
-            }
-            buf
-        })
-    });
-
-    let buf_reader = BufReader::with_capacity(1024 * 1024, stdout);
-    let decode_res = match opts.mode {
-        QueryMode::Query => {
-            let mut proto_reader = StreamedProtoReader::new(buf_reader);
-            BuildGraph::from_streamed_proto(&mut proto_reader, Some(&opts.workspace_path))
-                .context("failed to decode streamed_proto from bazel query")
-        }
-        QueryMode::Cquery => {
-            let mut cquery_reader = StreamedCqueryReader::new(buf_reader);
-            BuildGraph::from_streamed_cquery(&mut cquery_reader, Some(&opts.workspace_path))
-                .context("failed to decode streamed_proto from bazel cquery")
-        }
+    let what = match opts.mode {
+        QueryMode::Query => "bazel query",
+        QueryMode::Cquery => "bazel cquery",
     };
-    let mut graph = match decode_res {
-        Ok(g) => g,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            return Err(e);
-        }
-    };
-
-    let status = child.wait()?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
     // Bazel returns exit code 3 for partial success when --keep_going is set.
-    let partial_keep_going = opts.keep_going && status.code() == Some(3);
-    let ok_exit = status.success() || partial_keep_going;
-    if !ok_exit {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        bail!(
-            "bazel query failed with status {}:\n{}",
-            status,
-            stderr.trim()
-        );
-    }
+    let (mut graph, partial_keep_going) =
+        run_streaming(&mut cmd, what, opts.keep_going, |out| {
+            let root = Some(opts.workspace_path.as_path());
+            Ok(match opts.mode {
+                QueryMode::Query => {
+                    BuildGraph::from_streamed_proto(&mut StreamedProtoReader::new(out), root)?
+                }
+                QueryMode::Cquery => {
+                    BuildGraph::from_streamed_cquery(&mut StreamedCqueryReader::new(out), root)?
+                }
+            })
+        })?;
     graph.partial_keep_going = partial_keep_going;
 
     info!(targets = graph.nodes.len(), partial_keep_going, "ingested build graph from bazel");
     Ok(graph)
+}
+
+const MAX_STDERR_BYTES: u64 = 256 * 1024;
+/// How long a child may take to report its own exit status after its output failed to decode.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs one Bazel command and decodes its stdout while the command runs. Every failure carries the
+/// exit status and stderr, because a truncated stream is usually only a symptom of a Bazel error.
+/// Returns `true` in the second field for exit code 3 when `allow_partial` is set.
+pub(crate) fn run_streaming<T>(
+    cmd: &mut Command,
+    what: &str,
+    allow_partial: bool,
+    decode: impl FnOnce(BufReader<ChildStdout>) -> Result<T>,
+) -> Result<(T, bool)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    debug!(?cmd, "spawning bazel");
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn `{}` for {what}", cmd.get_program().display()))?;
+    let stdout = child.stdout.take().context("failed to capture bazel stdout")?;
+    let mut stderr = child.stderr.take().context("failed to capture bazel stderr")?;
+    // Drain stderr on its own thread so verbose output cannot fill the pipe and block stdout.
+    let drain = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = stderr.by_ref().take(MAX_STDERR_BYTES).read_to_end(&mut kept);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        kept
+    });
+
+    let decoded = decode(BufReader::with_capacity(1024 * 1024, stdout));
+    let status = if decoded.is_ok() {
+        child.wait()?
+    } else {
+        wait_or_kill(&mut child)?
+    };
+    let stderr = drain.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
+    let stderr = stderr.trim();
+
+    let value = decoded.with_context(|| {
+        format!("failed to decode streamed_proto from {what} with status {status}:\n{stderr}")
+    })?;
+    let partial = allow_partial && status.code() == Some(3);
+    if !status.success() && !partial {
+        bail!("{what} failed with status {status}:\n{stderr}");
+    }
+    Ok((value, partial))
+}
+
+fn wait_or_kill(child: &mut Child) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + EXIT_GRACE;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill()?;
+    child.wait()
 }
 
 /// Discovers default Bazel 8/9 global seed files present in the workspace,
@@ -232,6 +237,27 @@ pub fn discover_default_seeds(workspace_path: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_sh(script: &str, allow_partial: bool, decodes: bool) -> Result<((), bool)> {
+        run_streaming(Command::new("sh").args(["-c", script]), "sh", allow_partial, |_| {
+            if decodes { Ok(()) } else { bail!("bad frame") }
+        })
+    }
+
+    #[test]
+    fn only_an_allowed_exit_code_3_is_partial() {
+        assert!(!run_sh("exit 0", true, true).unwrap().1);
+        assert!(run_sh("exit 3", true, true).unwrap().1);
+        assert!(run_sh("exit 3", false, true).is_err());
+        assert!(run_sh("exit 1", true, true).is_err());
+    }
+
+    #[test]
+    fn a_failed_child_reports_its_own_status_and_all_of_its_stderr() {
+        let script = "head -c 100000 /dev/zero | tr '\\0' x >&2; echo END >&2; sleep 0.2; exit 37";
+        let msg = format!("{:#}", run_sh(script, false, false).unwrap_err());
+        assert!(msg.contains("exit status: 37") && msg.contains("xEND"), "{}", &msg[msg.len() - 200..]);
+    }
 
     #[test]
     fn classifies_transient_vs_permanent_bazel_errors() {

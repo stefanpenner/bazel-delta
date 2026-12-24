@@ -8,8 +8,8 @@
 /// - `?` matches any single character within a single path segment (never `/`).
 /// - `**` matches zero or more path segments (including crossing `/`).
 pub fn matches_glob(pattern: &str, path: &str) -> bool {
-    let pat = pattern.replace('\\', "/");
-    let p = path.replace('\\', "/");
+    let pat = crate::label::posix_path(pattern);
+    let p = crate::label::posix_path(path);
     let pat_segs: Vec<&str> = pat.split('/').collect();
     let path_segs: Vec<&str> = p.split('/').collect();
     match_segments(&pat_segs, &path_segs)
