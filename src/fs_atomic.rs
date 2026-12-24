@@ -25,6 +25,57 @@ pub fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
+/// Fails a write that would pass `left` bytes, so a file its reader must reject is never published.
+pub struct Capped<W> {
+    pub inner: W,
+    pub left: u64,
+}
+
+impl<W: Write> Write for Capped<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "payload exceeds the size limit of its reader",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Atomically writes an encoded index, zstd-compressed if `compress` is set or `path` ends in
+/// `.zst`. `max_bytes` is the reader's limit on the uncompressed payload.
+pub fn write_payload_atomic(
+    path: &Path,
+    bytes: &[u8],
+    compress: bool,
+    max_bytes: u64,
+) -> io::Result<()> {
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("payload of {} bytes exceeds the reader limit of {max_bytes}", bytes.len()),
+        ));
+    }
+    let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
+    write_atomic_with(path, 256 * 1024, |w| {
+        if use_zst {
+            let mut enc = zstd::Encoder::new(w, 3)?;
+            enc.write_all(bytes)?;
+            enc.finish()?;
+            Ok(())
+        } else {
+            w.write_all(bytes)
+        }
+    })
+}
+
 /// Atomically writes `path` by streaming into a sibling temp file, syncing, renaming, and syncing parent dir.
 pub fn write_atomic_with<F>(path: &Path, buf_capacity: usize, write_fn: F) -> io::Result<()>
 where
@@ -97,6 +148,16 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_accepts_the_exact_limit_and_flushes_its_inner_writer() {
+        let mut w = Capped { inner: BufWriter::new(Vec::new()), left: 4 };
+        w.write_all(b"ab").unwrap();
+        w.write_all(b"cd").unwrap();
+        w.flush().unwrap();
+        assert_eq!(w.inner.get_ref(), b"abcd");
+        assert!(w.write_all(b"e").is_err());
+    }
 
     #[test]
     fn write_atomic_creates_nested_parents_skips_existing_tmp_and_fails_non_eexist() {

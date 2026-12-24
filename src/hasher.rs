@@ -1,5 +1,6 @@
 //! Parallel BLAKE3 file hasher and topological Merkle-DAG target hasher.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -71,13 +72,14 @@ fn file_exec_bit(meta: &std::fs::Metadata) -> u8 {
 }
 
 #[inline(never)]
-fn hash_dir_entries_digest(entries: &[(String, [u8; 32])]) -> [u8; 32] {
+fn hash_dir_entries_digest(entries: &[(OsString, [u8; 32])]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"DIR\0");
     hasher.update(&(entries.len() as u64).to_le_bytes());
     for (name, child_hash) in entries {
+        let name = name.as_encoded_bytes();
         hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
+        hasher.update(name);
         hasher.update(child_hash);
     }
     *hasher.finalize().as_bytes()
@@ -93,17 +95,14 @@ fn hash_dir_contents(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
             ),
         ));
     }
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut entries: Vec<(OsString, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        entries.push((
-            entry.file_name().to_string_lossy().into_owned(),
-            entry.path(),
-        ));
+        entries.push((entry.file_name(), entry.path()));
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut hashed_entries: Vec<(String, [u8; 32])> = Vec::with_capacity(entries.len());
+    let mut hashed_entries: Vec<(OsString, [u8; 32])> = Vec::with_capacity(entries.len());
     for (name, child_path) in entries {
         let child_hash = hash_file_bounded(&child_path, depth + 1)?;
         hashed_entries.push((name, child_hash));
@@ -145,9 +144,9 @@ enum SymlinkReferent<'a> {
 fn hash_symlink_leaf(target: &Path, referent: SymlinkReferent<'_>) -> io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"SYMLINK\0");
-    let target_str = target.to_string_lossy();
-    hasher.update(&(target_str.len() as u64).to_le_bytes());
-    hasher.update(target_str.as_bytes());
+    let target = target.as_os_str().as_encoded_bytes();
+    hasher.update(&(target.len() as u64).to_le_bytes());
+    hasher.update(target);
     match referent {
         SymlinkReferent::Dangling => {
             hasher.update(&[0u8]);
@@ -195,6 +194,33 @@ fn hash_file_bounded(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     hash_regular_file(path, file_exec_bit(&meta))
 }
 
+/// Digests a seed directory: a local external repo. Skips `.git` and the `bazel-*` links of a
+/// standalone build, and never follows a directory link, because those lead to an output tree.
+fn hash_seed_dir(dir: &Path) -> io::Result<[u8; 32]> {
+    let mut entries: Vec<(OsString, std::fs::FileType)> = std::fs::read_dir(dir)?
+        .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+        .collect::<io::Result<_>>()?;
+    entries.retain(|(name, ft)| {
+        name != ".git" && !(ft.is_symlink() && name.as_encoded_bytes().starts_with(b"bazel-"))
+    });
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let hashed: Vec<(OsString, [u8; 32])> = entries
+        .into_par_iter()
+        .map(|(name, ft)| {
+            let path = dir.join(&name);
+            let digest = if ft.is_dir() {
+                hash_seed_dir(&path)?
+            } else if ft.is_symlink() && path.is_dir() {
+                hash_symlink_leaf(&std::fs::read_link(&path)?, SymlinkReferent::Other)?
+            } else {
+                hash_file(&path)?
+            };
+            Ok((name, digest))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(hash_dir_entries_digest(&hashed))
+}
+
 /// Computes the combined BLAKE3 digest of all seed files (sorted by path for determinism).
 pub fn compute_seed_digest(
     seed_filepaths: &[PathBuf],
@@ -217,9 +243,10 @@ pub fn compute_seed_digest(
         } else {
             rel_or_abs.clone()
         };
-        hasher.update(rel_or_abs.to_string_lossy().as_bytes());
+        hasher.update(rel_or_abs.as_os_str().as_encoded_bytes());
         hasher.update(b"\0");
-        match hash_file(&full) {
+        let digest = if full.is_dir() { hash_seed_dir(&full) } else { hash_file(&full) };
+        match digest {
             Ok(digest) => {
                 hasher.update(&[1u8]);
                 hasher.update(&digest);

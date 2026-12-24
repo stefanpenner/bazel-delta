@@ -648,7 +648,7 @@ impl Skr1Index {
                 // Record all ancestor directories up to workspace root `""` (Bazel's `-iquote .`).
                 let mut cur = Path::new(&art.path).parent();
                 while let Some(dir) = cur {
-                    let d = dir.to_string_lossy().replace('\\', "/");
+                    let d = crate::label::posix_path(&dir.to_string_lossy()).into_owned();
                     inc_root_art_seeds
                         .entry(d)
                         .or_default()
@@ -804,7 +804,7 @@ impl Skr1Index {
                     if let Some(parsed) = crate::label::parse_label(g.label_of(nid))
                         && let Some(rel) = parsed.to_workspace_rel_path()
                     {
-                        let sym_rel = rel.to_string_lossy().replace('\\', "/");
+                        let sym_rel = crate::label::posix_path(&rel.to_string_lossy()).into_owned();
                         if let Some(aids) = idx.path_to_artifacts.get(&sym_rel) {
                             for &aid in aids {
                                 ref_depsets.extend(idx.art_to_depsets.neighbors(aid as usize));

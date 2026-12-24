@@ -11,6 +11,12 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+/// Spells a workspace path with `/` separators. Stored indexes and changed-file lookups must both
+/// use this one spelling. A POSIX name that contains `\` can then match extra files, never fewer.
+pub fn posix_path(p: &str) -> Cow<'_, str> {
+    if p.contains('\\') { Cow::Owned(p.replace('\\', "/")) } else { Cow::Borrowed(p) }
+}
+
 /// Normalized components of a Bazel label.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParsedLabel<'a> {

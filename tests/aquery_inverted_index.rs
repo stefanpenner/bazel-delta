@@ -1444,6 +1444,7 @@ my_test(
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     git(&["init", "-b", "main"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.email", "test@example.com"]);
     git(&["config", "user.name", "Test"]);
     git(&["add", "."]);

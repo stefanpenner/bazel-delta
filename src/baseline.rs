@@ -1,7 +1,7 @@
 //! Baseline cache discovery, `ReverseIndex` loader, and atomic `TGR1`/`SKR1` publication.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -189,18 +189,9 @@ impl Skr1Index {
 
 pub fn write_tgr1_atomic(index: &Tgr1Index, path: &Path, compress: bool) -> Result<()> {
     let bytes = index.to_bytes();
-    let use_zst = compress || path.extension().is_some_and(|e| e == "zst");
-    crate::fs_atomic::write_atomic_with(path, 256 * 1024, |w| {
-        if use_zst {
-            let mut enc = zstd::Encoder::new(w, 3)?;
-            enc.write_all(&bytes)?;
-            enc.finish()?;
-        } else {
-            w.write_all(&bytes)?;
-        }
-        Ok(())
-    })
-    .with_context(|| format!("failed to write TGR1 to {}", path.display()))
+    let cap = crate::tgr1::MAX_TGR1_DECOMPRESSED_BYTES;
+    crate::fs_atomic::write_payload_atomic(path, &bytes, compress, cap)
+        .with_context(|| format!("failed to write TGR1 to {}", path.display()))
 }
 
 /// Publishes a `TGR1` baseline (`rdeps.skr1` carrying `TGR1` magic + `manifest.json`) atomically

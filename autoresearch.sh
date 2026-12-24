@@ -2,27 +2,53 @@
 set -euo pipefail
 
 # Benchmark script for pi-autoresearch emitting structured METRIC lines.
-CARGO_BUILD_RUSTC_WRAPPER="" cargo build --release --bin bazel-delta >/dev/null 2>&1
-BIN="/Users/stef/.cache/cargo-target/release/bazel-delta"
+# Progress and errors go to stderr. A failed step or an unreadable number fails the script,
+# so a METRIC line always holds a measured value.
+SC_RS="${BAZEL_DELTA_BENCH_REPO:-/Users/stef/src/stefanpenner/sc-rs}"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+run() { # run <log> <command...>: show the log only when the command fails
+  local log="$TMP/$1" rc=0
+  shift
+  "$@" >"$log" 2>&1 || rc=$?
+  if ((rc != 0)); then
+    tail -n 40 "$log" >&2
+    echo "autoresearch: exit $rc from: $*" >&2
+    exit "$rc"
+  fi
+}
+
+need() { # need <name> <value>
+  [[ "$2" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "autoresearch: no value for $1" >&2; exit 1; }
+  echo "METRIC $1=$2"
+}
+
+# median <bench> <ns per output unit>: Criterion picks the unit, so convert it here
+median() {
+  grep -A2 "$1" "$TMP/bench" | awk -v out="$2" '
+    BEGIN { ns["ns"] = 1; ns["µs"] = 1e3; ns["us"] = 1e3; ns["ms"] = 1e6; ns["s"] = 1e9 }
+    /time:/ { sub(/.*\[/, ""); if ($4 in ns) printf "%.4f", $3 * ns[$4] / out; exit }'
+}
+
+field() { grep -Eo "$1=[0-9]+" "$TMP/warm" | head -n1 | cut -d= -f2; }
+
+# Color codes would split `elapsed_ms=` in the log.
+export CARGO_BUILD_RUSTC_WRAPPER="" STARLIFT_ALLOW_ROOT_BAZEL=1 NO_COLOR=1
+run build cargo build --release --bin bazel-delta
+BIN="$(cargo metadata --no-deps --format-version 1 | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')/release/bazel-delta"
 
 # 1. Criterion 50k-target Merkle-DAG hash & diff
-BENCH_OUT=$(CARGO_BUILD_RUSTC_WRAPPER="" cargo bench --bench graph_bench -- --sample-size 15 2>&1)
-MERKLE_MS=$(echo "$BENCH_OUT" | grep -A2 "merkle_hash_50k_targets" | grep "time:" | sed -E 's/.*\[[0-9.]+ [a-zµ]+ ([0-9.]+) ms.*/\1/' | head -n1 || true)
-DIFF_US=$(echo "$BENCH_OUT" | grep -A2 "diff_snapshots_50k_targets" | grep "time:" | sed -E 's/.*\[[0-9.]+ [a-zµ]+ ([0-9.]+) µs.*/\1/' | head -n1 || true)
+run bench cargo bench --bench graph_bench -- --sample-size 15
 
-# 2. Real Bazel 9 Bzlmod repo (sc-rs) with warm stat cache
-CACHE="/tmp/bazel-delta-sc-rs.cache"
-SNAP="/tmp/bazel-delta-sc-rs.bdlt"
-# Prime cache once
-STARLIFT_ALLOW_ROOT_BAZEL=1 "$BIN" generate-hashes "$SNAP" -w /Users/stef/src/stefanpenner/sc-rs -q '//crates/...:*' --cache "$CACHE" >/dev/null 2>&1
-# Measure warm run
-SC_OUT=$(STARLIFT_ALLOW_ROOT_BAZEL=1 "$BIN" -v generate-hashes "$SNAP" -w /Users/stef/src/stefanpenner/sc-rs -q '//crates/...:*' --cache "$CACHE" 2>&1)
-SC_TOTAL_MS=$(echo "$SC_OUT" | grep "elapsed_ms=" | sed -E 's/.*elapsed_ms=([0-9]+).*/\1/' | head -n1 || true)
-SC_CACHED=$(echo "$SC_OUT" | grep "files_cached=" | sed -E 's/.*files_cached=([0-9]+).*/\1/' | head -n1 || true)
-SNAP_BYTES=$(stat -f%z "$SNAP")
+# 2. Real Bazel 9 Bzlmod repo (sc-rs): the first run primes the stat cache, the second is measured
+SNAP="$TMP/snap.bdlt"
+GEN=(generate-hashes "$SNAP" -w "$SC_RS" -q '//crates/...:*' --cache "$TMP/stat.cache")
+run prime "$BIN" "${GEN[@]}"
+run warm "$BIN" -v "${GEN[@]}"
 
-echo "METRIC merkle_hash_50k_ms=${MERKLE_MS:-0}"
-echo "METRIC diff_50k_us=${DIFF_US:-0}"
-echo "METRIC sc_rs_warm_total_ms=${SC_TOTAL_MS:-0}"
-echo "METRIC sc_rs_files_cached=${SC_CACHED:-0}"
-echo "METRIC sc_rs_snap_bytes=${SNAP_BYTES:-0}"
+need merkle_hash_50k_ms "$(median merkle_hash_50k_targets 1e6 || true)"
+need diff_50k_us "$(median diff_snapshots_50k_targets 1e3 || true)"
+need sc_rs_warm_total_ms "$(field elapsed_ms || true)"
+need sc_rs_files_cached "$(field files_cached || true)"
+need sc_rs_snap_bytes "$(wc -c <"$SNAP" | tr -d ' ')"

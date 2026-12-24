@@ -2,8 +2,15 @@
 //! and build-flag fingerprinting shared across `diff`, `mq-impact`, `rdeps`,
 //! `generate-hashes`, `index-skr1`, and `TGR1`.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::FileType;
+use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
+use std::str::CharIndices;
+
+use crate::graph::collect_symlink_aliases;
 
 /// Discovered global invalidation seeds and `MODULE.bazel` referenced files for a workspace.
 #[derive(Debug, Clone, Default)]
@@ -19,7 +26,8 @@ pub struct WorkspaceSeeds {
 
 /// Discovers default Bazel 8/9 global seed files present in `workspace_path`, recursively
 /// following `import`/`try-import` directives inside `.bazelrc` and `//pkg:file` references
-/// inside `MODULE.bazel` (and included `*.MODULE.bazel` segments).
+/// inside `MODULE.bazel` (and included `*.MODULE.bazel` segments). The directory of an external
+/// repo inside the workspace (`local_path_override`, `local_repository`) is a seed as a whole.
 ///
 /// Note: `MODULE.bazel.lock` is handled granularly per-repo by `BzlmodDigests` / `LockChange`.
 pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
@@ -40,20 +48,31 @@ pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
             paths.push(rel_path);
         }
     }
-    collect_imported_bazelrc(workspace_path, Path::new(".bazelrc"), &mut paths);
+    let canon = workspace_path.canonicalize().unwrap_or_else(|_| workspace_path.to_path_buf());
+    collect_imported_bazelrc(workspace_path, &canon, Path::new(".bazelrc"), &mut paths);
     let mut module_ref_paths = HashSet::new();
-    collect_module_bazel_includes(
-        workspace_path,
-        Path::new("MODULE.bazel"),
-        &mut paths,
-        &mut module_ref_paths,
-    );
+    let ws = Workspace::new(workspace_path, &canon);
+    let local_repos = collect_module_refs(&ws, &mut paths, &mut module_ref_paths);
+    paths.extend(local_repos);
     paths.sort();
     paths.dedup();
-    let posix_paths = paths
-        .iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .collect();
+    // Git reports an edit of a symlinked seed under the referent's path, so each hop is a seed too.
+    let mut hops = Vec::new();
+    for rel in &paths {
+        collect_symlink_aliases(workspace_path, &canon, &workspace_path.join(rel), &mut hops);
+    }
+    paths.extend(hops.into_iter().map(PathBuf::from));
+    paths.sort();
+    paths.dedup();
+    let mut posix_paths = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let posix = crate::label::posix_path(&p.to_string_lossy()).into_owned();
+        // Any file of a local external repo can change its users, which no `//...` query lists.
+        if workspace_path.join(p).is_dir() {
+            posix_paths.push(format!("{posix}/**"));
+        }
+        posix_paths.push(posix);
+    }
     WorkspaceSeeds {
         paths,
         posix_paths,
@@ -61,164 +80,291 @@ pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
     }
 }
 
-fn collect_module_bazel_includes(
-    workspace_path: &Path,
-    rel_mod: &Path,
-    out: &mut Vec<PathBuf>,
-    module_refs: &mut HashSet<String>,
-) {
-    let mut visited = HashSet::new();
-    visited.insert(rel_mod.to_path_buf());
-    collect_module_bazel_includes_inner(workspace_path, rel_mod, &mut visited, out, module_refs);
+/// One Starlark string literal, with the call and the keyword argument that hold it.
+struct Literal<'a> {
+    call: &'a str,
+    kwarg: &'a str,
+    text: &'a str,
 }
 
-fn collect_module_bazel_includes_inner(
-    workspace_path: &Path,
-    rel_mod: &Path,
-    visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-    module_refs: &mut HashSet<String>,
-) {
-    let full = workspace_path.join(rel_mod);
-    let Ok(raw) = std::fs::read_to_string(&full) else {
-        return;
-    };
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Skip Starlark `#` line comments so apostrophes (e.g. `# don't`) never swallow later strings.
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+/// Reads the rest of a string after its opening quotes. `None` means that it has no end.
+fn read_string<'a>(
+    src: &'a str,
+    chars: &mut Peekable<CharIndices>,
+    quote: char,
+    triple: bool,
+) -> Option<&'a str> {
+    let start = chars.peek()?.0;
+    let mut run = 0;
+    while let Some((at, c)) = chars.next_if(|&(_, c)| triple || c != '\n') {
+        run = if c == quote { run + 1 } else { 0 };
+        if run == if triple { 3 } else { 1 } {
+            return Some(&src[start..at + 1 - run]);
         }
-        if b == b'"' || b == b'\'' {
-            let quote = b;
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == quote || bytes[j] == b'\n' {
-                    break;
-                }
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == quote {
-                let lit = &raw[start..j];
-                if let Some(rest) = lit.strip_prefix("//")
-                    && let Some((pkg, target)) = rest.split_once(':')
-                    && !target.is_empty()
-                    && !pkg.contains('*')
-                    && !target.contains('*')
-                {
-                    let file_path = if pkg.is_empty() {
-                        target.to_string()
-                    } else {
-                        format!("{pkg}/{target}")
-                    };
-                    let norm = file_path.replace('\\', "/");
-                    let next_rel = PathBuf::from(&norm);
-                    if !next_rel
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
-                    {
-                        module_refs.insert(norm);
-                        if !out.contains(&next_rel) {
-                            out.push(next_rel.clone());
-                        }
-                        if visited.insert(next_rel.clone())
-                            && next_rel.to_string_lossy().ends_with(".MODULE.bazel")
-                            && workspace_path.join(&next_rel).is_file()
-                        {
-                            collect_module_bazel_includes_inner(
-                                workspace_path,
-                                &next_rel,
-                                visited,
-                                out,
-                                module_refs,
-                            );
-                        }
-                    }
-                }
-                i = j + 1;
-                continue;
-            }
+        if c == '\\' {
+            chars.next();
         }
-        i += 1;
+    }
+    None
+}
+
+/// Lists the string literals of a Starlark file. Comments are skipped, so `# don't` hides nothing.
+fn starlark_literals(src: &str) -> Vec<Literal<'_>> {
+    let mut out = Vec::new();
+    let mut calls = Vec::new();
+    let (mut call, mut kwarg, mut ident) = ("", "", "");
+    let mut chars = src.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '#' => while chars.next_if(|&(_, n)| n != '\n').is_some() {},
+            '"' | '\'' => {
+                let text = if chars.next_if(|&(_, n)| n == c).is_none() {
+                    read_string(src, &mut chars, c, false)
+                } else if chars.next_if(|&(_, n)| n == c).is_none() {
+                    Some("")
+                } else {
+                    read_string(src, &mut chars, c, true)
+                };
+                if let Some(text) = text {
+                    out.push(Literal { call, kwarg, text });
+                }
+            }
+            '(' => {
+                calls.push((call, std::mem::take(&mut kwarg)));
+                call = std::mem::take(&mut ident);
+            }
+            ')' => (call, kwarg) = calls.pop().unwrap_or_default(),
+            '=' => kwarg = std::mem::take(&mut ident),
+            _ if c.is_alphanumeric() || c == '_' => {
+                while chars.next_if(|&(_, n)| n.is_alphanumeric() || n == '_').is_some() {}
+                ident = &src[at..chars.peek().map_or(src.len(), |&(end, _)| end)];
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The workspace as literals see it. Most literals are versions, hashes and system paths, and many
+/// repeat, so this keeps the root names and asks the file system once per path.
+struct Workspace<'a> {
+    path: &'a Path,
+    canon: &'a Path,
+    root_names: HashSet<OsString>,
+    kinds: RefCell<HashMap<PathBuf, Option<FileType>>>,
+}
+
+impl<'a> Workspace<'a> {
+    fn new(path: &'a Path, canon: &'a Path) -> Self {
+        let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+        let root_names = entries.map(|e| e.file_name()).collect();
+        Self { path, canon, root_names, kinds: RefCell::default() }
+    }
+
+    /// Follows symlinks. `None` means that nothing exists at `rel`.
+    fn kind(&self, rel: &Path) -> Option<FileType> {
+        let first = rel.components().find(|c| !matches!(c, Component::CurDir))?;
+        if !self.root_names.contains(first.as_os_str()) {
+            return None;
+        }
+        if let Some(kind) = self.kinds.borrow().get(rel) {
+            return *kind;
+        }
+        let kind = std::fs::metadata(self.path.join(rel)).ok().map(|m| m.file_type());
+        self.kinds.borrow_mut().insert(rel.to_path_buf(), kind);
+        kind
+    }
+
+    fn is_file(&self, rel: &Path) -> bool {
+        self.kind(rel).is_some_and(|k| k.is_file())
+    }
+
+    fn is_dir(&self, rel: &Path) -> bool {
+        self.kind(rel).is_some_and(|k| k.is_dir())
     }
 }
 
-fn strip_bazelrc_comment(s: &str) -> &str {
-    let mut in_quote: Option<u8> = None;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        match in_quote {
-            Some(q) if b == q => in_quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => in_quote = Some(b),
-            None if b == b'#' => return &s[..i],
-            None => {}
+/// Resolves a label in a file of package `pkg` to the package and path of the main-repo file it
+/// names. `root_names` holds the names that the root module gives itself.
+fn module_label_path(
+    ws: &Workspace,
+    pkg: &str,
+    label: &str,
+    root_names: &[String],
+) -> Option<(String, String)> {
+    let (rest, explicit) = match label.split_once("//") {
+        Some((repo, rest)) => {
+            let own = matches!(repo, "" | "@" | "@@")
+                || repo.strip_prefix('@').is_some_and(|r| root_names.iter().any(|n| n == r));
+            (own.then_some(rest)?, rest.contains(':'))
         }
-    }
-    s
-}
-
-fn collect_imported_bazelrc(workspace_path: &Path, rel_rc: &Path, out: &mut Vec<PathBuf>) {
-    let mut visited = HashSet::new();
-    visited.insert(rel_rc.to_path_buf());
-    collect_imported_bazelrc_inner(workspace_path, rel_rc, &mut visited, out);
-}
-
-fn collect_imported_bazelrc_inner(
-    workspace_path: &Path,
-    rel_rc: &Path,
-    visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    let full = workspace_path.join(rel_rc);
-    let Ok(contents) = std::fs::read_to_string(&full) else {
-        return;
+        None => (label.strip_prefix(':').unwrap_or(label), false),
     };
-    for line in contents.lines() {
-        let trimmed = strip_bazelrc_comment(line).trim();
-        if trimmed.is_empty() {
+    let (pkg, target) = match rest.split_once(':') {
+        Some((pkg, target)) => (pkg, target),
+        None if label.contains("//") => (rest, rest.rsplit('/').next()?),
+        None => (pkg, rest),
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let path = if pkg.is_empty() { target.to_owned() } else { format!("{pkg}/{target}") };
+    let path = crate::label::posix_path(&path).into_owned();
+    let relative = !path.contains('*')
+        && Path::new(&path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    // Without `//pkg:file` a literal can be any string, so only an existing file makes it a label.
+    (relative && (explicit || ws.is_file(Path::new(&path)))).then(|| (pkg.to_owned(), path))
+}
+
+/// Resolves a literal that names the directory of an external repo inside the workspace.
+fn local_repo_dir(ws: &Workspace, lit: &Literal, in_module_file: bool) -> Option<PathBuf> {
+    const BOUNDARY: &[&str] = &["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"];
+    if lit.text.starts_with("//") {
+        return None;
+    }
+    let rel = workspace_relative(ws.path, ws.canon, lit.text)?;
+    let declared = lit.kwarg == "path" && (in_module_file || lit.call.ends_with("local_repository"));
+    let is_repo = || declared || BOUNDARY.iter().any(|f| ws.is_file(&rel.join(f)));
+    (ws.is_dir(&rel) && is_repo()).then_some(rel)
+}
+
+/// Follows the root module files and the `.bzl` files they load, because an extension can read any
+/// file it has a label for. Adds each referenced file to `out` and `module_refs`, and returns the
+/// directories of external repos that live inside the workspace.
+fn collect_module_refs(
+    ws: &Workspace,
+    out: &mut Vec<PathBuf>,
+    module_refs: &mut HashSet<String>,
+) -> Vec<PathBuf> {
+    let mut local_repos = Vec::new();
+    let mut root_names = Vec::new();
+    let mut pending: Vec<(String, String)> =
+        ["WORKSPACE.bzlmod", "WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel"]
+            .map(|f| (String::new(), f.to_owned()))
+            .into();
+    // Separate from `module_refs`: a file can be named as data first and loaded later.
+    let mut followed = HashSet::new();
+    while let Some((pkg, file)) = pending.pop() {
+        if !followed.insert(file.clone()) {
             continue;
         }
-        let Some((directive, rest)) = trimmed.split_once(char::is_whitespace) else {
+        let Some(text) = read_config_text(&ws.path.join(&file)) else {
             continue;
         };
-        if directive != "import" && directive != "try-import" {
-            continue;
-        }
-        let raw_target = rest.trim().trim_matches('"').trim_matches('\'');
-        let target = raw_target
-            .strip_prefix("%workspace%/")
-            .unwrap_or(raw_target)
-            .trim_start_matches("./");
-        if target.is_empty() || target.starts_with('/') || target.starts_with('\\') {
-            continue;
-        }
-        let next_rel = PathBuf::from(target.replace('\\', "/"));
-        if next_rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
-        {
-            continue;
-        }
-        // Always include referenced `import`/`try-import` paths in global seeds even when absent
-        // on disk at `base_sha` or `HEAD`, so adding/deleting a `try-import` `.bazelrc` always
-        // triggers root-global invalidation (N23).
-        if !out.contains(&next_rel) {
-            out.push(next_rel.clone());
-        }
-        if visited.insert(next_rel.clone()) && workspace_path.join(&next_rel).is_file() {
-            collect_imported_bazelrc_inner(workspace_path, &next_rel, visited, out);
+        let in_bzl = file.ends_with(".bzl");
+        for lit in starlark_literals(&text) {
+            if lit.call == "module" && matches!(lit.kwarg, "name" | "repo_name") {
+                root_names.push(lit.text.to_owned());
+                continue;
+            }
+            local_repos.extend(local_repo_dir(ws, &lit, !in_bzl));
+            let Some((pkg, path)) = module_label_path(ws, &pkg, lit.text, &root_names) else {
+                continue;
+            };
+            if module_refs.insert(path.clone()) {
+                out.push(PathBuf::from(&path));
+            }
+            // Inside a `.bzl`, only `load` runs another one. Other mentions are just data.
+            if path.ends_with(".bzl") && (lit.call == "load" || !in_bzl) {
+                pending.push((pkg, path));
+            } else if path.ends_with(".MODULE.bazel") {
+                pending.push((String::new(), path));
+            }
         }
     }
+    local_repos
+}
+
+/// Splits one bazelrc line into words the way Bazel does: quotes group, `\` escapes, `#` ends it.
+fn bazelrc_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => word.get_or_insert_default().push(c),
+            '"' | '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            '#' => break,
+            _ if c.is_ascii_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// Lexically resolves an rc import against the workspace. `None` means it lies outside.
+fn workspace_relative(workspace_path: &Path, canon: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = match raw.strip_prefix("%workspace%") {
+        Some(rest) => rest.trim_start_matches('/'),
+        None => raw,
+    };
+    let path = Path::new(raw);
+    let rel = if path.is_absolute() {
+        path.strip_prefix(workspace_path).or_else(|_| path.strip_prefix(canon)).ok()?
+    } else {
+        path
+    };
+    let mut out = PathBuf::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn collect_imported_bazelrc(
+    workspace_path: &Path,
+    canon: &Path,
+    rel_rc: &Path,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut visited = HashSet::from([rel_rc.to_path_buf()]);
+    let mut pending = vec![rel_rc.to_path_buf()];
+    while let Some(rc) = pending.pop() {
+        let Some(text) = read_config_text(&workspace_path.join(rc)) else {
+            continue;
+        };
+        // Bazel joins continued lines before it looks for comments.
+        for line in text.replace("\\\r\n", "").replace("\\\n", "").lines() {
+            let words = bazelrc_words(line);
+            let [directive, .., target] = words.as_slice() else {
+                continue;
+            };
+            // Covers `import`, `try-import` and `try-import-if-bazel-version <range>`.
+            if !directive.strip_prefix("try-").unwrap_or(directive).starts_with("import") {
+                continue;
+            }
+            // An absent `try-import` file is still a seed, so adding it is a global change (N23).
+            if let Some(next) = workspace_relative(workspace_path, canon, target)
+                && visited.insert(next.clone())
+            {
+                out.push(next.clone());
+                pending.push(next);
+            }
+        }
+    }
+}
+
+/// Reads a Bazel config file as Bazel does: bytes that are not UTF-8 are legal, for example in a
+/// comment, and must not hide the rest of the file.
+fn read_config_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Unified observation of a Git workspace's revision and checkout state.
@@ -613,9 +759,9 @@ pub fn snapshot_flags_fingerprint_full(
         ]);
         h.update(&(extra.extra_seed_paths.len() as u64).to_le_bytes());
         for p in extra.extra_seed_paths {
-            let s = p.to_string_lossy();
-            h.update(&(s.len() as u64).to_le_bytes());
-            h.update(s.as_bytes());
+            let bytes = p.as_os_str().as_encoded_bytes();
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
         }
         let hex = h.finalize().to_hex();
         fp = format!("{fp}|opts:{}", &hex.as_str()[..16]);
@@ -805,6 +951,49 @@ mod tests {
             ]),
             vec!["//rbe:verify_matrix".to_string()]
         );
+    }
+
+    /// A stray seed forces a full rebuild, and a `*` in a seed would act as a glob.
+    #[test]
+    fn module_refs_hold_only_labels_of_main_repo_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("sub/dir")).unwrap();
+        for f in ["note.txt", "real.txt", "sub/in.txt"] {
+            std::fs::write(ws.join(f), "").unwrap();
+        }
+        let labels = "['1.0.0', 'real.txt', 'sub/in.txt', 'sub/absent.txt', 'sub', '//:*', \
+                      '//:../up.txt', '//sub:gone.txt', '//sub:dir']";
+        let module = format!("# x = 'note.txt'\nf(a = {labels})\n");
+        std::fs::write(ws.join("MODULE.bazel"), module).unwrap();
+        let seeds = discover_global_seeds(ws);
+        let mut refs: Vec<_> = seeds.module_ref_paths.iter().map(String::as_str).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, ["real.txt", "sub/dir", "sub/gone.txt", "sub/in.txt"]);
+        assert!(seeds.posix_paths.contains(&"sub/dir/**".to_string()));
+        assert!(!seeds.posix_paths.contains(&"real.txt/**".to_string()));
+    }
+
+    #[test]
+    fn only_a_directory_is_a_local_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("repo/sub")).unwrap();
+        std::fs::write(ws.join("repo/note.txt"), "").unwrap();
+        let module = "f(path = 'repo/sub')\nf(path = 'repo/note.txt')\nf(path = 'repo/absent')\n";
+        std::fs::write(ws.join("MODULE.bazel"), module).unwrap();
+        let seeds = discover_global_seeds(ws);
+        assert!(seeds.posix_paths.contains(&"repo/sub/**".to_string()));
+        assert!(!seeds.posix_paths.contains(&"repo/absent".to_string()));
+    }
+
+    #[test]
+    fn a_triple_quoted_string_is_one_literal() {
+        let src = "f(a = \"\"\"x \"README.md\"\n'y' \\\"\"\" z\"\"\", b = '', c = \"d\")";
+        let lits = starlark_literals(src);
+        let texts: Vec<&str> = lits.iter().map(|l| l.text).collect();
+        assert_eq!(texts, ["x \"README.md\"\n'y' \\\"\"\" z", "", "d"]);
+        assert_eq!((lits[2].call, lits[2].kwarg), ("f", "c"));
     }
 
     #[test]

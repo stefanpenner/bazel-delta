@@ -81,7 +81,7 @@ impl CanonicalPath {
         if raw.is_empty() || raw.contains('\0') {
             return Err(TcbError::InvalidPath(raw.to_string()));
         }
-        let mut s = raw.replace('\\', "/");
+        let mut s = crate::label::posix_path(raw).into_owned();
         while let Some(rest) = s.strip_prefix("./") {
             s = rest.to_string();
         }

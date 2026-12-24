@@ -648,6 +648,22 @@ fn named_precision_policy_and_migrated_regression_corpus() {
         assert_eq!(res["lock_edit"].barrier_class, BarrierClass::Structural, "{engine}");
     }
 
+    // `--exclude-affected` drops the named target, and only that target, in both engines.
+    let excluded = "//crates/vfs:vfs_test".to_string();
+    assert!(res_graph["existing_rs"].affected.contains(&excluded));
+    let cfg = MqImpactConfig {
+        exclude_affected: vec![format!(" {excluded} "), String::new()],
+        ..cfg
+    };
+    let ex_graph = analyze_changes_against_graph(&graph, ws, &cfg, &refs);
+    let ex_tgr1 = evaluate_mq_batch_tgr1(&tgr1, ws, SHA_A, &cfg, &changes, Some("rbe-verify")).unwrap();
+    for (engine, base, res) in [("BuildGraph", &res_graph, &ex_graph), ("TGR1", &res_tgr1, &ex_tgr1)] {
+        let mut want = base["existing_rs"].affected.clone();
+        want.retain(|t| *t != excluded);
+        assert_eq!(res["existing_rs"].affected, want, "{engine}");
+        assert!(!res["existing_rs"].verify.contains(&excluded), "{engine}");
+    }
+
     // --- B: P0.3 non-default flags_hash without pr_flags_hash MUST fall back ---
     let mut no_flag_req = Tgr1EvalRequest {
         base_sha: SHA_A,

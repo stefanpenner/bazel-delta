@@ -506,7 +506,7 @@ fn nearest_nonroot_pkg(
         if dir.is_empty() || dir == "." {
             break;
         }
-        let norm = dir.replace('\\', "/");
+        let norm = crate::label::posix_path(dir).into_owned();
         if pkg_rules.contains_key(&norm) {
             return Some(norm);
         }
@@ -614,26 +614,6 @@ pub fn evaluate_mq_batch_tgr1_with_git(
         }
     }
 
-    let seeds = discover_global_seeds(workspace);
-    let module_paths = &seeds.module_ref_paths;
-    let extra_globals = &seeds.posix_paths;
-
-    let always_verify: BTreeSet<String> = idx
-        .targets()
-        .iter()
-        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
-        .map(|t| t.label.clone())
-        .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-        .collect();
-    let ignore_affected: HashSet<String> = idx
-        .targets()
-        .iter()
-        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
-        .map(|t| t.label.clone())
-        .chain(always_verify.iter().cloned())
-        .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-        .collect();
-
     if idx.baseline_sha().is_empty()
         || base_sha.is_empty()
         || idx.baseline_sha() == "HEAD"
@@ -723,6 +703,27 @@ pub fn evaluate_mq_batch_tgr1_with_git(
     let pr_flags = expected_flags_hash.unwrap_or("");
     let no_lock = LockChange::Unchanged;
     let has_file_deps = (idx.feature_flags() & TGR1_FEAT_FILE_DEPS) != 0;
+
+    // Every check that can reject this index is above, so a fallback does not pay for this work.
+    let seeds = discover_global_seeds(workspace);
+    let module_paths = &seeds.module_ref_paths;
+    let extra_globals = &seeds.posix_paths;
+
+    let always_verify: BTreeSet<String> = idx
+        .targets()
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_ALWAYS_VERIFY) != 0)
+        .map(|t| t.label.clone())
+        .chain(cfg.always_verify.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
+    let ignore_affected: HashSet<String> = idx
+        .targets()
+        .iter()
+        .filter(|t| (t.flags & TGR1_TARGET_IS_MQ_IGNORE_AFFECTED) != 0)
+        .map(|t| t.label.clone())
+        .chain(always_verify.iter().cloned())
+        .chain(cfg.exclude_affected.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .collect();
 
     let mut results = BTreeMap::new();
     for item in changes {

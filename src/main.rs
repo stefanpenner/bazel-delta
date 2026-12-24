@@ -664,7 +664,7 @@ fn run_rdeps(args: RdepsArgs) -> Result<()> {
         .collect();
     let impacted = if full_rebuild
         || changed_files.iter().any(|f| {
-            let norm = f.replace('\\', "/");
+            let norm = bazel_delta::label::posix_path(f);
             let norm = norm.trim_start_matches("./");
             tcb::is_root_global(norm, &seeds.posix_paths)
         })
@@ -673,7 +673,7 @@ fn run_rdeps(args: RdepsArgs) -> Result<()> {
     } else {
         let mut seed_nodes = Vec::new();
         for f in &changed_files {
-            let norm = f.replace('\\', "/");
+            let norm = bazel_delta::label::posix_path(f);
             let norm = norm.trim_start_matches("./");
             seed_nodes.extend(graph.source_nodes_for_path(norm));
             if let Some(pkg) = build_file_package(norm) {

@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use rustc_hash::FxHashSet;
 
-use crate::fs_atomic::write_atomic_with;
+use crate::fs_atomic::{Capped, write_atomic_with};
 use crate::graph::{BuildGraph, TargetKind};
 use crate::hasher::{GraphHashes, hex_decode, hex_encode};
 
@@ -156,7 +156,13 @@ impl Snapshot {
     pub fn write_binary<W: Write>(&self, mut out: W) -> io::Result<()> {
         out.write_all(MAGIC)?;
         out.write_all(&[FORMAT_VERSION])?;
-        let mut encoder = zstd::Encoder::new(out, 3)?;
+        check_cap("entry count", self.entries.len(), MAX_BDLT_ENTRIES)?;
+        check_sorted(&self.entries)?;
+        // One zstd call per small field costs more than the compression of many of them.
+        let mut encoder = Capped {
+            inner: BufWriter::with_capacity(64 * 1024, zstd::Encoder::new(out, 3)?),
+            left: MAX_BDLT_DECOMPRESSED_BYTES,
+        };
         match &self.provenance {
             Some(p) => {
                 encoder.write_all(&[1u8])?;
@@ -175,12 +181,13 @@ impl Snapshot {
             encoder.write_all(&e.hash)?;
             encoder.write_all(&[kind_to_u8(e.kind)])?;
             write_str(&mut encoder, &e.rule_class)?;
+            check_cap("tag count", e.tags.len(), MAX_BDLT_TAGS_PER_ENTRY)?;
             encoder.write_all(&(e.tags.len() as u32).to_le_bytes())?;
             for tag in &e.tags {
                 write_str(&mut encoder, tag)?;
             }
         }
-        encoder.finish()?;
+        encoder.inner.into_inner()?.finish()?;
         Ok(())
     }
 
@@ -239,12 +246,7 @@ impl Snapshot {
         let count = usize::try_from(raw_count).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "BDLT entry count overflows usize")
         })?;
-        if count > MAX_BDLT_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("BDLT entry count {count} exceeds cap {MAX_BDLT_ENTRIES}"),
-            ));
-        }
+        check_cap("entry count", count, MAX_BDLT_ENTRIES)?;
         let mut entries = Vec::with_capacity(count.min(4096));
 
         for _ in 0..count {
@@ -263,12 +265,7 @@ impl Snapshot {
             let mut tag_cnt_buf = [0u8; 4];
             decoder.read_exact(&mut tag_cnt_buf)?;
             let tag_cnt = u32::from_le_bytes(tag_cnt_buf) as usize;
-            if tag_cnt > MAX_BDLT_TAGS_PER_ENTRY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("BDLT tag count {tag_cnt} exceeds cap {MAX_BDLT_TAGS_PER_ENTRY}"),
-                ));
-            }
+            check_cap("tag count", tag_cnt, MAX_BDLT_TAGS_PER_ENTRY)?;
             let mut tags = Vec::with_capacity(tag_cnt.min(64));
             for _ in 0..tag_cnt {
                 tags.push(read_str(&mut decoder)?);
@@ -289,8 +286,7 @@ impl Snapshot {
                 "trailing bytes after BDLT snapshot entries",
             ));
         }
-        crate::tcb::validate_sorted_labels(entries.iter().map(|e| e.label.as_str()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        check_sorted(&entries)?;
         Ok(Self {
             entries,
             has_metadata: true,
@@ -362,8 +358,24 @@ impl Snapshot {
     }
 }
 
+fn check_sorted(entries: &[SnapshotEntry]) -> io::Result<()> {
+    crate::tcb::validate_sorted_labels(entries.iter().map(|e| e.label.as_str()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn check_cap(what: &str, n: usize, cap: usize) -> io::Result<()> {
+    if n > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BDLT {what} {n} exceeds cap {cap}"),
+        ));
+    }
+    Ok(())
+}
+
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
     let bytes = s.as_bytes();
+    check_cap("string length", bytes.len(), MAX_BDLT_STR_BYTES)?;
     w.write_all(&(bytes.len() as u32).to_le_bytes())?;
     w.write_all(bytes)
 }
@@ -372,12 +384,7 @@ fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_BDLT_STR_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("BDLT string length {len} exceeds cap {MAX_BDLT_STR_BYTES}"),
-        ));
-    }
+    check_cap("string length", len, MAX_BDLT_STR_BYTES)?;
     let mut buf = Vec::with_capacity(len.min(4096));
     r.by_ref().take(len as u64).read_to_end(&mut buf)?;
     if buf.len() != len {
