@@ -223,7 +223,9 @@ fn independent_is_root_global(path: &str, extra_globs: &[String]) -> bool {
             | "WORKSPACE.bzlmod"
             | ".bazelrc"
             | ".bazelversion"
+            | ".bazeliskrc"
             | ".bazelignore"
+            | "tools/bazel"
     ) || (!path.contains('/')
         && (path.starts_with(".bazelrc.") || path.starts_with("MODULE.bazel.")))
         || path.ends_with(".bazelrc");

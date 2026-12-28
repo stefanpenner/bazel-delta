@@ -1,5 +1,5 @@
 mod cli_diff;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -8,10 +8,14 @@ use tracing::info;
 
 use bazel_delta::aquery::query_action_index;
 use bazel_delta::baseline::{
-    IndexWireFormat, ReverseIndex, publish_baseline_tgr1, resolve_all_skr1_paths, write_tgr1_atomic,
+    IndexWireFormat, ReverseIndex, publish_baseline_tgr1, resolve_all_skr1_paths,
+    resolve_latest_baseline_for_branch, resolve_skr1_path, write_tgr1_atomic,
 };
 use bazel_delta::bazel::{BazelQueryOptions, QueryMode, query_build_graph};
-use bazel_delta::git::{canonicalize_file_changes, git_name_status_with_gitlinks};
+use bazel_delta::bzlmod::BzlmodDigests;
+use bazel_delta::git::{
+    canonicalize_file_changes, git_name_status_with_gitlinks, read_file_at_ref,
+};
 use bazel_delta::graph::{NodeId, TargetKind};
 use bazel_delta::hasher::{HashConfig, compute_graph_hashes};
 use bazel_delta::mq_impact::{
@@ -22,15 +26,15 @@ use bazel_delta::policy::{
     SnapshotAnalysisOptions, WorkspaceScope, capture_clean_attribution, discover_global_seeds,
     git_tree_sha, git_workspace_scope, index_flags_fingerprint_for_workspace,
     is_workspace_complete_query, observe_git_revision_state,
-    resolve_expected_index_flags_with_scope, resolve_git_object, snapshot_flags_fingerprint_full,
-    verify_clean_attribution_stable,
+    resolve_expected_index_flags_with_scope, resolve_git_object, resolve_stored_git_object,
+    snapshot_flags_fingerprint_full, verify_clean_attribution_stable,
 };
 use bazel_delta::skr1::{FEAT_WORKSPACE_COMPLETE, Skr1Index};
 use bazel_delta::snapshot::{
     DiffFilter, Snapshot, SnapshotFormat, SnapshotProvenance, try_diff_snapshots,
 };
-use bazel_delta::tcb::{self, TargetFilter, target_matches_filter};
-use bazel_delta::tgr1::Tgr1Index;
+use bazel_delta::tcb::{self, DriftInput, TargetFilter, target_matches_filter};
+use bazel_delta::tgr1::{Tgr1Index, Tgr1ReuseDecision, Tgr1ReuseRequest};
 
 #[derive(Parser)]
 #[command(
@@ -360,6 +364,16 @@ struct IndexSkr1Args {
     /// before and after indexing (recommended for authoritative CI baseline publishing).
     #[arg(long = "require-clean-attribution")]
     require_clean_attribution: bool,
+
+    /// Skip Bazel and keep the previous `TGR1` index (without mutating `baseline_sha`) when
+    /// every change since the previous baseline is an allowlisted `Modified` leaf source file.
+    #[arg(long = "reuse-if-clean")]
+    reuse_if_clean: bool,
+
+    /// Explicit previous `TGR1` index file (or `.git/mq/cache` directory) to inspect for
+    /// allowlist reuse (implies `--reuse-if-clean`).
+    #[arg(long = "previous")]
+    previous: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -853,6 +867,8 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         compress,
         tree_sha,
         require_clean_attribution,
+        reuse_if_clean,
+        previous,
     } = args;
     let t0 = Instant::now();
     if flags_hash.trim().is_empty() {
@@ -878,6 +894,36 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
     // (and nested Git workspace prefix, if any) when `--flags-hash` was left at `"default"`.
     let effective_flags_hash =
         index_flags_fingerprint_for_workspace(&workspace_path, &flags_hash, &bazel_args);
+
+    let effective_cache_dir: Option<PathBuf> = if let Some(ref dir) = cache_dir {
+        Some(dir.clone())
+    } else if output.is_none() {
+        Some(
+            cli_diff::discover_mq_cache_dir(&workspace_path)
+                .unwrap_or_else(|| workspace_path.join(".git/mq/cache")),
+        )
+    } else {
+        None
+    };
+
+    if (reuse_if_clean || previous.is_some())
+        && let Some(ref current_oid) = pre_attr
+        && try_reuse_previous_tgr1(
+            &workspace_path,
+            current_oid,
+            &effective_flags_hash,
+            &query,
+            no_query_meta,
+            &branch,
+            compress,
+            previous.as_deref(),
+            output.as_deref(),
+            effective_cache_dir.as_deref(),
+            t0,
+        )?
+    {
+        return Ok(());
+    }
     // Include transitive external action intermediaries (`deps(query)`) so
     // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
     let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
@@ -967,15 +1013,8 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         write_tgr1_atomic(&tgr1, out_path, compress)?;
         println!("{}", out_path.display());
     }
-    if let Some(ref dir) = cache_dir {
+    if let Some(ref dir) = effective_cache_dir {
         let published = publish_baseline_tgr1(dir, &branch, &tgr1, compress)?;
-        println!("{}", published.display());
-    }
-    if output.is_none() && cache_dir.is_none() {
-        let default_cache = cli_diff::discover_mq_cache_dir(&workspace_path)
-            .unwrap_or_else(|| workspace_path.join(".git/mq/cache"));
-        let published =
-            publish_baseline_tgr1(&default_cache, &branch, &tgr1, compress)?;
         println!("{}", published.display());
     }
     info!(
@@ -987,6 +1026,162 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         "indexed TGR1 collapsed target baseline"
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_reuse_previous_tgr1(
+    workspace_path: &Path,
+    current_oid: &str,
+    effective_flags_hash: &str,
+    query: &str,
+    no_query_meta: bool,
+    branch: &str,
+    compress: bool,
+    previous: Option<&Path>,
+    output: Option<&Path>,
+    effective_cache_dir: Option<&Path>,
+    t0: Instant,
+) -> Result<bool> {
+    let cand_path = if let Some(prev_arg) = previous {
+        match resolve_skr1_path(prev_arg) {
+            Ok(p) => p,
+            Err(err) => {
+                info!(
+                    previous = %prev_arg.display(),
+                    reason = %err,
+                    "allowlist reuse gate: previous index not found; rebuilding"
+                );
+                return Ok(false);
+            }
+        }
+    } else if let Some(out_path) = output
+        && out_path.is_file()
+    {
+        out_path.to_path_buf()
+    } else if let Some(cache_dir) = effective_cache_dir
+        && let Some(latest) =
+            resolve_latest_baseline_for_branch(cache_dir, branch, effective_flags_hash)
+    {
+        latest
+    } else {
+        info!("allowlist reuse gate: no previous baseline found; rebuilding");
+        return Ok(false);
+    };
+
+    let prev = match ReverseIndex::read_from_path(&cand_path) {
+        Ok(rev) => rev,
+        Err(err) => {
+            info!(
+                previous = %cand_path.display(),
+                reason = %err,
+                "allowlist reuse gate: previous index unreadable; rebuilding"
+            );
+            return Ok(false);
+        }
+    };
+
+    let Some(current_obj) = resolve_git_object(workspace_path, current_oid) else {
+        return Ok(false);
+    };
+    let Some(stored_obj) = resolve_stored_git_object(workspace_path, prev.baseline_sha()) else {
+        info!(
+            baseline_sha = prev.baseline_sha(),
+            "allowlist reuse gate: stored baseline OID absent or non-canonical; rebuilding"
+        );
+        return Ok(false);
+    };
+    if stored_obj.kind != current_obj.kind {
+        info!(
+            stored_kind = ?stored_obj.kind,
+            current_kind = ?current_obj.kind,
+            "allowlist reuse gate: baseline OID kind mismatch (commit vs tree); rebuilding"
+        );
+        return Ok(false);
+    }
+
+    let drift_owned = if stored_obj.oid == current_obj.oid {
+        Some(Vec::new())
+    } else {
+        match git_name_status_with_gitlinks(workspace_path, &stored_obj.oid, Some(&current_obj.oid))
+        {
+            Ok((raw_changes, gitlinks)) if gitlinks.is_empty() => {
+                canonicalize_file_changes(&raw_changes).ok()
+            }
+            _ => None,
+        }
+    };
+    let drift = match drift_owned.as_deref() {
+        Some(slice) => DriftInput::Available(slice),
+        None => DriftInput::Unavailable,
+    };
+
+    let seeds = discover_global_seeds(workspace_path);
+    // Require `MODULE.bazel.lock` to be tracked in Git at `current_obj.oid` (not an untracked
+    // `.gitignore`d leftover) whenever `MODULE.bazel` is present.
+    let lockfile_proven = if workspace_path.join("MODULE.bazel").is_file() {
+        seeds.lockfile_proven
+            && matches!(
+                read_file_at_ref(workspace_path, &current_obj.oid, "MODULE.bazel.lock"),
+                Ok(Some(ref bytes)) if BzlmodDigests::try_from_lockfile_bytes(bytes).is_ok()
+            )
+    } else {
+        true
+    };
+    let decision = prev.index.check_allowlist_reuse(&Tgr1ReuseRequest {
+        current_oid: &current_obj.oid,
+        expected_flags_hash: effective_flags_hash,
+        require_workspace_complete: is_workspace_complete_query(query),
+        require_query_meta: !no_query_meta,
+        lockfile_proven,
+        drift,
+        extra_full_globs: &seeds.posix_paths,
+    });
+
+    match decision {
+        Tgr1ReuseDecision::ExactHit | Tgr1ReuseDecision::AllowlistSkip { .. } => {
+            let cand_canon = std::fs::canonicalize(&cand_path).ok();
+            if let Some(out_path) = output {
+                let same_file = cand_canon.is_some()
+                    && std::fs::canonicalize(out_path).ok() == cand_canon;
+                if !same_file {
+                    write_tgr1_atomic(&prev.index, out_path, compress)?;
+                }
+                println!("{}", out_path.display());
+            }
+            if let Some(dir) = effective_cache_dir {
+                let existing_latest =
+                    resolve_latest_baseline_for_branch(dir, branch, effective_flags_hash);
+                let already_active = cand_canon.is_some()
+                    && existing_latest
+                        .as_deref()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        == cand_canon;
+                if already_active {
+                    println!("{}", cand_path.display());
+                } else {
+                    let published = publish_baseline_tgr1(dir, branch, &prev.index, compress)?;
+                    println!("{}", published.display());
+                }
+            }
+            info!(
+                decision = ?decision,
+                baseline_sha = prev.baseline_sha(),
+                current_oid = %current_obj.oid,
+                elapsed_ms = t0.elapsed().as_millis(),
+                "reused existing TGR1 baseline via allowlist skip gate (0 Bazel calls)"
+            );
+            Ok(true)
+        }
+        Tgr1ReuseDecision::Rebuild(reason) => {
+            info!(
+                reason = %reason,
+                baseline_sha = prev.baseline_sha(),
+                current_oid = %current_obj.oid,
+                "allowlist reuse gate requested full index-skr1 rebuild"
+            );
+            Ok(false)
+        }
+    }
 }
 
 fn run_cache_key(args: CacheKeyArgs) -> Result<()> {

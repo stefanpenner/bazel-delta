@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -556,4 +556,146 @@ fn readers_accept_payloads_of_several_mib() {
     assert_eq!(aquery.next_container().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     let err = Tgr1Index::from_bytes(&vec![0; 2 << 20]).err().unwrap();
     assert!(format!("{err}").contains("bad magic"), "{err}");
+}
+
+/// Real-Bazel witness for `index-skr1 --reuse-if-clean`:
+/// - Leaf source `Modified` skips Bazel completely (verified via a failing `--bazelPath`) and
+///   keeps `baseline_sha` unmutated while `diff --skr1` stays exact.
+/// - A dynamically computed path (`"crates/" + "manifest.toml"`) read by a real Bzlmod extension
+///   is invisible to static literal scanning, yet recorded by Bazel in `MODULE.bazel.lock`
+///   `recordedInputs` -> editing it MUST reject reuse and trigger a real rebuild.
+#[test]
+fn allowlist_reuse_skips_bazel_for_leaf_edits_and_rebuilds_for_dynamic_lockfile_inputs() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        return;
+    }
+    let ws = TestWorkspace::new();
+    let _guard = common::BazelShutdownGuard::new(ws.path());
+    ws.write("MODULE.bazel", "module(name = \"dyn_reuse\")\next = use_extension(\"//:e.bzl\", \"ext\")\nuse_repo(ext, \"gen\")\n");
+    ws.write(
+        "e.bzl",
+        r#"def _repo(rctx):
+    rctx.file("BUILD.bazel", "exports_files(['o.txt'])")
+    rctx.file("o.txt", rctx.attr.text)
+_r = repository_rule(implementation = _repo, attrs = {"text": attr.string()})
+def _ext(mctx):
+    # Dynamic path construction: static literal scanning cannot see `crates/manifest.toml`.
+    lbl = Label("//" + "crates" + ":" + "manifest.toml")
+    _r(name = "gen", text = mctx.read(lbl))
+ext = module_extension(implementation = _ext)
+"#,
+    );
+    ws.write("BUILD.bazel", "");
+    ws.write("crates/BUILD.bazel", "exports_files([\"manifest.toml\"])\n");
+    ws.write("crates/manifest.toml", "v1\n");
+    ws.write("p/BUILD.bazel", "genrule(name = \"g\", srcs = [\"leaf.txt\", \"@gen//:o.txt\"], outs = [\"g.o\"], cmd = \"cat $(SRCS) > $@\")\n");
+    ws.write("p/leaf.txt", "leaf1\n");
+    ws.write(".gitignore", "bazel-*\n");
+
+    // Let real Bazel generate `MODULE.bazel.lock` with `recordedInputs` (`FILE:@@//crates/manifest.toml ...`).
+    let gen_lock = Command::new("bazel")
+        .current_dir(ws.path())
+        .args(["query", "@gen//..."])
+        .output()
+        .unwrap();
+    assert!(gen_lock.status.success(), "{}", String::from_utf8_lossy(&gen_lock.stderr));
+    assert!(ws.path().join("MODULE.bazel.lock").is_file(), "Bazel must generate MODULE.bazel.lock");
+    let c0 = ws.commit_all("c0");
+
+    let cache_dir = TempDir::new().unwrap();
+    let forbid_dir = TempDir::new().unwrap();
+    let forbid_bazel = forbid_dir.path().join("no_bazel");
+    fs::write(&forbid_bazel, "#!/bin/sh\necho 'bazel must not run' >&2\nexit 99\n").unwrap();
+    fs::set_permissions(&forbid_bazel, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Build initial TGR1 at C0 with real Bazel.
+    let idx0 = ws.run_delta(&[
+        "index-skr1",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--branch",
+        "main",
+    ]);
+    assert!(idx0.status.success(), "{}", String::from_utf8_lossy(&idx0.stderr));
+
+    // 2. Leaf source edit at C1 -> `--reuse-if-clean` succeeds with failing bazel binary (0 Bazel calls!).
+    ws.write("p/leaf.txt", "leaf2\n");
+    let c1 = ws.commit_all("c1 leaf");
+    let reused = ws.run_delta(&[
+        "index-skr1",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        forbid_bazel.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--branch",
+        "main",
+        "--reuse-if-clean",
+    ]);
+    assert!(
+        reused.status.success(),
+        "leaf edit must reuse baseline with 0 Bazel calls: {}",
+        String::from_utf8_lossy(&reused.stderr)
+    );
+    let kept_path = PathBuf::from(String::from_utf8_lossy(&reused.stdout).trim());
+    let kept = bazel_delta::baseline::ReverseIndex::read_from_path(&kept_path).unwrap().index;
+    assert_eq!(kept.baseline_sha(), c0, "reused index must keep baseline_sha=C0");
+
+    // 3. Downstream diff --skr1 from C1 with another leaf edit resolves //p:g with 0 Bazel calls.
+    ws.write("p/leaf.txt", "leaf3\n");
+    let diff = ws.run_delta(&[
+        "diff",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        forbid_bazel.to_str().unwrap(),
+        "--base",
+        &c1,
+        "--skr1",
+        cache_dir.path().to_str().unwrap(),
+    ]);
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    assert_eq!(String::from_utf8_lossy(&diff.stdout).trim(), "//p:g");
+    ws.write("p/leaf.txt", "leaf2\n");
+
+    // 4. Edit dynamically read `crates/manifest.toml` WITHOUT updating `MODULE.bazel.lock`:
+    //    `--reuse-if-clean` MUST reject reuse (fails with forbid_bazel) and rebuild with real bazel!
+    ws.write("crates/manifest.toml", "v2\n");
+    let c2 = ws.commit_all("c2 dynamic manifest");
+    let rejected = ws.run_delta(&[
+        "index-skr1",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--bazelPath",
+        forbid_bazel.to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--branch",
+        "main",
+        "--reuse-if-clean",
+    ]);
+    assert!(
+        !rejected.status.success(),
+        "dynamic MODULE.bazel.lock recordedInput edit MUST reject reuse"
+    );
+    // Rebuild with real Bazel (`--lockfile_mode=off` avoids Bazel mutating `MODULE.bazel.lock`
+    // in the working tree mid-index, which would otherwise trigger dirty-workspace refusal).
+    let rebuilt = ws.run_delta(&[
+        "index-skr1",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--branch",
+        "main",
+        "--reuse-if-clean",
+        "--bazel-arg=--lockfile_mode=off",
+    ]);
+    assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));
+    let fresh_path = PathBuf::from(String::from_utf8_lossy(&rebuilt.stdout).trim());
+    let fresh = bazel_delta::baseline::ReverseIndex::read_from_path(&fresh_path).unwrap().index;
+    assert_eq!(fresh.baseline_sha(), c2, "rebuilt index must advance baseline_sha to C2");
 }

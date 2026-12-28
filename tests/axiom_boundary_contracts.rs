@@ -29,6 +29,7 @@ use bazel_delta::mq_impact::{
     BarrierClass, ImpactChange, ImpactMode, ImpactRequest, MqImpactConfig,
     extract_module_bazel_paths, run_mq_impact,
 };
+use bazel_delta::policy::discover_global_seeds;
 use bazel_delta::proto::{
     Attribute, Rule, Selector, SelectorEntry, SelectorList, SourceFile, StreamedCqueryReader,
     StreamedProtoReader, Target, encode_streamed_target, target_type,
@@ -39,9 +40,9 @@ use bazel_delta::skr1::Skr1Index;
 use bazel_delta::snapshot::{Snapshot, SnapshotFormat, SnapshotProvenance};
 use bazel_delta::tcb::{
     CanonicalChange, CanonicalPath, ChangeKind, DriftInput, LockChange, Skr1RawOutcome,
-    parse_git_status_strict,
+    is_root_global, parse_git_status_strict,
 };
-use bazel_delta::tgr1::{Tgr1EvalRequest, Tgr1Index};
+use bazel_delta::tgr1::{Tgr1EvalRequest, Tgr1Index, Tgr1ReuseDecision, Tgr1ReuseRequest};
 
 // ---------------------------------------------------------------------------
 // Shared test helpers (Git, Fake Bazel, Proto encoding, CLI binary lookup)
@@ -2240,6 +2241,353 @@ fn ax_cfg_03_module_bazel_include_comments_and_escapes() {
     assert!(mq_paths.contains("deps/extra.MODULE.bazel"));
     assert!(mq_paths.contains("tools/ext.bzl"));
     assert!(!mq_paths.contains("fake/commented.bzl"));
+}
+
+#[test]
+fn ax_cfg_04_wrapper_and_lockfile_recorded_inputs_global_seeds() {
+    assert!(is_root_global("tools/bazel", &[]));
+    assert!(is_root_global(".bazeliskrc", &[]));
+    assert!(!is_root_global("nested/tools/bazel", &[]));
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+
+    // Without MODULE.bazel (legacy WORKSPACE repo), lockfile_proven is true.
+    write_rel(ws, "WORKSPACE.bazel", b"");
+    write_rel(ws, "tools/bazel", b"#!/bin/sh\nexec bazel \"$@\"\n");
+    write_rel(ws, ".bazeliskrc", b"USE_BAZEL_VERSION=9.3.3\n");
+    let legacy_seeds = discover_global_seeds(ws);
+    assert!(legacy_seeds.lockfile_proven);
+    assert!(legacy_seeds.posix_paths.contains(&"tools/bazel".to_string()));
+    assert!(legacy_seeds.posix_paths.contains(&".bazeliskrc".to_string()));
+
+    // Adding MODULE.bazel WITHOUT MODULE.bazel.lock must fail closed (lockfile_proven == false).
+    write_rel(ws, "MODULE.bazel", b"module(name = \"m\")\n");
+    let missing_lock = discover_global_seeds(ws);
+    assert!(
+        !missing_lock.lockfile_proven,
+        "MODULE.bazel without MODULE.bazel.lock must set lockfile_proven=false"
+    );
+
+    // Corrupt MODULE.bazel.lock must also fail closed.
+    write_rel(ws, "MODULE.bazel.lock", b"{not json");
+    assert!(!discover_global_seeds(ws).lockfile_proven);
+
+    // Valid MODULE.bazel.lock must extract both Bazel 8/9 `recordedInputs` and Bazel 7/8
+    // `recordedFileInputs` into global seeds and set lockfile_proven=true.
+    write_rel(ws, "crates/sub/Cargo.toml", b"[package]\nname=\"sub\"\n");
+    write_rel(ws, "web/package.json", b"{}\n");
+    write_rel(
+        ws,
+        "MODULE.bazel.lock",
+        br#"{
+            "lockFileVersion": 28,
+            "moduleExtensions": {
+                "@@rules_rust+//crate_universe:extension.bzl%crate": {
+                    "general": {
+                        "recordedInputs": [
+                            "FILE:@@//crates/sub/Cargo.toml deadbeef",
+                            "DIRENTS:@@//crates cafebabe",
+                            "FILE:@@other_repo+//ignored.toml 1111"
+                        ],
+                        "recordedFileInputs": {
+                            "@@//web:package.json": "2222"
+                        },
+                        "generatedRepoSpecs": {}
+                    }
+                }
+            }
+        }"#,
+    );
+    let proven = discover_global_seeds(ws);
+    assert!(proven.lockfile_proven);
+    assert!(proven.lockfile_recorded_paths.contains("crates/sub/Cargo.toml"));
+    assert!(proven.lockfile_recorded_paths.contains("web/package.json"));
+    assert!(proven.lockfile_recorded_dirs.contains("crates"));
+    assert!(proven.posix_paths.contains(&"crates/sub/Cargo.toml".to_string()));
+    assert!(proven.posix_paths.contains(&"web/package.json".to_string()));
+    assert!(is_root_global("crates/sub/Cargo.toml", &proven.posix_paths));
+    assert!(is_root_global("web/package.json", &proven.posix_paths));
+    assert!(!proven.posix_paths.iter().any(|p| p.contains("ignored.toml")));
+}
+
+#[test]
+fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let ws_tmp = TempDir::new().unwrap();
+        let ws = ws_tmp.path();
+        init_git_repo(ws);
+
+        write_rel(ws, "MODULE.bazel", b"module(name = \"reuse_ws\")\n");
+        write_rel(
+            ws,
+            "MODULE.bazel.lock",
+            br#"{
+                "lockFileVersion": 28,
+                "moduleExtensions": {
+                    "@@rules_rust+//crate_universe:extension.bzl%crate": {
+                        "general": {
+                            "recordedInputs": [
+                                "FILE:@@//crates/manifest.toml deadbeef"
+                            ],
+                            "generatedRepoSpecs": {}
+                        }
+                    }
+                }
+            }"#,
+        );
+        write_rel(ws, "p/BUILD.bazel", b"# build\n");
+        write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 1 }\n");
+        write_rel(ws, "crates/manifest.toml", b"v = 1\n");
+        write_rel(ws, "README.md", b"# doc v1\n");
+        write_rel(ws, "tools/bazel", b"#!/bin/sh\nexec bazel \"$@\"\n");
+        write_rel(ws, ".bazeliskrc", b"USE_BAZEL_VERSION=9.3.3\n");
+        write_rel(ws, "p/ref_a.txt", b"1\n");
+        write_rel(ws, "p/ref_b.txt", b"2\n");
+        symlink("ref_a.txt", ws.join("p/link.txt")).unwrap();
+        git_run(ws, &["add", "."]);
+        git_run(ws, &["commit", "-m", "c0"]);
+        let c0 = git_run(ws, &["rev-parse", "HEAD"]);
+
+        let tool_dir = TempDir::new().unwrap();
+        // Put BOTH `p/a.rs` AND `crates/manifest.toml` AND `p/link.txt` in TGR1 `file_paths`
+        // to prove lockfile `recordedInputs` and symlink `TypeChanged` override the allowlist!
+        let container = ActionGraphContainer {
+            path_fragments: vec![
+                PathFragment { id: 1, label: "p/a.rs".into(), parent_id: 0 },
+                PathFragment { id: 2, label: "crates/manifest.toml".into(), parent_id: 0 },
+                PathFragment { id: 3, label: "p/link.txt".into(), parent_id: 0 },
+                PathFragment { id: 4, label: "bazel-out/a.rlib".into(), parent_id: 0 },
+            ],
+            artifacts: vec![
+                AqueryArtifact { id: 10, path_fragment_id: 1, is_tree_artifact: false },
+                AqueryArtifact { id: 11, path_fragment_id: 2, is_tree_artifact: false },
+                AqueryArtifact { id: 12, path_fragment_id: 3, is_tree_artifact: false },
+                AqueryArtifact { id: 13, path_fragment_id: 4, is_tree_artifact: false },
+            ],
+            dep_set_of_files: vec![DepSetOfFiles {
+                id: 20,
+                transitive_dep_set_ids: vec![],
+                direct_artifact_ids: vec![10, 11, 12],
+            }],
+            targets: vec![AqueryTarget {
+                id: 30,
+                label: "//p:lib".into(),
+                rule_class_id: 1,
+            }],
+            actions: vec![AqueryAction {
+                target_id: 30,
+                mnemonic: "Rustc".into(),
+                action_key: "k1".into(),
+                input_dep_set_ids: vec![20],
+                output_ids: vec![13],
+                primary_output_id: 13,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let wire = encode_aquery_container(&container);
+        let aquery_payload = tool_dir.path().join("aquery.bin");
+        fs::write(&aquery_payload, &wire).unwrap();
+        let query_target = Target {
+            r#type: Some(target_type::RULE),
+            rule: Some(Rule {
+                name: Some("//p:lib".into()),
+                rule_class: Some("rust_library".into()),
+                location: Some(format!("{}/p/BUILD.bazel:1:1", ws.display())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut query_bytes = Vec::new();
+        encode_streamed_target(&query_target, &mut query_bytes);
+        let query_payload = tool_dir.path().join("query.bin");
+        fs::write(&query_payload, &query_bytes).unwrap();
+        let fake_bazel = tool_dir.path().join("fake_bazel_dual");
+        fs::write(
+            &fake_bazel,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"aquery\" ]; then\n  cat '{}'\nelse\n  cat '{}'\nfi\n",
+                aquery_payload.display(),
+                query_payload.display(),
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bazel, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (forbid_bazel, forbid_marker) =
+            write_fail_if_called_bazel(tool_dir.path(), "bazel_forbid");
+
+        let cache_dir = tool_dir.path().join("mq_cache");
+        let run_idx = |bazel: &Path, reuse: bool, extra: &[&str]| {
+            let mut cmd = Command::new(bazel_delta_bin());
+            cmd.args([
+                "index-skr1",
+                "--workspacePath",
+                ws.to_str().unwrap(),
+                "--bazelPath",
+                bazel.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--branch",
+                "main",
+            ]);
+            if reuse {
+                cmd.arg("--reuse-if-clean");
+            }
+            for a in extra {
+                cmd.arg(a);
+            }
+            cmd.output().expect("run index-skr1")
+        };
+
+        // 1. Initial build at C0.
+        let out0 = run_idx(&fake_bazel, false, &[]);
+        assert!(out0.status.success(), "{}", String::from_utf8_lossy(&out0.stderr));
+        let idx0_path = PathBuf::from(String::from_utf8_lossy(&out0.stdout).trim());
+        let idx0 = ReverseIndex::read_from_path(&idx0_path).unwrap().index;
+        assert_eq!(idx0.baseline_sha(), c0);
+
+        // 2. Exact hit at C0 -> 0 Bazel calls!
+        let exact = run_idx(&forbid_bazel, true, &[]);
+        assert!(exact.status.success(), "exact hit failed: {}", String::from_utf8_lossy(&exact.stderr));
+        assert!(!forbid_marker.exists(), "Bazel must not be called on exact hit");
+
+        // 3. Leaf source Modified at C1 -> allowlist skip with 0 Bazel calls, baseline_sha stays C0!
+        write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 2 }\n");
+        git_run(ws, &["add", "p/a.rs"]);
+        git_run(ws, &["commit", "-m", "c1 leaf"]);
+        let c1 = git_run(ws, &["rev-parse", "HEAD"]);
+
+        let skip = run_idx(&forbid_bazel, true, &[]);
+        assert!(skip.status.success(), "leaf skip failed: {}", String::from_utf8_lossy(&skip.stderr));
+        assert!(!forbid_marker.exists(), "Bazel must not be called on allowlisted leaf edit");
+        let kept_path = PathBuf::from(String::from_utf8_lossy(&skip.stdout).trim());
+        let kept_idx = ReverseIndex::read_from_path(&kept_path).unwrap().index;
+        assert_eq!(
+            kept_idx.baseline_sha(),
+            c0,
+            "reuse gate MUST NOT mutate baseline_sha from C0 to C1"
+        );
+
+        // Downstream diff --skr1 at C1 -> C1_pr must resolve //p:lib with 0 Bazel calls!
+        write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 3 }\n");
+        let diff_out = Command::new(bazel_delta_bin())
+            .args([
+                "diff",
+                "-w",
+                ws.to_str().unwrap(),
+                "--bazelPath",
+                forbid_bazel.to_str().unwrap(),
+                "--base",
+                &c1,
+                "--skr1",
+                cache_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("diff --skr1");
+        assert!(
+            diff_out.status.success(),
+            "diff --skr1 against reused index failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr)
+        );
+        assert!(!forbid_marker.exists(), "diff --skr1 must not call Bazel");
+        assert_eq!(String::from_utf8_lossy(&diff_out.stdout).trim(), "//p:lib");
+        git_run(ws, &["checkout", "--", "p/a.rs"]);
+
+        // 4. Every unsafe change class MUST reject reuse (proven by invoking forbid_bazel -> exit 99).
+        let assert_must_rebuild = |label: &str, extra: &[&str]| {
+            let _ = fs::remove_file(&forbid_marker);
+            let out = run_idx(&forbid_bazel, true, extra);
+            assert!(
+                !out.status.success() && forbid_marker.exists(),
+                "{label}: reuse gate failed open instead of invoking Bazel! stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let _ = fs::remove_file(&forbid_marker);
+        };
+
+        // 4a. Unknown non-Bazel file (README.md not in TGR1.file_paths)
+        write_rel(ws, "README.md", b"# doc v2\n");
+        git_run(ws, &["add", "README.md"]);
+        git_run(ws, &["commit", "-m", "readme"]);
+        assert_must_rebuild("unknown README.md outside allowlist", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4b. Lockfile recordedInput Modified (even though crates/manifest.toml IS in file_paths!)
+        write_rel(ws, "crates/manifest.toml", b"v = 2\n");
+        git_run(ws, &["add", "crates/manifest.toml"]);
+        git_run(ws, &["commit", "-m", "manifest"]);
+        assert_must_rebuild("MODULE.bazel.lock recordedInput Modified", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4c. tools/bazel Modified
+        write_rel(ws, "tools/bazel", b"#!/bin/sh\nexec bazel --config=opt \"$@\"\n");
+        git_run(ws, &["add", "tools/bazel"]);
+        git_run(ws, &["commit", "-m", "tools/bazel"]);
+        assert_must_rebuild("tools/bazel Modified", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4d. .bazeliskrc Modified
+        write_rel(ws, ".bazeliskrc", b"USE_BAZEL_VERSION=9.4.0\n");
+        git_run(ws, &["add", ".bazeliskrc"]);
+        git_run(ws, &["commit", "-m", "bazeliskrc"]);
+        assert_must_rebuild(".bazeliskrc Modified", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4e. Symlink retarget (120000 -> 120000 upgrades to TypeChanged)
+        fs::remove_file(ws.join("p/link.txt")).unwrap();
+        symlink("ref_b.txt", ws.join("p/link.txt")).unwrap();
+        git_run(ws, &["add", "p/link.txt"]);
+        git_run(ws, &["commit", "-m", "retarget symlink"]);
+        assert_must_rebuild("symlink retarget TypeChanged", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4f. Added file (glob safety)
+        write_rel(ws, "p/new.rs", b"pub fn b() {}\n");
+        git_run(ws, &["add", "p/new.rs"]);
+        git_run(ws, &["commit", "-m", "added file"]);
+        assert_must_rebuild("Added file", &[]);
+        git_run(ws, &["reset", "--hard", &c1]);
+
+        // 4g. Mismatched --bazel-arg flags hash
+        assert_must_rebuild("mismatched --bazel-arg", &["--bazel-arg=-c", "--bazel-arg=opt"]);
+
+        // 4h. Missing Git-tracked MODULE.bazel.lock (even if an untracked .gitignored copy exists on disk!)
+        git_run(ws, &["rm", "MODULE.bazel.lock"]);
+        write_rel(ws, ".gitignore", b"MODULE.bazel.lock\n");
+        git_run(ws, &["add", ".gitignore"]);
+        git_run(ws, &["commit", "-m", "untrack lockfile"]);
+        // Rebuild baseline while lockfile is untracked, then make a leaf edit and place a
+        // .gitignored MODULE.bazel.lock on disk -> MUST still fail closed (lockfile_proven=false)!
+        let out_nolock = run_idx(&fake_bazel, false, &[]);
+        assert!(out_nolock.status.success());
+        write_rel(ws, "MODULE.bazel.lock", b"{\"lockFileVersion\": 28}\n");
+        write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 99 }\n");
+        git_run(ws, &["add", "p/a.rs"]);
+        git_run(ws, &["commit", "-m", "leaf without tracked lockfile"]);
+        assert_must_rebuild("untracked .gitignored MODULE.bazel.lock", &[]);
+
+        // 5. Pure API check: check_allowlist_reuse rejects unauthenticated HEAD and missing overlay.
+        assert!(matches!(
+            kept_idx.check_allowlist_reuse(&Tgr1ReuseRequest {
+                current_oid: "HEAD",
+                expected_flags_hash: kept_idx.flags_hash(),
+                require_workspace_complete: true,
+                require_query_meta: false,
+                lockfile_proven: true,
+                drift: DriftInput::Available(&[]),
+                extra_full_globs: &[],
+            }),
+            Tgr1ReuseDecision::Rebuild(_)
+        ));
+    }
 }
 
 // ===========================================================================

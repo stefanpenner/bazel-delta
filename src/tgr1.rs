@@ -145,6 +145,31 @@ pub struct Tgr1EvalRequest<'a> {
     pub base_sha_mq_mode: bool,
 }
 
+/// Pure request for the allowlist index-reuse check (`index-skr1 --reuse-if-clean`).
+pub struct Tgr1ReuseRequest<'a> {
+    pub current_oid: &'a str,
+    pub expected_flags_hash: &'a str,
+    pub require_workspace_complete: bool,
+    pub require_query_meta: bool,
+    pub lockfile_proven: bool,
+    pub drift: DriftInput<'a>,
+    pub extra_full_globs: &'a [String],
+}
+
+/// Outcome of `Tgr1Index::check_allowlist_reuse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tgr1ReuseDecision {
+    /// Verified exact OID match (`baseline_sha == current_oid`) with compatible flags & features.
+    ExactHit,
+    /// Every drift change between `baseline_sha` and `current_oid` is a `Modified` leaf source
+    /// already present in `file_paths` (outside globals, `BUILD`, `.bzl`, `file_dep_paths`, and
+    /// `MODULE.bazel.lock` recorded inputs). Safe to keep the existing index without mutating
+    /// `baseline_sha`.
+    AllowlistSkip { modified_files: usize },
+    /// Unsafe or incompatible to reuse; caller must run Bazel and rebuild the index.
+    Rebuild(String),
+}
+
 impl Tgr1Index {
     /// Single admission boundary: validates feature/target flags, strict UTF-8 key ordering,
     /// cross-table CSR bounds, and unique target labels, then derives reverse lookup maps.
@@ -1064,6 +1089,94 @@ impl Tgr1Index {
         })
     }
 
+    /// Pure allowlist reuse gate for `index-skr1 --reuse-if-clean`.
+    ///
+    /// Returns `ExactHit` when `baseline_sha == current_oid`, or `AllowlistSkip` when every
+    /// drift change in `baseline_sha..current_oid` is a `Modified` leaf source file already
+    /// present in `self.file_paths` (and outside root globals, `BUILD`, `.bzl`,
+    /// `MODULE.bazel.lock`, `file_dep_paths`, and `extra_full_globs` including lockfile
+    /// `recordedInputs`), with `lockfile_proven == true` and `TGR1_FEAT_DECLARED_EXTRA` set.
+    /// Any unknown file, non-`Modified` status, or missing lockfile proof returns `Rebuild`.
+    pub fn check_allowlist_reuse(&self, req: &Tgr1ReuseRequest<'_>) -> Tgr1ReuseDecision {
+        let rebuild = Tgr1ReuseDecision::Rebuild;
+
+        if self.baseline_sha.is_empty()
+            || req.current_oid.is_empty()
+            || self.baseline_sha == "HEAD"
+            || req.current_oid == "HEAD"
+        {
+            return rebuild("unauthenticated baseline_sha or current_oid".into());
+        }
+        if self.flags_hash != req.expected_flags_hash {
+            return rebuild(format!(
+                "flags hash mismatch: index={} vs requested={}",
+                self.flags_hash, req.expected_flags_hash
+            ));
+        }
+        if (self.feature_flags & TGR1_FEAT_DECLARED_EXTRA) == 0 {
+            return rebuild("existing TGR1 lacks TGR1_FEAT_DECLARED_EXTRA".into());
+        }
+        if req.require_workspace_complete
+            && (self.feature_flags & TGR1_FEAT_WORKSPACE_COMPLETE) == 0
+        {
+            return rebuild("existing TGR1 lacks TGR1_FEAT_WORKSPACE_COMPLETE".into());
+        }
+        if req.require_query_meta
+            && ((self.feature_flags & TGR1_FEAT_TARGET_META) == 0
+                || (self.feature_flags & TGR1_FEAT_FILE_DEPS) == 0)
+        {
+            return rebuild("existing TGR1 lacks query metadata or FileDeps".into());
+        }
+        if self.baseline_sha == req.current_oid {
+            return Tgr1ReuseDecision::ExactHit;
+        }
+        if !req.lockfile_proven {
+            return rebuild(
+                "MODULE.bazel exists without a valid MODULE.bazel.lock (lockfile_proven=false)"
+                    .into(),
+            );
+        }
+        let drift_changes = match req.drift {
+            DriftInput::Available(c) => c,
+            DriftInput::Unavailable => return rebuild("drift diff unavailable".into()),
+        };
+        for ch in drift_changes {
+            let p = ch.path.as_str();
+            if ch.kind != ChangeKind::Modified {
+                return rebuild(format!(
+                    "non-modify drift ({:?}) in {}..{}: {p}",
+                    ch.kind, self.baseline_sha, req.current_oid
+                ));
+            }
+            if is_root_global(p, req.extra_full_globs) {
+                return rebuild(format!(
+                    "global seed drift in {}..{}: {p}",
+                    self.baseline_sha, req.current_oid
+                ));
+            }
+            if is_build_file(p) || is_bzl_file(p) || p == "MODULE.bazel.lock" {
+                return rebuild(format!(
+                    "structural drift in {}..{}: {p}",
+                    self.baseline_sha, req.current_oid
+                ));
+            }
+            if Self::find_sorted(&self.file_dep_paths, p).is_some() {
+                return rebuild(format!(
+                    "file_dep drift in {}..{}: {p}",
+                    self.baseline_sha, req.current_oid
+                ));
+            }
+            if Self::find_sorted(&self.file_paths, p).is_none() {
+                return rebuild(format!(
+                    "path not in TGR1 leaf allowlist (file_paths) in {}..{}: {p}",
+                    self.baseline_sha, req.current_oid
+                ));
+            }
+        }
+        Tgr1ReuseDecision::AllowlistSkip {
+            modified_files: drift_changes.len(),
+        }
+    }
 }
 
 fn pkg_wildcard(pkg: &str) -> String {

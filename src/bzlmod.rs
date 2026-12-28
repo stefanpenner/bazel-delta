@@ -5,13 +5,15 @@
 //! (both BCR modules and module-extension generated repos) so only targets that
 //! transitively depend on a changed external repo are invalidated.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
-/// Per-repository BLAKE3 digests extracted from `MODULE.bazel.lock`.
+/// Per-repository BLAKE3 digests and recorded main-repo workspace inputs extracted from
+/// `MODULE.bazel.lock`.
 #[derive(Debug, Clone, Default)]
 pub struct BzlmodDigests {
     /// Maps canonical repo name or module name -> BLAKE3 digest of its lockfile spec.
@@ -20,6 +22,13 @@ pub struct BzlmodDigests {
     /// `moduleExtensions` (e.g. `lockFileVersion`, `selectedYankedVersions`, `facts`,
     /// `recordedFileInputs`, `envVariables`). Any change forces a fail-closed fallback.
     pub global_digest: [u8; 32],
+    /// Main-repo workspace-relative files recorded as module-extension inputs
+    /// (`FILE:@@//...` in Bazel 8/9 `recordedInputs`, or `recordedFileInputs` keys in Bazel 7/8).
+    pub recorded_file_paths: BTreeSet<String>,
+    /// Main-repo workspace-relative directories recorded as module-extension dirents inputs
+    /// (`DIRENTS:@@//...` in Bazel 8/9 `recordedInputs`, or `recordedDirentsInputs` keys).
+    /// Empty string `""` denotes the workspace root directory.
+    pub recorded_dir_paths: BTreeSet<String>,
 }
 
 impl BzlmodDigests {
@@ -38,6 +47,8 @@ impl BzlmodDigests {
                 Self {
                     repo_digests: FxHashMap::default(),
                     global_digest: *h.finalize().as_bytes(),
+                    recorded_file_paths: BTreeSet::new(),
+                    recorded_dir_paths: BTreeSet::new(),
                 }
             }
         }
@@ -71,6 +82,8 @@ impl BzlmodDigests {
         // Collect all chunks per repo name so multiple OS/arch factors or extensions sharing
         // the same apparent `repo_name` NEVER overwrite each other.
         let mut per_repo_chunks: FxHashMap<String, Vec<Vec<u8>>> = FxHashMap::default();
+        let mut recorded_file_paths = BTreeSet::new();
+        let mut recorded_dir_paths = BTreeSet::new();
 
         // 1. Registry file hashes: URLs contain `/modules/<name>/<version>/...`.
         if let Some(reg_val) = root_obj.get("registryFileHashes") {
@@ -150,6 +163,13 @@ impl BzlmodDigests {
                         global_hasher.update(&serde_json::to_vec(&eval_obj[ek])?);
                         global_hasher.update(b"\0");
                     }
+                    collect_extension_recorded_inputs(
+                        eval_obj,
+                        ext_id,
+                        factors_key,
+                        &mut recorded_file_paths,
+                        &mut recorded_dir_paths,
+                    )?;
                     let Some(specs_val) = eval_obj.get("generatedRepoSpecs") else {
                         continue;
                     };
@@ -194,6 +214,8 @@ impl BzlmodDigests {
         Ok(Self {
             repo_digests,
             global_digest: final_global_digest,
+            recorded_file_paths,
+            recorded_dir_paths,
         })
     }
 
@@ -211,6 +233,8 @@ impl BzlmodDigests {
                 Self {
                     repo_digests: FxHashMap::default(),
                     global_digest: *h.finalize().as_bytes(),
+                    recorded_file_paths: BTreeSet::new(),
+                    recorded_dir_paths: BTreeSet::new(),
                 }
             }
         }
@@ -313,6 +337,103 @@ fn extract_module_name_from_url(url: &str) -> Option<&str> {
     if name.is_empty() { None } else { Some(name) }
 }
 
+/// Normalizes a main-repo `MODULE.bazel.lock` recorded input path (`@@//...`, `@//...`, `//...`).
+/// Returns `None` for external-repo paths (`@@rules_rust+//...`) or invalid/escaping paths.
+/// Returns `Some("")` for the workspace root directory (valid for `DIRENTS:@@//`).
+fn parse_main_repo_recorded_path(raw: &str, label_colon: bool) -> Option<String> {
+    let rest = raw
+        .strip_prefix("@@//")
+        .or_else(|| raw.strip_prefix("@//"))
+        .or_else(|| raw.strip_prefix("//"))?;
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    let joined = if label_colon || rest.starts_with(':') {
+        match rest.split_once(':') {
+            Some(("", name)) => name.to_owned(),
+            Some((pkg, "")) => pkg.to_owned(),
+            Some((pkg, name)) => format!("{pkg}/{name}"),
+            None => rest.to_owned(),
+        }
+    } else {
+        rest.to_owned()
+    };
+    if joined.is_empty() {
+        return Some(String::new());
+    }
+    crate::tcb::CanonicalPath::parse(&joined)
+        .ok()
+        .map(|c| c.as_str().to_owned())
+}
+
+/// Extracts main-repo `FILE:` and `DIRENTS:` recorded inputs from one `moduleExtensions`
+/// evaluation entry, supporting both Bazel 8/9 (`recordedInputs` array) and Bazel 7/8
+/// (`recordedFileInputs` / `recordedDirentsInputs` objects).
+fn collect_extension_recorded_inputs(
+    eval_obj: &serde_json::Map<String, Value>,
+    ext_id: &str,
+    factors_key: &str,
+    recorded_file_paths: &mut BTreeSet<String>,
+    recorded_dir_paths: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if let Some(inputs_val) = eval_obj.get("recordedInputs") {
+        let Some(arr) = inputs_val.as_array() else {
+            anyhow::bail!(
+                "MODULE.bazel.lock `recordedInputs` under `{ext_id}`[{factors_key}] is not a JSON array"
+            );
+        };
+        for item in arr {
+            let Some(entry) = item.as_str() else {
+                anyhow::bail!(
+                    "MODULE.bazel.lock `recordedInputs` item under `{ext_id}`[{factors_key}] is not a string"
+                );
+            };
+            // Bazel encodes `"<TYPE>:<key> <value>"` where `<value>` is a hash or `\0` with no
+            // spaces, so splitting at the last space preserves spaces inside workspace paths.
+            let key = entry.rsplit_once(' ').map_or(entry, |(k, _)| k);
+            if let Some(raw_path) = key.strip_prefix("FILE:") {
+                if let Some(path) = parse_main_repo_recorded_path(raw_path, false)
+                    && !path.is_empty()
+                {
+                    recorded_file_paths.insert(path);
+                }
+            } else if let Some(raw_dir) = key.strip_prefix("DIRENTS:")
+                && let Some(dir) = parse_main_repo_recorded_path(raw_dir, false)
+            {
+                recorded_dir_paths.insert(dir);
+            }
+        }
+    }
+    if let Some(file_inputs_val) = eval_obj.get("recordedFileInputs") {
+        let Some(obj) = file_inputs_val.as_object() else {
+            anyhow::bail!(
+                "MODULE.bazel.lock `recordedFileInputs` under `{ext_id}`[{factors_key}] is not a JSON object"
+            );
+        };
+        for raw_key in obj.keys() {
+            if let Some(path) = parse_main_repo_recorded_path(raw_key, true)
+                && !path.is_empty()
+            {
+                recorded_file_paths.insert(path);
+            }
+        }
+    }
+    if let Some(dir_inputs_val) = eval_obj.get("recordedDirentsInputs") {
+        let Some(obj) = dir_inputs_val.as_object() else {
+            anyhow::bail!(
+                "MODULE.bazel.lock `recordedDirentsInputs` under `{ext_id}`[{factors_key}] is not a JSON object"
+            );
+        };
+        for raw_key in obj.keys() {
+            if let Some(dir) = parse_main_repo_recorded_path(raw_key, true) {
+                recorded_dir_paths.insert(dir);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +509,56 @@ mod tests {
         let lock_c = lock_a.replace("16", "17");
         let dc = BzlmodDigests::try_from_lockfile_bytes(lock_c.as_bytes()).unwrap();
         assert_eq!(da.diff_changed_repos_strict(&dc), None);
+    }
+
+    #[test]
+    fn extracts_main_repo_recorded_inputs_across_bazel_lockfile_schemas() {
+        let lock = r#"{
+            "lockFileVersion": 28,
+            "moduleExtensions": {
+                "@@rules_rust+//crate_universe:extension.bzl%crate": {
+                    "general": {
+                        "recordedInputs": [
+                            "ENV:REPIN \\0",
+                            "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
+                            "FILE:@@pybind11_bazel+//MODULE.bazel e6f4c2",
+                            "FILE:@@//Cargo.toml 9e8377",
+                            "FILE:@@//crates/my crate/Cargo.toml deadbeef",
+                            "FILE:@@//absent.toml \\0",
+                            "FILE:@@//../escape.toml bad",
+                            "DIRENTS:@@//crates aabbcc",
+                            "DIRENTS:@@// 112233"
+                        ],
+                        "recordedFileInputs": {
+                            "@@//:package.json": "aaa",
+                            "@@//web:pnpm-lock.yaml": "bbb",
+                            "@@ext+//ignored.txt": "ccc"
+                        },
+                        "recordedDirentsInputs": {
+                            "@@//vendor": "ddd"
+                        },
+                        "generatedRepoSpecs": {}
+                    }
+                }
+            }
+        }"#;
+        let d = BzlmodDigests::try_from_lockfile_bytes(lock.as_bytes()).unwrap();
+        let files: Vec<&str> = d.recorded_file_paths.iter().map(String::as_str).collect();
+        assert_eq!(
+            files,
+            vec![
+                "Cargo.toml",
+                "absent.toml",
+                "crates/my crate/Cargo.toml",
+                "package.json",
+                "web/pnpm-lock.yaml",
+            ]
+        );
+        let dirs: Vec<&str> = d.recorded_dir_paths.iter().map(String::as_str).collect();
+        assert_eq!(dirs, vec!["", "crates", "vendor"]);
+
+        // Malformed `recordedInputs` must fail strict parsing.
+        let bad = r#"{"moduleExtensions":{"e":{"g":{"recordedInputs":"not_array"}}}}"#;
+        assert!(BzlmodDigests::try_from_lockfile_bytes(bad.as_bytes()).is_err());
     }
 }

@@ -22,14 +22,21 @@ pub struct WorkspaceSeeds {
     /// Workspace-relative paths referenced via `//pkg:file` literals in `MODULE.bazel`
     /// (and transitive `.MODULE.bazel` includes).
     pub module_ref_paths: HashSet<String>,
+    /// Workspace-relative files recorded in `MODULE.bazel.lock` (`FILE:@@//...` / `recordedFileInputs`).
+    pub lockfile_recorded_paths: HashSet<String>,
+    /// Workspace-relative directories recorded in `MODULE.bazel.lock` (`DIRENTS:@@//...` / `recordedDirentsInputs`).
+    pub lockfile_recorded_dirs: HashSet<String>,
+    /// True iff `MODULE.bazel` is absent OR `MODULE.bazel.lock` exists and parses strictly.
+    pub lockfile_proven: bool,
 }
 
 /// Discovers default Bazel 8/9 global seed files present in `workspace_path`, recursively
-/// following `import`/`try-import` directives inside `.bazelrc` and `//pkg:file` references
-/// inside `MODULE.bazel` (and included `*.MODULE.bazel` segments). The directory of an external
-/// repo inside the workspace (`local_path_override`, `local_repository`) is a seed as a whole.
+/// following `import`/`try-import` directives inside `.bazelrc`, `//pkg:file` references
+/// inside `MODULE.bazel` (and included `*.MODULE.bazel` segments), and main-repo `FILE:`
+/// recorded inputs inside `MODULE.bazel.lock`. The directory of an external repo inside the
+/// workspace (`local_path_override`, `local_repository`) is a seed as a whole.
 ///
-/// Note: `MODULE.bazel.lock` is handled granularly per-repo by `BzlmodDigests` / `LockChange`.
+/// Note: `MODULE.bazel.lock` itself is handled granularly per-repo by `BzlmodDigests` / `LockChange`.
 pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
     const CANDIDATES: &[&str] = &[
         "MODULE.bazel",
@@ -38,8 +45,10 @@ pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
         "WORKSPACE.bazel",
         "WORKSPACE.bzlmod",
         ".bazelversion",
+        ".bazeliskrc",
         ".bazelrc",
         ".bazelignore",
+        "tools/bazel",
     ];
     let mut paths = Vec::new();
     for rel in CANDIDATES {
@@ -54,6 +63,31 @@ pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
     let ws = Workspace::new(workspace_path, &canon);
     let local_repos = collect_module_refs(&ws, &mut paths, &mut module_ref_paths);
     paths.extend(local_repos);
+
+    let mut lockfile_recorded_paths = HashSet::new();
+    let mut lockfile_recorded_dirs = HashSet::new();
+    let has_module_bazel = workspace_path.join("MODULE.bazel").is_file();
+    let lockfile_proven = if has_module_bazel {
+        match std::fs::read(workspace_path.join("MODULE.bazel.lock"))
+            .ok()
+            .and_then(|bytes| crate::bzlmod::BzlmodDigests::try_from_lockfile_bytes(&bytes).ok())
+        {
+            Some(digests) => {
+                for p in digests.recorded_file_paths {
+                    paths.push(PathBuf::from(&p));
+                    lockfile_recorded_paths.insert(p);
+                }
+                for d in digests.recorded_dir_paths {
+                    lockfile_recorded_dirs.insert(d);
+                }
+                true
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
+
     paths.sort();
     paths.dedup();
     // Git reports an edit of a symlinked seed under the referent's path, so each hop is a seed too.
@@ -77,6 +111,9 @@ pub fn discover_global_seeds(workspace_path: &Path) -> WorkspaceSeeds {
         paths,
         posix_paths,
         module_ref_paths,
+        lockfile_recorded_paths,
+        lockfile_recorded_dirs,
+        lockfile_proven,
     }
 }
 

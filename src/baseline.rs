@@ -194,6 +194,55 @@ pub fn write_tgr1_atomic(index: &Tgr1Index, path: &Path, compress: bool) -> Resu
         .with_context(|| format!("failed to write TGR1 to {}", path.display()))
 }
 
+fn baseline_flags_slug(fh: &str) -> String {
+    if fh.is_empty() {
+        return "default".to_string();
+    }
+    let needs_digest = fh.len() > 16
+        || fh
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+    let prefix: String = fh
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(16)
+        .collect();
+    if needs_digest {
+        let digest = blake3::hash(fh.as_bytes()).to_hex();
+        format!("{prefix}-{}", &digest.as_str()[..12])
+    } else {
+        prefix
+    }
+}
+
+fn baseline_branch_slug(branch: &str) -> String {
+    branch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// Resolves the currently active published baseline file under
+/// `<cache_root>/baselines/latest/<branch>-<flags>/rdeps.{tgr1,skr1}[.zst]`.
+pub fn resolve_latest_baseline_for_branch(
+    cache_root: &Path,
+    branch: &str,
+    flags_hash: &str,
+) -> Option<PathBuf> {
+    let link_dir = cache_root
+        .join("baselines")
+        .join("latest")
+        .join(format!("{}-{}", baseline_branch_slug(branch), baseline_flags_slug(flags_hash)));
+    let resolved_dir = fs::canonicalize(&link_dir).ok()?;
+    for name in ["rdeps.tgr1", "rdeps.tgr1.zst", "rdeps.skr1", "rdeps.skr1.zst"] {
+        let cand = resolved_dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// Publishes a `TGR1` baseline (`rdeps.skr1` carrying `TGR1` magic + `manifest.json`) atomically
 /// into `.git/mq/cache/baselines/<id>/` and flips `baselines/latest/<branch>-<flags>`.
 pub fn publish_baseline_tgr1(
@@ -209,26 +258,7 @@ pub fn publish_baseline_tgr1(
     fs::create_dir_all(&latest_dir)?;
     fs::create_dir_all(&tmp_dir)?;
 
-    let fh = index.flags_hash();
-    let safe_flags = if fh.is_empty() {
-        "default".to_string()
-    } else {
-        let needs_digest = fh.len() > 16
-            || fh
-                .chars()
-                .any(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-        let prefix: String = fh
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(16)
-            .collect();
-        if needs_digest {
-            let digest = blake3::hash(fh.as_bytes()).to_hex();
-            format!("{prefix}-{}", &digest.as_str()[..12])
-        } else {
-            prefix
-        }
-    };
+    let safe_flags = baseline_flags_slug(index.flags_hash());
     let short_sha: String = index.baseline_sha().chars().take(12).collect();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let manifest_id = format!(
@@ -276,10 +306,7 @@ pub fn publish_baseline_tgr1(
     let final_dir = baselines_dir.join(&manifest_id);
     fs::rename(&stage_dir, &final_dir)?;
 
-    let safe_branch: String = branch
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
+    let safe_branch = baseline_branch_slug(branch);
     let latest_link = latest_dir.join(format!("{safe_branch}-{safe_flags}"));
     let tmp_link = latest_dir.join(format!(".link.{}.{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp_link);
