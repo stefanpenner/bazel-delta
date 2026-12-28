@@ -558,7 +558,7 @@ fn readers_accept_payloads_of_several_mib() {
     assert!(format!("{err}").contains("bad magic"), "{err}");
 }
 
-/// Real-Bazel witness for `index-skr1 --reuse-if-clean`:
+/// Real-Bazel witness for default `index-skr1` allowlist reuse:
 /// - Leaf source `Modified` skips Bazel completely (verified via a failing `--bazelPath`) and
 ///   keeps `baseline_sha` unmutated while `diff --skr1` stays exact.
 /// - A dynamically computed path (`"crates/" + "manifest.toml"`) read by a real Bzlmod extension
@@ -620,7 +620,7 @@ ext = module_extension(implementation = _ext)
     ]);
     assert!(idx0.status.success(), "{}", String::from_utf8_lossy(&idx0.stderr));
 
-    // 2. Leaf source edit at C1 -> `--reuse-if-clean` succeeds with failing bazel binary (0 Bazel calls!).
+    // 2. Leaf source edit at C1 -> default `index-skr1` reuses baseline with failing bazel binary (0 Bazel calls!).
     ws.write("p/leaf.txt", "leaf2\n");
     let c1 = ws.commit_all("c1 leaf");
     let reused = ws.run_delta(&[
@@ -633,7 +633,6 @@ ext = module_extension(implementation = _ext)
         cache_dir.path().to_str().unwrap(),
         "--branch",
         "main",
-        "--reuse-if-clean",
     ]);
     assert!(
         reused.status.success(),
@@ -662,7 +661,7 @@ ext = module_extension(implementation = _ext)
     ws.write("p/leaf.txt", "leaf2\n");
 
     // 4. Edit dynamically read `crates/manifest.toml` WITHOUT updating `MODULE.bazel.lock`:
-    //    `--reuse-if-clean` MUST reject reuse (fails with forbid_bazel) and rebuild with real bazel!
+    //    default `index-skr1` MUST reject reuse (fails with forbid_bazel) and rebuild with real bazel!
     ws.write("crates/manifest.toml", "v2\n");
     let c2 = ws.commit_all("c2 dynamic manifest");
     let rejected = ws.run_delta(&[
@@ -675,7 +674,6 @@ ext = module_extension(implementation = _ext)
         cache_dir.path().to_str().unwrap(),
         "--branch",
         "main",
-        "--reuse-if-clean",
     ]);
     assert!(
         !rejected.status.success(),
@@ -691,7 +689,6 @@ ext = module_extension(implementation = _ext)
         cache_dir.path().to_str().unwrap(),
         "--branch",
         "main",
-        "--reuse-if-clean",
         "--bazel-arg=--lockfile_mode=off",
     ]);
     assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));

@@ -365,13 +365,13 @@ struct IndexSkr1Args {
     #[arg(long = "require-clean-attribution")]
     require_clean_attribution: bool,
 
-    /// Skip Bazel and keep the previous `TGR1` index (without mutating `baseline_sha`) when
-    /// every change since the previous baseline is an allowlisted `Modified` leaf source file.
-    #[arg(long = "reuse-if-clean")]
-    reuse_if_clean: bool,
+    /// Always run Bazel and rebuild the `TGR1` index even when the previous baseline passes
+    /// the allowlist reuse check.
+    #[arg(long = "force-rebuild")]
+    force_rebuild: bool,
 
     /// Explicit previous `TGR1` index file (or `.git/mq/cache` directory) to inspect for
-    /// allowlist reuse (implies `--reuse-if-clean`).
+    /// allowlist reuse (defaults to `--output` or the active `--cache-dir` branch baseline).
     #[arg(long = "previous")]
     previous: Option<PathBuf>,
 }
@@ -867,7 +867,7 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         compress,
         tree_sha,
         require_clean_attribution,
-        reuse_if_clean,
+        force_rebuild,
         previous,
     } = args;
     let t0 = Instant::now();
@@ -906,7 +906,7 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         None
     };
 
-    if (reuse_if_clean || previous.is_some())
+    if !force_rebuild
         && let Some(ref current_oid) = pre_attr
         && try_reuse_previous_tgr1(
             &workspace_path,

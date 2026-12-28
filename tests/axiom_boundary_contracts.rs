@@ -2424,7 +2424,7 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
             write_fail_if_called_bazel(tool_dir.path(), "bazel_forbid");
 
         let cache_dir = tool_dir.path().join("mq_cache");
-        let run_idx = |bazel: &Path, reuse: bool, extra: &[&str]| {
+        let run_idx = |bazel: &Path, force: bool, extra: &[&str]| {
             let mut cmd = Command::new(bazel_delta_bin());
             cmd.args([
                 "index-skr1",
@@ -2437,8 +2437,8 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
                 "--branch",
                 "main",
             ]);
-            if reuse {
-                cmd.arg("--reuse-if-clean");
+            if force {
+                cmd.arg("--force-rebuild");
             }
             for a in extra {
                 cmd.arg(a);
@@ -2446,25 +2446,25 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
             cmd.output().expect("run index-skr1")
         };
 
-        // 1. Initial build at C0.
+        // 1. Initial build at C0 (default behavior: no previous baseline -> builds fresh).
         let out0 = run_idx(&fake_bazel, false, &[]);
         assert!(out0.status.success(), "{}", String::from_utf8_lossy(&out0.stderr));
         let idx0_path = PathBuf::from(String::from_utf8_lossy(&out0.stdout).trim());
         let idx0 = ReverseIndex::read_from_path(&idx0_path).unwrap().index;
         assert_eq!(idx0.baseline_sha(), c0);
 
-        // 2. Exact hit at C0 -> 0 Bazel calls!
-        let exact = run_idx(&forbid_bazel, true, &[]);
+        // 2. Exact hit at C0 by default -> 0 Bazel calls!
+        let exact = run_idx(&forbid_bazel, false, &[]);
         assert!(exact.status.success(), "exact hit failed: {}", String::from_utf8_lossy(&exact.stderr));
         assert!(!forbid_marker.exists(), "Bazel must not be called on exact hit");
 
-        // 3. Leaf source Modified at C1 -> allowlist skip with 0 Bazel calls, baseline_sha stays C0!
+        // 3. Leaf source Modified at C1 -> default allowlist skip with 0 Bazel calls, baseline_sha stays C0!
         write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 2 }\n");
         git_run(ws, &["add", "p/a.rs"]);
         git_run(ws, &["commit", "-m", "c1 leaf"]);
         let c1 = git_run(ws, &["rev-parse", "HEAD"]);
 
-        let skip = run_idx(&forbid_bazel, true, &[]);
+        let skip = run_idx(&forbid_bazel, false, &[]);
         assert!(skip.status.success(), "leaf skip failed: {}", String::from_utf8_lossy(&skip.stderr));
         assert!(!forbid_marker.exists(), "Bazel must not be called on allowlisted leaf edit");
         let kept_path = PathBuf::from(String::from_utf8_lossy(&skip.stdout).trim());
@@ -2472,8 +2472,16 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
         assert_eq!(
             kept_idx.baseline_sha(),
             c0,
-            "reuse gate MUST NOT mutate baseline_sha from C0 to C1"
+            "default reuse gate MUST NOT mutate baseline_sha from C0 to C1"
         );
+
+        // 3b. `--force-rebuild` bypasses reuse and invokes Bazel!
+        let forced = run_idx(&forbid_bazel, true, &[]);
+        assert!(
+            !forced.status.success() && forbid_marker.exists(),
+            "--force-rebuild must bypass reuse and invoke Bazel"
+        );
+        let _ = fs::remove_file(&forbid_marker);
 
         // Downstream diff --skr1 at C1 -> C1_pr must resolve //p:lib with 0 Bazel calls!
         write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 3 }\n");
@@ -2500,10 +2508,10 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
         assert_eq!(String::from_utf8_lossy(&diff_out.stdout).trim(), "//p:lib");
         git_run(ws, &["checkout", "--", "p/a.rs"]);
 
-        // 4. Every unsafe change class MUST reject reuse (proven by invoking forbid_bazel -> exit 99).
+        // 4. Every unsafe change class MUST reject default reuse (proven by invoking forbid_bazel -> exit 99).
         let assert_must_rebuild = |label: &str, extra: &[&str]| {
             let _ = fs::remove_file(&forbid_marker);
-            let out = run_idx(&forbid_bazel, true, extra);
+            let out = run_idx(&forbid_bazel, false, extra);
             assert!(
                 !out.status.success() && forbid_marker.exists(),
                 "{label}: reuse gate failed open instead of invoking Bazel! stdout={} stderr={}",
@@ -2566,7 +2574,7 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
         git_run(ws, &["commit", "-m", "untrack lockfile"]);
         // Rebuild baseline while lockfile is untracked, then make a leaf edit and place a
         // .gitignored MODULE.bazel.lock on disk -> MUST still fail closed (lockfile_proven=false)!
-        let out_nolock = run_idx(&fake_bazel, false, &[]);
+        let out_nolock = run_idx(&fake_bazel, true, &[]);
         assert!(out_nolock.status.success());
         write_rel(ws, "MODULE.bazel.lock", b"{\"lockFileVersion\": 28}\n");
         write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 99 }\n");

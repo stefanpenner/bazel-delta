@@ -145,7 +145,7 @@ pub struct Tgr1EvalRequest<'a> {
     pub base_sha_mq_mode: bool,
 }
 
-/// Pure request for the allowlist index-reuse check (`index-skr1 --reuse-if-clean`).
+/// Pure request for the allowlist index-reuse check (`index-skr1`, opt out via `--force-rebuild`).
 pub struct Tgr1ReuseRequest<'a> {
     pub current_oid: &'a str,
     pub expected_flags_hash: &'a str,
@@ -1089,7 +1089,7 @@ impl Tgr1Index {
         })
     }
 
-    /// Pure allowlist reuse gate for `index-skr1 --reuse-if-clean`.
+    /// Pure allowlist reuse gate for `index-skr1` (enabled by default; opt out via `--force-rebuild`).
     ///
     /// Returns `ExactHit` when `baseline_sha == current_oid`, or `AllowlistSkip` when every
     /// drift change in `baseline_sha..current_oid` is a `Modified` leaf source file already
