@@ -352,8 +352,12 @@ impl Skr1Index {
         // `win_build_win32_host_gui`) are ALWAYS reachable!
         let mut target_outputs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut target_has_action: FxHashSet<u32> = FxHashSet::default();
+        let mut target_discovers_early: FxHashSet<u32> = FxHashSet::default();
         for (act_idx, act) in actions.iter().enumerate() {
             target_has_action.insert(act.target_id);
+            if act.discovers_inputs {
+                target_discovers_early.insert(act.target_id);
+            }
             if let Some(outs) = action_out_adj.get(act_idx)
                 && !outs.is_empty()
             {
@@ -375,6 +379,40 @@ impl Skr1Index {
                 source_node_path.insert(nid.0, rel_path.clone());
             }
 
+            // Pre-allocate synthetic empty-path marker output artifacts for non-`cc_library`
+            // zero-action forwarding rules (`filegroup`, `alias`, etc.) so chains of forwarding
+            // rules and non-`discovers_inputs` consumers link in O(1) per hop in `target_rdeps`
+            // (preventing `O(Z^2)` walks in 5b/5c while leaving C++ header pruning untouched!).
+            let mut zero_action_marker: FxHashMap<u32, u32> = FxHashMap::default();
+            for node in &g.nodes {
+                if node.kind != TargetKind::Rule {
+                    continue;
+                }
+                let rc = node
+                    .rule_class
+                    .map(|s| g.interner.resolve(s))
+                    .unwrap_or("");
+                if rc == "test_suite" || rc.contains("cc_library") {
+                    continue;
+                }
+                let lbl = g.interner.resolve(node.label);
+                let Some(&tid) = label_to_target.get(lbl) else {
+                    continue;
+                };
+                if !target_has_action.contains(&tid) {
+                    let marker_aid = artifacts.len() as u32;
+                    artifacts.push(Skr1Artifact {
+                        path: String::new(),
+                        is_tree: false,
+                    });
+                    art_ds_adj.push(Vec::new());
+                    zero_action_marker.insert(tid, marker_aid);
+                }
+            }
+
+            // Memoize forwarding-node artifact frontiers for rules without markers (e.g. header-only `cc_library`).
+            let mut fwd_memo: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+
             for (node_idx, node) in g.nodes.iter().enumerate() {
                 if node.kind != TargetKind::Rule {
                     continue;
@@ -392,13 +430,49 @@ impl Skr1Index {
                 };
                 let is_build_test = rc.contains("build_test");
                 let is_zero_action = !target_has_action.contains(&tid);
+                let is_non_discovering_consumer = !target_discovers_early.contains(&tid);
+
+                // For real non-discovering rules that directly depend on a marker-bearing
+                // zero-action rule (`filegroup`/`alias`), wire only those direct marker edges!
                 if !is_build_test && !is_zero_action {
+                    if is_non_discovering_consumer && !zero_action_marker.is_empty() {
+                        let mut marker_deps: Vec<u32> = Vec::new();
+                        for &dep_id in &node.deps {
+                            let dep_node = &g.nodes[dep_id.0 as usize];
+                            if dep_node.kind == TargetKind::Rule
+                                && let Some(&dep_tid) =
+                                    label_to_target.get(g.interner.resolve(dep_node.label))
+                                && let Some(&m_aid) = zero_action_marker.get(&dep_tid)
+                            {
+                                marker_deps.push(m_aid);
+                            }
+                        }
+                        if !marker_deps.is_empty() {
+                            marker_deps.sort_unstable();
+                            marker_deps.dedup();
+                            let ds_id = ds_parent_adj.len() as u32;
+                            ds_parent_adj.push(Vec::new());
+                            ds_act_adj.push(Vec::new());
+                            decl_ds_act_adj.push(Vec::new());
+                            let act_id = actions.len() as u32;
+                            actions.push(Skr1Action {
+                                target_id: tid,
+                                mnemonic: "FilesToBuild".to_string(),
+                                discovers_inputs: false,
+                                is_no_cache: false,
+                            });
+                            action_out_adj.push(Vec::new());
+                            for aid in marker_deps {
+                                art_ds_adj[aid as usize].push(ds_id);
+                            }
+                            ds_act_adj[ds_id as usize].push(act_id);
+                        }
+                    }
                     continue;
                 }
 
-                // Walk `node.deps` transitively through zero-action forwarding rules (`alias`,
-                // `filegroup`, `wasm32_library`, header-only `cc_library`, etc.). Stop descending
-                // once a rule owns real action outputs (BFS handles upstream action propagation).
+                // Walk `node.deps` through zero-action forwarding rules, stopping immediately at
+                // any rule owning real action outputs OR a synthetic zero-action marker!
                 let mut dep_arts: Vec<u32> = Vec::new();
                 let mut seen_nodes: FxHashSet<u32> = FxHashSet::default();
                 let mut q: VecDeque<u32> = VecDeque::new();
@@ -409,6 +483,10 @@ impl Skr1Index {
                     }
                 }
                 while let Some(nid) = q.pop_front() {
+                    if let Some(cached) = fwd_memo.get(&nid) {
+                        dep_arts.extend_from_slice(cached);
+                        continue;
+                    }
                     let dep_node = &g.nodes[nid as usize];
                     match dep_node.kind {
                         TargetKind::SourceFile => {
@@ -434,17 +512,20 @@ impl Skr1Index {
                         }
                         TargetKind::Rule => {
                             let dep_lbl = g.interner.resolve(dep_node.label);
-                            if let Some(&dep_tid) = label_to_target.get(dep_lbl)
-                                && let Some(outs) = target_outputs.get(&dep_tid)
-                            {
-                                dep_arts.extend_from_slice(outs);
-                            } else {
-                                // Forwarding / zero-action rule (`alias`, `filegroup`,
-                                // `wasm32_library`, header-only `cc_library`) -> traverse through!
-                                for &sub_dep in &dep_node.deps {
-                                    if seen_nodes.insert(sub_dep.0) {
-                                        q.push_back(sub_dep.0);
-                                    }
+                            if let Some(&dep_tid) = label_to_target.get(dep_lbl) {
+                                if let Some(outs) = target_outputs.get(&dep_tid) {
+                                    dep_arts.extend_from_slice(outs);
+                                    continue;
+                                }
+                                if let Some(&m_aid) = zero_action_marker.get(&dep_tid) {
+                                    dep_arts.push(m_aid);
+                                    continue;
+                                }
+                            }
+                            // Forwarding / zero-action rule without marker (e.g. header-only `cc_library`)
+                            for &sub_dep in &dep_node.deps {
+                                if seen_nodes.insert(sub_dep.0) {
+                                    q.push_back(sub_dep.0);
                                 }
                             }
                         }
@@ -461,11 +542,15 @@ impl Skr1Index {
                     }
                 }
 
-                if dep_arts.is_empty() {
-                    continue;
-                }
                 dep_arts.sort_unstable();
                 dep_arts.dedup();
+                let own_marker = zero_action_marker.get(&tid).copied();
+                if is_zero_action && own_marker.is_none() {
+                    fwd_memo.insert(node_idx as u32, dep_arts.clone());
+                }
+                if dep_arts.is_empty() && own_marker.is_none() {
+                    continue;
+                }
                 let ds_id = ds_parent_adj.len() as u32;
                 ds_parent_adj.push(Vec::new());
                 ds_act_adj.push(Vec::new());
@@ -481,7 +566,12 @@ impl Skr1Index {
                     discovers_inputs: false,
                     is_no_cache: false,
                 });
-                action_out_adj.push(Vec::new());
+                if let Some(m_aid) = own_marker {
+                    action_out_adj.push(vec![m_aid]);
+                    target_outputs.entry(tid).or_default().push(m_aid);
+                } else {
+                    action_out_adj.push(Vec::new());
+                }
                 for aid in dep_arts {
                     art_ds_adj[aid as usize].push(ds_id);
                 }
@@ -504,6 +594,8 @@ impl Skr1Index {
                     rev_rule_edges[dep.0 as usize].push(ni as u32);
                 }
             }
+            // Memoize per-zero-action-node downstream rule frontier (`O(V + E)`).
+            let mut rev_frontier_memo: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
             for (ni, node) in g.nodes.iter().enumerate() {
                 if node.kind != TargetKind::Rule {
                     continue;
@@ -529,6 +621,7 @@ impl Skr1Index {
                 } else {
                     format!("{pkg}/BUILD.bazel")
                 };
+                let mut reached_rules: Vec<u32> = Vec::new();
                 let mut seen: FxHashSet<u32> = FxHashSet::default();
                 let mut q: VecDeque<u32> = VecDeque::new();
                 seen.insert(ni as u32);
@@ -536,6 +629,16 @@ impl Skr1Index {
                 while let Some(u) = q.pop_front() {
                     for &v in &rev_rule_edges[u as usize] {
                         if !seen.insert(v) {
+                            continue;
+                        }
+                        if let Some(cached) = rev_frontier_memo.get(&v) {
+                            let vn = &g.nodes[v as usize];
+                            if vn.kind == TargetKind::Rule
+                                && g.interner.resolve(vn.label).starts_with("//")
+                            {
+                                reached_rules.push(v);
+                            }
+                            reached_rules.extend_from_slice(cached);
                             continue;
                         }
                         let vn = &g.nodes[v as usize];
@@ -548,16 +651,7 @@ impl Skr1Index {
                             q.push_back(v);
                             continue;
                         }
-                        if package_of(v_lbl) != Some(pkg) {
-                            file_dep_targets_map
-                                .entry(b1.clone())
-                                .or_default()
-                                .insert(v_lbl.to_string());
-                            file_dep_targets_map
-                                .entry(b2.clone())
-                                .or_default()
-                                .insert(v_lbl.to_string());
-                        }
+                        reached_rules.push(v);
                         // Stop descending once `v` owns real action outputs (BFS handles everything
                         // downstream of `v`); keep walking through chained aliases/filegroups!
                         let v_has_outputs = label_to_target
@@ -569,10 +663,26 @@ impl Skr1Index {
                         }
                     }
                 }
+                reached_rules.sort_unstable();
+                reached_rules.dedup();
+                for &v in &reached_rules {
+                    let v_lbl = g.interner.resolve(g.nodes[v as usize].label);
+                    if package_of(v_lbl) != Some(pkg) {
+                        file_dep_targets_map
+                            .entry(b1.clone())
+                            .or_default()
+                            .insert(v_lbl.to_string());
+                        file_dep_targets_map
+                            .entry(b2.clone())
+                            .or_default()
+                            .insert(v_lbl.to_string());
+                    }
+                }
+                rev_frontier_memo.insert(ni as u32, reached_rules);
             }
         }
 
-        // 6. Build Layer 2 FileDeps CSRs (and propagate transitive action consumers for BUILD/.bzl!).
+        // 6. Build Layer 2 FileDeps CSRs.
         let mut file_dep_paths = Vec::with_capacity(file_dep_pkgs_map.len());
         let mut fd_pkg_adj = Vec::with_capacity(file_dep_pkgs_map.len());
         let mut fd_tgt_adj = Vec::with_capacity(file_dep_pkgs_map.len());
@@ -592,7 +702,9 @@ impl Skr1Index {
             fd_tgt_adj.push(t_ids);
         }
 
-        // 7. Build Layer 4 ExtRepo CSR + C++ IncludeRoot CSR from artifacts!
+        // 7. Build Layer 4 ExtRepo CSR, C++ IncludeRoot CSR, and uncovered FileDep frontiers
+        //    in ONE linear `O(V + E)` pass over the sparse depset/target graph (zero per-repo,
+        //    per-directory, or per-BUILD-file full-graph BFS recalculations).
         let mut idx = Self {
             feature_flags,
             created_at_secs: SystemTime::now()
@@ -630,68 +742,170 @@ impl Skr1Index {
             include_root_targets: Csr::empty(0),
             declared_covered_actions: FxHashSet::default(),
         };
-        idx.rebuild_lookups();
 
-        // Populate ExtRepo CSR by grouping BOTH `external/<repo>/...` AND
-        // `bazel-out/.../bin/external/<repo>/...` artifacts, walking active + declared edges,
-        // AND merging external Starlark/dep references from `query_graph` (so Starlark-only
-        // repos like `bazel_skylib` and `platforms` are also indexed!).
-        let mut ext_repo_art_seeds: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        let mut inc_root_art_seeds: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let consumers = crate::tgr1_contract::compute_depset_consumers(&idx);
+        let num_ds = idx.dep_set_count as usize;
+        let has_pruned = !idx.declared_depset_to_actions.edges.is_empty();
+
+        // 7a. Populate ExtRepo CSR directly from `ds_active_tids ∪ ds_pruned_tids` (minimal cover:
+        //     `Tgr1Index::from_skr1` contracts external targets and `eval_raw` runs `bfs_targets`).
+        let mut ext_repo_tids_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut header_arts: Vec<u32> = Vec::new();
         for (art_id, art) in idx.artifacts.iter().enumerate() {
             if let Some(repo) = external_repo_from_execpath(&art.path) {
-                ext_repo_art_seeds
-                    .entry(repo.to_string())
-                    .or_default()
-                    .push(art_id as u32);
+                let dss = idx.art_to_depsets.neighbors(art_id);
+                if dss.is_empty() {
+                    continue;
+                }
+                let entry = ext_repo_tids_map.entry(repo.to_string()).or_default();
+                for &ds in dss {
+                    if (ds as usize) < num_ds {
+                        entry.extend(&consumers.ds_active_tids[ds as usize]);
+                        if has_pruned {
+                            entry.extend(&consumers.ds_pruned_tids[ds as usize]);
+                        }
+                    }
+                }
             } else if is_header_path(&art.path) && !art.path.starts_with("bazel-out/") {
-                // Record all ancestor directories up to workspace root `""` (Bazel's `-iquote .`).
-                let mut cur = Path::new(&art.path).parent();
-                while let Some(dir) = cur {
-                    let d = crate::label::posix_path(&dir.to_string_lossy()).into_owned();
-                    inc_root_art_seeds
-                        .entry(d)
-                        .or_default()
-                        .push(art_id as u32);
-                    cur = dir.parent();
+                header_arts.push(art_id as u32);
+            }
+        }
+        // When `--with-declared-overlay` populated `old_pruned_rdeps`, also include targets
+        // reachable from an external repo's direct seeds via pruned-only target edges so exact-SHA
+        // lockfile bumps never miss pruned external-header consumers.
+        if has_pruned {
+            for tids in ext_repo_tids_map.values_mut() {
+                let mut seen: FxHashSet<u32> = tids.iter().copied().collect();
+                let mut q: VecDeque<u32> = tids.iter().copied().collect();
+                while let Some(u) = q.pop_front() {
+                    for &v in &consumers.old_pruned_rdeps[u as usize] {
+                        if seen.insert(v) {
+                            tids.insert(v);
+                            q.push_back(v);
+                        }
+                    }
+                    for &v in &consumers.old_active_rdeps[u as usize] {
+                        if !consumers.old_pruned_rdeps[v as usize].is_empty() && seen.insert(v) {
+                            q.push_back(v);
+                        }
+                    }
                 }
             }
         }
+        ext_repo_tids_map.retain(|_, v| !v.is_empty());
 
-        let empty_wide = FxHashSet::default();
-        // Walk BOTH active AND declared depsets when computing `ext_repo_targets` so external
-        // headers pruned at M0 are still invalidated if their external repo bumps.
-        let all_actions_wide: FxHashSet<u32> = (0..idx.actions.len() as u32).collect();
-        let mut ext_repo_tids_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-        for (repo, art_ids) in ext_repo_art_seeds {
-            let (_, tids) = idx.bfs_from_artifact_ids(&art_ids, &all_actions_wide);
-            if !tids.is_empty() {
-                ext_repo_tids_map.entry(repo).or_default().extend(tids);
-            }
-        }
-        // Also merge Starlark-only / query-visible external repo deps (e.g. `bazel_skylib`, `platforms`).
+        // Also merge Starlark-only / query-visible external repo deps (e.g. `bazel_skylib`,
+        // `platforms`) using a minimal-cover walk that stops at output-bearing main-repo rules.
         if let Some(g) = query_graph {
-            let mut ext_node_seeds: BTreeMap<String, Vec<crate::graph::NodeId>> = BTreeMap::new();
+            let mut ext_node_seeds: BTreeMap<String, Vec<u32>> = BTreeMap::new();
             for (i, node) in g.nodes.iter().enumerate() {
                 let lbl = g.interner.resolve(node.label);
                 if let Some(repo) = external_repo_from_label(lbl) {
                     ext_node_seeds
                         .entry(repo.to_string())
                         .or_default()
-                        .push(crate::graph::NodeId(i as u32));
+                        .push(i as u32);
                 }
             }
+            let mut ext_node_cover_memo: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
             for (repo, seeds) in ext_node_seeds {
-                let rdeps = g.reverse_deps(&seeds);
                 let entry = ext_repo_tids_map.entry(repo).or_default();
-                for nid in rdeps {
-                    let rlbl = g.label_of(nid);
-                    if let Some(&tid) = idx.label_to_target.get(rlbl) {
-                        entry.insert(tid);
+                let mut seen: FxHashSet<u32> = FxHashSet::default();
+                let mut q: VecDeque<u32> = VecDeque::new();
+                for s in seeds {
+                    if seen.insert(s) {
+                        q.push_back(s);
                     }
                 }
-                if entry.is_empty() {
-                    // Remove empty sentinel entries so unmatched repos still fail closed.
+                while let Some(u) = q.pop_front() {
+                    if let Some(cached) = ext_node_cover_memo.get(&u) {
+                        entry.extend(cached.iter().copied());
+                        continue;
+                    }
+                    let un = &g.nodes[u as usize];
+                    let u_tid_opt = if un.kind == TargetKind::Rule {
+                        let lbl = g.interner.resolve(un.label);
+                        if lbl.starts_with("//") {
+                            idx.label_to_target.get(lbl).copied()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(tid) = u_tid_opt {
+                        entry.insert(tid);
+                    }
+                    // For shared `.bzl` SourceFiles, compute & cache their minimal rule cover once.
+                    if un.kind == TargetKind::SourceFile
+                        && g.interner.resolve(un.label).ends_with(".bzl")
+                    {
+                        let mut cover = Vec::new();
+                        let mut bseen = FxHashSet::default();
+                        let mut bq = VecDeque::new();
+                        for &r in g.rdeps_of(crate::graph::NodeId(u)) {
+                            if bseen.insert(r) {
+                                bq.push_back(r);
+                            }
+                        }
+                        while let Some(v) = bq.pop_front() {
+                            let vn = &g.nodes[v as usize];
+                            let v_tid_opt = if vn.kind == TargetKind::Rule {
+                                let vlbl = g.interner.resolve(vn.label);
+                                if vlbl.starts_with("//") {
+                                    idx.label_to_target.get(vlbl).copied()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(tid) = v_tid_opt {
+                                cover.push(tid);
+                                let covered = &consumers.old_active_rdeps[tid as usize];
+                                for &r in g.rdeps_of(crate::graph::NodeId(v)) {
+                                    let rn = &g.nodes[r as usize];
+                                    if rn.kind == TargetKind::Rule
+                                        && let Some(&rtid) =
+                                            idx.label_to_target.get(g.interner.resolve(rn.label))
+                                        && covered.binary_search(&rtid).is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    if bseen.insert(r) {
+                                        bq.push_back(r);
+                                    }
+                                }
+                                continue;
+                            }
+                            for &r in g.rdeps_of(crate::graph::NodeId(v)) {
+                                if bseen.insert(r) {
+                                    bq.push_back(r);
+                                }
+                            }
+                        }
+                        cover.sort_unstable();
+                        cover.dedup();
+                        entry.extend(cover.iter().copied());
+                        ext_node_cover_memo.insert(u, cover);
+                        continue;
+                    }
+                    let covered = u_tid_opt.map(|tid| consumers.old_active_rdeps[tid as usize].as_slice());
+                    for &v in g.rdeps_of(crate::graph::NodeId(u)) {
+                        if let Some(cov) = covered {
+                            let vn = &g.nodes[v as usize];
+                            if vn.kind == TargetKind::Rule
+                                && let Some(&vtid) =
+                                    idx.label_to_target.get(g.interner.resolve(vn.label))
+                                && cov.binary_search(&vtid).is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                        if seen.insert(v) {
+                            q.push_back(v);
+                        }
+                    }
                 }
             }
             ext_repo_tids_map.retain(|_, v| !v.is_empty());
@@ -705,71 +919,232 @@ impl Skr1Index {
         idx.ext_repo_names = ext_names;
         idx.ext_repo_targets = Csr::from_adj(&ext_adj);
 
-        let mut inc_dirs = Vec::with_capacity(inc_root_art_seeds.len());
-        let mut inc_adj = Vec::with_capacity(inc_root_art_seeds.len());
-        for (dir, art_ids) in inc_root_art_seeds {
-            let (hit_acts, _) = idx.bfs_from_artifact_ids(&art_ids, &all_actions_wide);
-            // Only keep include roots actually consumed by `discovers_inputs` actions!
-            let mut tids = BTreeSet::new();
-            for act_id in hit_acts {
-                if idx.actions[act_id as usize].discovers_inputs {
-                    tids.insert(idx.actions[act_id as usize].target_id);
-                }
-            }
-            if !tids.is_empty() {
-                inc_dirs.push(dir);
-                inc_adj.push(tids.into_iter().collect());
+        // 7b. Populate C++ IncludeRoot CSR in ONE pass (`O(V + E + H * depth)`).
+        //     Skip completely when the workspace has zero `discovers_inputs` actions.
+        let mut target_discovers = vec![false; idx.targets.len()];
+        let mut any_discovers = false;
+        for act in &idx.actions {
+            if act.discovers_inputs && (act.target_id as usize) < target_discovers.len() {
+                target_discovers[act.target_id as usize] = true;
+                any_discovers = true;
             }
         }
-        idx.include_root_dirs = inc_dirs;
-        idx.include_root_targets = Csr::from_adj(&inc_adj);
+        if any_discovers && !header_arts.is_empty() {
+            let mut first_discovers_memo: Vec<Option<Vec<u32>>> = vec![None; idx.targets.len()];
+            let mut extend_first_discovers = |tid: u32, dst: &mut Vec<u32>| {
+                let idx_t = tid as usize;
+                if first_discovers_memo[idx_t].is_none() {
+                    let res = if target_discovers[idx_t] {
+                        vec![tid]
+                    } else {
+                        let mut out = Vec::new();
+                        let mut seen = FxHashSet::default();
+                        let mut q = VecDeque::new();
+                        seen.insert(tid);
+                        q.push_back(tid);
+                        while let Some(u) = q.pop_front() {
+                            for &v in consumers.old_active_rdeps[u as usize]
+                                .iter()
+                                .chain(consumers.old_pruned_rdeps[u as usize].iter())
+                            {
+                                if !seen.insert(v) {
+                                    continue;
+                                }
+                                if target_discovers[v as usize] {
+                                    out.push(v);
+                                } else {
+                                    q.push_back(v);
+                                }
+                            }
+                        }
+                        out.sort_unstable();
+                        out.dedup();
+                        out
+                    };
+                    first_discovers_memo[idx_t] = Some(res);
+                }
+                if let Some(slice) = first_discovers_memo[idx_t].as_deref() {
+                    dst.extend_from_slice(slice);
+                }
+            };
 
-        // Enrich FileDeps targets with BOTH downstream action consumers (O(1) via `target_outputs`)
-        // AND transitive `query_graph` reverse deps (so zero-action rules like header-only
-        // `cc_library`, `filegroup`, and `alias` propagate `BUILD`/`.bzl` edits to all consumers!).
-        let label_to_gnode: FxHashMap<&str, crate::graph::NodeId> = query_graph
-            .map(|g| {
-                g.nodes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (g.interner.resolve(n.label), crate::graph::NodeId(i as u32)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut enriched_fd_tgts: Vec<Vec<u32>> = Vec::with_capacity(idx.file_dep_paths.len());
-        for i in 0..idx.file_dep_paths.len() {
-            let direct = idx.file_dep_targets.neighbors(i);
-            let mut all_tids: BTreeSet<u32> = direct.iter().copied().collect();
-            if let Some(g) = query_graph {
-                let g_seeds: Vec<crate::graph::NodeId> = direct
-                    .iter()
-                    .filter_map(|&tid| {
-                        label_to_gnode
-                            .get(idx.targets[tid as usize].label.as_str())
-                            .copied()
-                    })
-                    .collect();
-                if !g_seeds.is_empty() {
-                    for nid in g.reverse_deps(&g_seeds) {
-                        if let Some(&tid) = idx.label_to_target.get(g.label_of(nid)) {
-                            all_tids.insert(tid);
+            let mut dir_tids_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+            for art_id in header_arts {
+                let dss = idx.art_to_depsets.neighbors(art_id as usize);
+                if dss.is_empty() {
+                    continue;
+                }
+                let mut hit_discovers: Vec<u32> = Vec::new();
+                for &ds in dss {
+                    if (ds as usize) < num_ds {
+                        for &t in &consumers.ds_active_tids[ds as usize] {
+                            extend_first_discovers(t, &mut hit_discovers);
+                        }
+                        if has_pruned {
+                            for &t in &consumers.ds_pruned_tids[ds as usize] {
+                                extend_first_discovers(t, &mut hit_discovers);
+                            }
                         }
                     }
                 }
-            }
-            let mut out_seeds = Vec::new();
-            for &tid in &all_tids {
-                if let Some(outs) = target_outputs.get(&tid) {
-                    out_seeds.extend_from_slice(outs);
+                if hit_discovers.is_empty() {
+                    continue;
+                }
+                hit_discovers.sort_unstable();
+                hit_discovers.dedup();
+                if let Some(parent) = Path::new(&idx.artifacts[art_id as usize].path).parent() {
+                    let d = crate::label::posix_path(&parent.to_string_lossy()).into_owned();
+                    dir_tids_map.entry(d).or_default().extend(hit_discovers);
                 }
             }
-            if !out_seeds.is_empty() {
-                let (_, trans) = idx.bfs_from_artifact_ids(&out_seeds, &empty_wide);
-                all_tids.extend(trans);
+            // Propagate bottom-up ONE level at a time from deepest directories to workspace root
+            // `""` (`O(dirs)` parent merges instead of `O(depth^2)` repeated ancestor extensions).
+            let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+            for d in dir_tids_map.keys() {
+                let mut cur = d.as_str();
+                loop {
+                    if !all_dirs.insert(cur.to_string()) {
+                        break;
+                    }
+                    if cur.is_empty() {
+                        break;
+                    }
+                    cur = cur.rsplit_once('/').map_or("", |(p, _)| p);
+                }
             }
-            enriched_fd_tgts.push(all_tids.into_iter().collect());
+            let mut dirs_by_depth: Vec<String> = all_dirs.into_iter().collect();
+            dirs_by_depth.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+            for d in dirs_by_depth {
+                if d.is_empty() {
+                    continue;
+                }
+                let Some(tids) = dir_tids_map.get(&d).map(|s| s.iter().copied().collect::<Vec<_>>())
+                else {
+                    continue;
+                };
+                if tids.is_empty() {
+                    continue;
+                }
+                let parent = d.rsplit_once('/').map_or("", |(p, _)| p);
+                dir_tids_map
+                    .entry(parent.to_string())
+                    .or_default()
+                    .extend(tids);
+            }
+            let mut inc_dirs = Vec::with_capacity(dir_tids_map.len());
+            let mut inc_adj = Vec::with_capacity(dir_tids_map.len());
+            for (dir, tids) in dir_tids_map {
+                if !tids.is_empty() {
+                    inc_dirs.push(dir);
+                    inc_adj.push(tids.into_iter().collect());
+                }
+            }
+            idx.include_root_dirs = inc_dirs;
+            idx.include_root_targets = Csr::from_adj(&inc_adj);
         }
-        idx.file_dep_targets = Csr::from_adj(&enriched_fd_tgts);
+
+        // 7c. Enrich package `BUILD`/`BUILD.bazel` `file_dep_targets` ONLY along `query_graph`
+        //     reverse edges NOT already covered by `consumers.old_active_rdeps` (e.g., `cc_library`
+        //     `defines` propagation where compile actions don't consume upstream `.o` files).
+        //     Never pre-expand transitive closures already traversed by `Tgr1Index::eval_raw`'s
+        //     `bfs_targets`! Compute once per package (shared by `BUILD` and `BUILD.bazel`).
+        if let Some(g) = query_graph {
+            let mut pkg_rules_gnodes: Vec<Vec<(u32, u32)>> = vec![Vec::new(); idx.packages.len()];
+            for (ni, node) in g.nodes.iter().enumerate() {
+                if node.kind != TargetKind::Rule {
+                    continue;
+                }
+                let lbl = g.interner.resolve(node.label);
+                if !lbl.starts_with("//") {
+                    continue;
+                }
+                if let Some(&tid) = idx.label_to_target.get(lbl) {
+                    let pid = idx.targets[tid as usize].pkg_id as usize;
+                    if pid < pkg_rules_gnodes.len() {
+                        pkg_rules_gnodes[pid].push((ni as u32, tid));
+                    }
+                }
+            }
+            let mut pkg_uncovered_extra: Vec<Vec<u32>> = vec![Vec::new(); idx.packages.len()];
+            for (pid, rules) in pkg_rules_gnodes.iter().enumerate() {
+                if rules.is_empty() {
+                    continue;
+                }
+                let mut extra: BTreeSet<u32> = BTreeSet::new();
+                let mut seen: FxHashSet<u32> = FxHashSet::default();
+                let mut q: VecDeque<(u32, u32)> = VecDeque::new();
+                for &(ni, tid) in rules {
+                    seen.insert(ni);
+                    q.push_back((ni, tid));
+                }
+                while let Some((u_gn, u_tid)) = q.pop_front() {
+                    let covered = &consumers.old_active_rdeps[u_tid as usize];
+                    for &v_gn in g.rdeps_of(crate::graph::NodeId(u_gn)) {
+                        if !seen.insert(v_gn) {
+                            continue;
+                        }
+                        let vn = &g.nodes[v_gn as usize];
+                        if vn.kind != TargetKind::Rule {
+                            // Step through GeneratedFile nodes to reach rule consumers.
+                            if vn.kind == TargetKind::GeneratedFile {
+                                q.push_back((v_gn, u_tid));
+                            }
+                            continue;
+                        }
+                        let vlbl = g.interner.resolve(vn.label);
+                        if !vlbl.starts_with("//") {
+                            continue;
+                        }
+                        let Some(&v_tid) = idx.label_to_target.get(vlbl) else {
+                            continue;
+                        };
+                        // If `u_tid -> v_tid` is ALREADY an active edge in `old_active_rdeps`,
+                        // `Tgr1Index::eval_raw`'s `bfs_targets` already reaches `v_tid` and
+                        // everything downstream of `v_tid`!
+                        if covered.binary_search(&v_tid).is_ok() {
+                            continue;
+                        }
+                        if (idx.targets[v_tid as usize].pkg_id as usize) != pid {
+                            extra.insert(v_tid);
+                        }
+                        q.push_back((v_gn, v_tid));
+                    }
+                }
+                if !extra.is_empty() {
+                    pkg_uncovered_extra[pid] = extra.into_iter().collect();
+                }
+            }
+
+            let mut updated_fd_tgts: Vec<Vec<u32>> = Vec::with_capacity(idx.file_dep_paths.len());
+            for (i, path) in idx.file_dep_paths.iter().enumerate() {
+                if let Some(pkg) = crate::tcb::build_file_package(path)
+                    && let Some(&pid) = idx.pkg_to_id.get(pkg)
+                {
+                    let mut row: Vec<u32> = idx.file_dep_targets.neighbors(i).to_vec();
+                    let extra = &pkg_uncovered_extra[pid as usize];
+                    if !extra.is_empty() {
+                        row.extend_from_slice(extra);
+                        row.sort_unstable();
+                        row.dedup();
+                    }
+                    updated_fd_tgts.push(row);
+                } else {
+                    // `.bzl` files: `eval_raw` and `explain_path` already seed `pkg_targets` +
+                    // `seed_pkg_build_file_deps` for every package in `file_dep_pkgs[bzl]`.
+                    // Retain only targets outside `file_dep_pkgs[bzl]`.
+                    let pkgs = idx.file_dep_pkgs.neighbors(i);
+                    let row: Vec<u32> = idx
+                        .file_dep_targets
+                        .neighbors(i)
+                        .iter()
+                        .copied()
+                        .filter(|&tid| !pkgs.contains(&idx.targets[tid as usize].pkg_id))
+                        .collect();
+                    updated_fd_tgts.push(row);
+                }
+            }
+            idx.file_dep_targets = Csr::from_adj(&updated_fd_tgts);
+        }
         idx.compact_external_leaves_and_derived_paths();
         idx.rebuild_lookups();
 

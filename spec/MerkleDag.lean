@@ -234,4 +234,39 @@ theorem cquery_inactive_branch_invariant (i : Nat) (linuxDep win1 win2 : DagNode
     merkleHash (DagNode.mk i [selectDep true linuxDep win2]) := by
   rfl
 
+-- ===========================================================================
+-- Part 5: Machine-Checked Witness-Cut & Proxy-Cut Depset Contraction Soundness
+-- ===========================================================================
+
+/-- Reflexive-transitive reachability along a directed graph relation `E`. -/
+inductive Reach {α : Type} (E : α → α → Prop) : α → α → Prop
+  | refl (x : α) : Reach E x x
+  | step {x y z : α} : E x y → Reach E y z → Reach E x z
+
+theorem reach_trans {α : Type} {E : α → α → Prop} {x y z : α}
+    (h1 : Reach E x y) (h2 : Reach E y z) : Reach E x z := by
+  induction h1 with
+  | refl _ => exact h2
+  | step hxy _ ih => exact Reach.step hxy (ih h2)
+
+/-- Witness-Cut & Proxy-Cut Reachability Preservation (`src/tgr1_contract.rs`):
+    If a sparse contracted graph `E_cut` preserves every original edge `(u, v)` via a
+    non-cut bridge path (`E_full u v → Reach E_cut u v`) and every contracted edge is
+    sound in the original graph (`E_cut u v → Reach E_full u v`), then `E_cut` and
+    `E_full` have the exact same transitive reachability relation for every seed set. -/
+theorem cut_preserves_reachability {α : Type} (E_full E_cut : α → α → Prop)
+    (h_bridge : ∀ u v, E_full u v → Reach E_cut u v)
+    (h_sound : ∀ u v, E_cut u v → Reach E_full u v) :
+    ∀ x y, Reach E_full x y ↔ Reach E_cut x y := by
+  intro x y
+  constructor
+  · intro h
+    induction h with
+    | refl a => exact Reach.refl a
+    | step huv _ ih => exact reach_trans (h_bridge _ _ huv) ih
+  · intro h
+    induction h with
+    | refl a => exact Reach.refl a
+    | step huv _ ih => exact reach_trans (h_sound _ _ huv) ih
+
 end BazelDelta

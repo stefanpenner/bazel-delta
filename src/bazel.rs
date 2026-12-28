@@ -32,6 +32,10 @@ pub struct BazelQueryOptions {
     pub command_flags: Vec<String>,
     pub keep_going: bool,
     pub noimplicit_deps: bool,
+    /// When true in `QueryMode::Query`, strip default attribute values, locations, and
+    /// instantiation/definition stacks from Bazel's `streamed_proto` output and skip
+    /// computing rule `intrinsic_hash` digests (used by `index-skr1` metadata enrichment).
+    pub metadata_only: bool,
 }
 
 impl Default for BazelQueryOptions {
@@ -47,6 +51,7 @@ impl Default for BazelQueryOptions {
             command_flags: Vec::new(),
             keep_going: false,
             noimplicit_deps: false,
+            metadata_only: false,
         }
     }
 }
@@ -118,6 +123,12 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
                 .arg("--output=streamed_proto")
                 .arg("--order_output=no")
                 .arg("--noproto:flatten_selects");
+            if opts.metadata_only {
+                cmd.arg("--noproto:default_values")
+                    .arg("--noproto:locations")
+                    .arg("--noproto:instantiation_stack")
+                    .arg("--noproto:definition_stack");
+            }
         }
         QueryMode::Cquery => {
             cmd.arg("cquery")
@@ -153,7 +164,14 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
             let root = Some(opts.workspace_path.as_path());
             Ok(match opts.mode {
                 QueryMode::Query => {
-                    BuildGraph::from_streamed_proto(&mut StreamedProtoReader::new(out), root)?
+                    if opts.metadata_only {
+                        BuildGraph::from_streamed_proto_metadata_only(
+                            &mut StreamedProtoReader::new(out),
+                            root,
+                        )?
+                    } else {
+                        BuildGraph::from_streamed_proto(&mut StreamedProtoReader::new(out), root)?
+                    }
                 }
                 QueryMode::Cquery => {
                     BuildGraph::from_streamed_cquery(&mut StreamedCqueryReader::new(out), root)?

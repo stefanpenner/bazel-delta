@@ -499,6 +499,7 @@ fn run_generate_hashes(args: GenerateHashesArgs) -> Result<()> {
         command_flags,
         keep_going,
         noimplicit_deps,
+        metadata_only: false,
     };
     let graph = query_build_graph(&opts)?;
     let hashes = compute_graph_hashes(
@@ -924,6 +925,8 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
                     || f.starts_with("--override_module")
                     || f.starts_with("--enable_bzlmod")
                     || f.starts_with("--noenable_bzlmod")
+                    || f.starts_with("--deleted_packages")
+                    || f.starts_with("--package_path")
                     || f.starts_with("--incompatible_")
                     || f.starts_with("--noincompatible_")
             })
@@ -935,6 +938,7 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
             query_expression: q_expr,
             mode: QueryMode::Query,
             command_flags: query_flags,
+            metadata_only: true,
             ..Default::default()
         };
         Some(query_build_graph(&qopts)?)

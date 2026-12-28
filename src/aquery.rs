@@ -487,7 +487,8 @@ impl InvertedActionIndex {
             by_primary_output.entry(key).or_default().push(i);
         }
 
-        // Build forward depset adjacency ONCE for `declared` instead of rebuilding per action!
+        // Build forward depset adjacency ONCE for `declared` and preserve its `DepSetOfFiles` DAG
+        // under collision-free synthetic IDs instead of flattening `O(actions * shared_files)`.
         let (ds_children, ds_arts) = declared.build_forward_depset_maps();
         let declared_trees: FxHashSet<&str> = declared
             .tree_artifact_prefixes
@@ -497,9 +498,10 @@ impl InvertedActionIndex {
         let mut existing_trees: FxHashSet<(String, u32)> =
             self.tree_artifact_prefixes.iter().cloned().collect();
 
-        // Collect all artifacts declared for each discovering action in `declared`,
-        // and wire synthetic dep_set IDs (high bit set) into `declared_depset_to_actions`.
-        let mut next_synth_ds = 0x8000_0000u32;
+        // Collect matched discovering actions and all `declared` depsets reachable from them.
+        let mut matched: Vec<(&IndexedAction, &[usize])> = Vec::new();
+        let mut reachable_ds: FxHashSet<u32> = FxHashSet::default();
+        let mut q: VecDeque<u32> = VecDeque::new();
         for d_act in &declared.actions {
             if !d_act.discovers_inputs {
                 continue;
@@ -519,34 +521,117 @@ impl InvertedActionIndex {
             let Some(self_indices) = by_primary_output.get(key) else {
                 continue;
             };
-            let declared_paths =
-                declared.expand_action_input_paths_with_maps(d_act, &ds_children, &ds_arts);
-            let ds_id = next_synth_ds;
-            next_synth_ds += 1;
-
-            let mut attached_any = false;
-            for p in declared_paths {
-                let art_ids = self.ensure_artifact_ids_for_path(&p);
-                for art_id in art_ids {
-                    if declared_trees.contains(p.as_str())
-                        && existing_trees.insert((p.clone(), art_id))
-                    {
-                        self.tree_artifact_prefixes.push((p.clone(), art_id));
-                    }
-                    self.artifact_to_depsets
-                        .entry(art_id)
-                        .or_default()
-                        .push(ds_id);
-                    attached_any = true;
+            matched.push((d_act, self_indices.as_slice()));
+            for &ds in &d_act.input_dep_set_ids {
+                if reachable_ds.insert(ds) {
+                    q.push_back(ds);
                 }
             }
-            if attached_any {
+        }
+        while let Some(ds) = q.pop_front() {
+            if let Some(children) = ds_children.get(&ds) {
+                for &c in children {
+                    if reachable_ds.insert(c) {
+                        q.push_back(c);
+                    }
+                }
+            }
+        }
+        if reachable_ds.is_empty() {
+            return;
+        }
+
+        // Determine which reachable declared depsets contain at least one artifact (directly or
+        // transitively) so empty actions do not falsely mark `declared_extra_dep_set_ids`.
+        let mut ds_nonempty: FxHashSet<u32> = FxHashSet::default();
+        let mut nonempty_q: VecDeque<u32> = VecDeque::new();
+        for &ds in &reachable_ds {
+            if ds_arts.get(&ds).is_some_and(|a| !a.is_empty()) && ds_nonempty.insert(ds) {
+                nonempty_q.push_back(ds);
+            }
+        }
+        while let Some(child) = nonempty_q.pop_front() {
+            if let Some(parents) = declared.depset_to_parents.get(&child) {
+                for &p in parents {
+                    if reachable_ds.contains(&p) && ds_nonempty.insert(p) {
+                        nonempty_q.push_back(p);
+                    }
+                }
+            }
+        }
+
+        // Allocate collision-free synthetic depset IDs (high bit set) for non-empty reachable DAG.
+        let mut next_synth_ds = 0x8000_0000u32;
+        for &id in self
+            .depset_to_parents
+            .keys()
+            .chain(self.depset_to_actions.keys())
+            .chain(self.declared_depset_to_actions.keys())
+        {
+            if id >= next_synth_ds {
+                next_synth_ds = id.saturating_add(1);
+            }
+        }
+        let mut sorted_ds: Vec<u32> = ds_nonempty.iter().copied().collect();
+        sorted_ds.sort_unstable();
+        let mut decl_to_synth: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(sorted_ds.len(), Default::default());
+        for d_ds in sorted_ds {
+            let s_ds = next_synth_ds;
+            next_synth_ds = next_synth_ds.saturating_add(1);
+            decl_to_synth.insert(d_ds, s_ds);
+        }
+
+        // Copy direct artifact -> depset and child -> parent depset edges ONCE per reachable depset.
+        for (&d_ds, &s_ds) in &decl_to_synth {
+            if let Some(arts) = ds_arts.get(&d_ds) {
+                for &d_art in arts {
+                    let Some(p) = declared.artifact_paths.get(&d_art) else {
+                        continue;
+                    };
+                    let art_ids = self.ensure_artifact_ids_for_path(p);
+                    for art_id in art_ids {
+                        if declared_trees.contains(p.as_str())
+                            && existing_trees.insert((p.clone(), art_id))
+                        {
+                            self.tree_artifact_prefixes.push((p.clone(), art_id));
+                        }
+                        self.artifact_to_depsets
+                            .entry(art_id)
+                            .or_default()
+                            .push(s_ds);
+                    }
+                }
+            }
+            if let Some(children) = ds_children.get(&d_ds) {
+                for &d_child in children {
+                    if let Some(&s_child) = decl_to_synth.get(&d_child) {
+                        self.depset_to_parents
+                            .entry(s_child)
+                            .or_default()
+                            .push(s_ds);
+                    }
+                }
+            }
+        }
+
+        // Wire matched discovering actions to their remapped top-level declared depsets.
+        for (d_act, self_indices) in matched {
+            let mut root_s_ds: Vec<u32> = d_act
+                .input_dep_set_ids
+                .iter()
+                .filter_map(|d_ds| decl_to_synth.get(d_ds).copied())
+                .collect();
+            root_s_ds.sort_unstable();
+            root_s_ds.dedup();
+            if root_s_ds.is_empty() {
+                continue;
+            }
+            for &s_ds in &root_s_ds {
+                let entry = self.declared_depset_to_actions.entry(s_ds).or_default();
                 for &self_idx in self_indices {
-                    self.actions[self_idx].declared_extra_dep_set_ids.push(ds_id);
-                    self.declared_depset_to_actions
-                        .entry(ds_id)
-                        .or_default()
-                        .push(self_idx);
+                    entry.push(self_idx);
+                    self.actions[self_idx].declared_extra_dep_set_ids.push(s_ds);
                 }
             }
         }

@@ -117,6 +117,23 @@ impl BuildGraph {
         reader: &mut StreamedProtoReader<R>,
         workspace_root: Option<&std::path::Path>,
     ) -> io::Result<Self> {
+        Self::from_streamed_proto_with_options(reader, workspace_root, false)
+    }
+
+    /// Streams targets from `bazel query --output=streamed_proto` for metadata-only consumers
+    /// (such as `index-skr1`) without computing per-target BLAKE3 `intrinsic_hash` digests.
+    pub fn from_streamed_proto_metadata_only<R: BufRead>(
+        reader: &mut StreamedProtoReader<R>,
+        workspace_root: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::from_streamed_proto_with_options(reader, workspace_root, true)
+    }
+
+    fn from_streamed_proto_with_options<R: BufRead>(
+        reader: &mut StreamedProtoReader<R>,
+        workspace_root: Option<&std::path::Path>,
+        skip_intrinsic_hash: bool,
+    ) -> io::Result<Self> {
         let mut graph = Self::with_capacity(4096);
         let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(1024);
 
@@ -133,7 +150,7 @@ impl BuildGraph {
                 })
                 .collect();
             for res in decoded {
-                graph.ingest_target(res?, workspace_root);
+                graph.ingest_target_with_options(res?, workspace_root, skip_intrinsic_hash);
             }
         }
 
@@ -232,6 +249,11 @@ impl BuildGraph {
         let Ok(canon_root) = std::fs::canonicalize(root) else {
             return;
         };
+        // Cache whether each workspace-relative ancestor directory contains any symlink component
+        // so regular non-symlink files do one `lstat` instead of `O(depth)` `lstat` + `canonicalize`.
+        let mut dir_has_symlink: FxHashMap<PathBuf, bool> = FxHashMap::default();
+        dir_has_symlink.insert(PathBuf::new(), false);
+
         for i in 0..self.nodes.len() {
             if self.nodes[i].kind != TargetKind::SourceFile {
                 continue;
@@ -239,11 +261,27 @@ impl BuildGraph {
             let Some(ref sp) = self.nodes[i].source_path else {
                 continue;
             };
-            let logical_rel = sp
+            let rel_under_root = sp
                 .strip_prefix(root)
                 .or_else(|_| sp.strip_prefix(&canon_root))
-                .ok()
+                .ok();
+            let logical_rel = rel_under_root
                 .map(|p| crate::label::posix_path(&p.to_string_lossy()).into_owned());
+
+            if let Some(rel_p) = rel_under_root {
+                let parent_has_sym = match rel_p.parent() {
+                    Some(parent) => {
+                        check_dir_has_symlink(root, parent, &mut dir_has_symlink)
+                    }
+                    None => false,
+                };
+                if !parent_has_sym
+                    && std::fs::symlink_metadata(sp)
+                        .is_ok_and(|m| !m.file_type().is_symlink())
+                {
+                    continue;
+                }
+            }
 
             // R4-#8 & #9: Walk component-by-component to catch BOTH directory-component symlinks
             // (`p/vendor/input.txt` where `p/vendor -> ../shared`) AND intermediate symlink chain
@@ -396,7 +434,7 @@ impl BuildGraph {
     ) {
         if target.r#type.unwrap_or(0) == target_type::RULE {
             if let Some(rule) = target.rule {
-                self.ingest_rule(rule, true, cfg, fallback_checksum, all_configs);
+                self.ingest_rule(rule, true, cfg, fallback_checksum, all_configs, false);
             }
         } else {
             self.ingest_target(target, workspace_root);
@@ -428,10 +466,19 @@ impl BuildGraph {
 
     /// Ingests a single decoded `blaze_query.Target`.
     pub fn ingest_target(&mut self, target: Target, workspace_root: Option<&std::path::Path>) {
+        self.ingest_target_with_options(target, workspace_root, false);
+    }
+
+    fn ingest_target_with_options(
+        &mut self,
+        target: Target,
+        workspace_root: Option<&std::path::Path>,
+        skip_intrinsic_hash: bool,
+    ) {
         match target.r#type.unwrap_or(0) {
             target_type::RULE => {
                 if let Some(rule) = target.rule {
-                    self.ingest_rule(rule, false, None, None, None);
+                    self.ingest_rule(rule, false, None, None, None, skip_intrinsic_hash);
                 }
             }
             target_type::SOURCE_FILE => {
@@ -441,10 +488,18 @@ impl BuildGraph {
                     };
                     let id = self.get_or_create_node(name);
 
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(b"SOURCE_FILE\0");
-                    hasher.update(self.interner.resolve(self.nodes[id.0 as usize].label).as_bytes());
-                    let intrinsic_hash = *hasher.finalize().as_bytes();
+                    let intrinsic_hash = if skip_intrinsic_hash {
+                        [0u8; 32]
+                    } else {
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(b"SOURCE_FILE\0");
+                        hasher.update(
+                            self.interner
+                                .resolve(self.nodes[id.0 as usize].label)
+                                .as_bytes(),
+                        );
+                        *hasher.finalize().as_bytes()
+                    };
 
                     // Resolve filesystem path: prefer `location` if present (resolving relative
                     // `--relative_locations` paths against `workspace_root`), else workspace_root + rel_path.
@@ -577,6 +632,7 @@ impl BuildGraph {
         cfg: Option<&Configuration>,
         fallback_checksum: Option<&str>,
         all_configs: Option<&FxHashMap<u32, Configuration>>,
+        skip_intrinsic_hash: bool,
     ) {
         let Some(name) = rule.name.as_deref() else {
             return;
@@ -593,7 +649,11 @@ impl BuildGraph {
             }
         }
 
-        let mut intrinsic_hash = hash_rule_intrinsic(&rule);
+        let mut intrinsic_hash = if skip_intrinsic_hash {
+            [0u8; 32]
+        } else {
+            hash_rule_intrinsic(&rule)
+        };
         if cfg.is_some() || fallback_checksum.is_some() {
             let mut h = blake3::Hasher::new();
             h.update(&intrinsic_hash);
@@ -1148,6 +1208,37 @@ fn tarjan_scc_iterative(graph: &BuildGraph) -> Vec<Vec<NodeId>> {
 fn feed_str(h: &mut blake3::Hasher, s: &str) {
     h.update(&(s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
+}
+
+/// Memoized check for whether any component of workspace-relative directory `rel_dir`
+/// is a symlink (or unreadable, failing closed to `true` so the full symlink walker runs).
+fn check_dir_has_symlink(
+    root: &std::path::Path,
+    rel_dir: &std::path::Path,
+    cache: &mut FxHashMap<PathBuf, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(rel_dir) {
+        return cached;
+    }
+    let mut cur_rel = PathBuf::new();
+    let mut has_sym = false;
+    for comp in rel_dir.components() {
+        let std::path::Component::Normal(s) = comp else {
+            return true;
+        };
+        cur_rel.push(s);
+        if let Some(&cached) = cache.get(&cur_rel) {
+            has_sym |= cached;
+            continue;
+        }
+        if !has_sym {
+            has_sym = std::fs::symlink_metadata(root.join(&cur_rel))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+        }
+        cache.insert(cur_rel.clone(), has_sym);
+    }
+    has_sym
 }
 
 /// Walks `sp` component-by-component from `root` to record every workspace-internal symlink

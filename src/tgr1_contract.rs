@@ -19,6 +19,389 @@ use crate::tgr1::{
 };
 use crate::wire::Csr;
 
+/// Result of one `O(V + E)` witness-cut `DepSetOfFiles` -> target propagation pass.
+///
+/// Cutting `parent -> child` for active propagation whenever some target `t` produces a direct
+/// artifact of `parent` AND reaches `child` via an uncut (pure-wrapper) path preserves the exact
+/// transitive active reachability relation while preventing `O(D * T)` depset flattening and
+/// `O(T^2)` transitive-closure cliques in `target_rdeps`.
+pub(crate) struct DepsetConsumers {
+    pub ds_active_tids: Vec<Vec<u32>>,
+    pub ds_pruned_tids: Vec<Vec<u32>>,
+    pub old_active_rdeps: Vec<Vec<u32>>,
+    pub old_pruned_rdeps: Vec<Vec<u32>>,
+}
+
+/// Computes sparse, exact `DepSetOfFiles` -> target consumers and target-level reverse edges
+/// in `O(V + E)` time without flattening transitive depset chains into `O(T^2)` cliques.
+pub(crate) fn compute_depset_consumers(skr1: &Skr1Index) -> DepsetConsumers {
+    let num_old = skr1.targets.len();
+    let num_ds = skr1.dep_set_count as usize;
+
+    // 1. Artifact producers (`art_id -> sorted target_ids` outputting `art_id`).
+    let mut art_producers: Vec<Vec<u32>> = vec![Vec::new(); skr1.artifacts.len()];
+    for (aid, act) in skr1.actions.iter().enumerate() {
+        for &out_art in skr1.action_outputs.neighbors(aid) {
+            if (out_art as usize) < art_producers.len() {
+                art_producers[out_art as usize].push(act.target_id);
+            }
+        }
+    }
+    for row in &mut art_producers {
+        row.sort_unstable();
+        row.dedup();
+    }
+
+    // 2. Output-bearing depsets: `ds_producers[ds]` = targets producing a DIRECT artifact of `ds`.
+    let mut ds_producers: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
+    for (art_id, prods) in art_producers.iter().enumerate() {
+        if prods.is_empty() {
+            continue;
+        }
+        for &ds in skr1.art_to_depsets.neighbors(art_id) {
+            if (ds as usize) < num_ds {
+                ds_producers[ds as usize].extend_from_slice(prods);
+            }
+        }
+    }
+    for row in &mut ds_producers {
+        row.sort_unstable();
+        row.dedup();
+    }
+
+    // 3. Build full top-down `ds_children` and direct action owners per depset.
+    let mut ds_children: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
+    let mut full_in_deg = vec![0u32; num_ds];
+    let mut ds_active_tids: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
+    let mut ds_pruned_tids: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
+    let mut has_any_pruned = false;
+
+    for child in 0..num_ds {
+        for &parent in skr1.depset_to_parents.neighbors(child) {
+            if (parent as usize) < num_ds {
+                ds_children[parent as usize].push(child as u32);
+                full_in_deg[child] += 1;
+            }
+        }
+        for &aid in skr1.depset_to_actions.neighbors(child) {
+            if let Some(act) = skr1.actions.get(aid as usize) {
+                ds_active_tids[child].push(act.target_id);
+            }
+        }
+        for &aid in skr1.declared_depset_to_actions.neighbors(child) {
+            if let Some(act) = skr1.actions.get(aid as usize) {
+                ds_pruned_tids[child].push(act.target_id);
+                has_any_pruned = true;
+            }
+        }
+        ds_active_tids[child].sort_unstable();
+        ds_active_tids[child].dedup();
+        ds_pruned_tids[child].sort_unstable();
+        ds_pruned_tids[child].dedup();
+    }
+
+    // 4. Identify pure-wrapper depsets private to a single target (`private_owner[ds] == Some(t)`)
+    //    and collect guaranteed-uncut `witness[child]` targets (strictly O(V + E), acyclic).
+    //    Any edge traversed for `witness` starts at a pure-wrapper (`ds_producers[u].is_empty()`),
+    //    whereas we ONLY cut edges starting at an output-bearing node (`!ds_producers[p].is_empty()`).
+    let mut target_produces_parent_ds = vec![false; num_old];
+    for ds in 0..num_ds {
+        if !ds_children[ds].is_empty() {
+            for &t in &ds_producers[ds] {
+                if (t as usize) < num_old {
+                    target_produces_parent_ds[t as usize] = true;
+                }
+            }
+        }
+    }
+
+    // Owner state for single-target private pure-wrapper chains: 0 = unvisited, Some(t), or Conflict.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Owner {
+        None,
+        Single(u32),
+        Multi,
+    }
+    let mut wrapper_owner = vec![Owner::None; num_ds];
+    let mut owner_in_deg = full_in_deg.clone();
+    let mut oq = VecDeque::new();
+    for ds in 0..num_ds {
+        if owner_in_deg[ds] == 0 {
+            oq.push_back(ds);
+        }
+    }
+    while let Some(ds) = oq.pop_front() {
+        let mut own = wrapper_owner[ds];
+        for &t in &ds_active_tids[ds] {
+            own = match own {
+                Owner::None => Owner::Single(t),
+                Owner::Single(prev) if prev == t => Owner::Single(t),
+                _ => Owner::Multi,
+            };
+        }
+        wrapper_owner[ds] = own;
+        // Propagate private ownership ONLY out of pure-wrapper nodes (`ds_producers[ds].is_empty()`).
+        let prop = if ds_producers[ds].is_empty() {
+            own
+        } else {
+            Owner::Multi
+        };
+        for &c_u32 in &ds_children[ds] {
+            let c = c_u32 as usize;
+            wrapper_owner[c] = match (wrapper_owner[c], prop) {
+                (Owner::None, p) => p,
+                (Owner::Single(a), Owner::Single(b)) if a == b => Owner::Single(a),
+                (x, Owner::None) => x,
+                _ => Owner::Multi,
+            };
+            owner_in_deg[c] -= 1;
+            if owner_in_deg[c] == 0 {
+                oq.push_back(c);
+            }
+        }
+    }
+
+    let mut witness: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); num_ds];
+    for ds in 0..num_ds {
+        for &t in &ds_active_tids[ds] {
+            if (t as usize) < num_old && target_produces_parent_ds[t as usize] {
+                witness[ds].insert(t);
+            }
+        }
+        if ds_producers[ds].is_empty()
+            && let Owner::Single(t) = wrapper_owner[ds]
+            && (t as usize) < num_old
+            && target_produces_parent_ds[t as usize]
+        {
+            for &c_u32 in &ds_children[ds] {
+                witness[c_u32 as usize].insert(t);
+            }
+        }
+    }
+
+    // 4b. Identify pure-wrapper transitive depsets with a unique direct private-root owner `t`
+    //     (e.g., `cc_library` `CcCompilationContext.headers` chains `hdr_ds_k = depset([k.h],
+    //     transitive=[hdr_ds_{k-1}])` consumed directly by `lib_k`'s private `in_ds_k` AND
+    //     referenced by downstream `hdr_ds_{k+1}`): cutting non-private parent edges `p -> ds`
+    //     and wiring proxy edges `t -> ds_active_tids[p]` prevents `O(N^2)` `file_targets`
+    //     while preserving 100% soundness and C++ header-pruning precision.
+    let mut is_priv_root_owner: Vec<Option<u32>> = vec![None; num_ds];
+    for ds in 0..num_ds {
+        if full_in_deg[ds] == 0
+            && ds_producers[ds].is_empty()
+            && let Owner::Single(t) = wrapper_owner[ds]
+        {
+            is_priv_root_owner[ds] = Some(t);
+        }
+    }
+    let mut ds_proxy: Vec<Option<u32>> = vec![None; num_ds];
+    for ds in 0..num_ds {
+        if !ds_producers[ds].is_empty() {
+            continue;
+        }
+        let mut uniq_owner = Owner::None;
+        for &t in &ds_active_tids[ds] {
+            uniq_owner = match uniq_owner {
+                Owner::None => Owner::Single(t),
+                Owner::Single(prev) if prev == t => Owner::Single(t),
+                _ => Owner::Multi,
+            };
+        }
+        let mut has_non_priv_parent = false;
+        for &parent in skr1.depset_to_parents.neighbors(ds) {
+            if (parent as usize) >= num_ds {
+                continue;
+            }
+            if let Some(t) = is_priv_root_owner[parent as usize] {
+                uniq_owner = match uniq_owner {
+                    Owner::None => Owner::Single(t),
+                    Owner::Single(prev) if prev == t => Owner::Single(t),
+                    _ => Owner::Multi,
+                };
+            } else {
+                has_non_priv_parent = true;
+            }
+        }
+        if has_non_priv_parent && let Owner::Single(t) = uniq_owner {
+            ds_proxy[ds] = Some(t);
+        }
+    }
+
+    // 5. Build active-propagation DAG with exact witness-cut and proxy-cut edges pruned.
+    let mut act_children: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
+    let mut act_in_deg = vec![0u32; num_ds];
+    let mut proxy_cut_edges: Vec<(usize, u32)> = Vec::new();
+    for parent in 0..num_ds {
+        let prods = &ds_producers[parent];
+        let p_priv_root = is_priv_root_owner[parent];
+        for &c_u32 in &ds_children[parent] {
+            let child = c_u32 as usize;
+            let witness_cut = !prods.is_empty()
+                && !witness[child].is_empty()
+                && prods.iter().any(|t| witness[child].contains(t));
+            if witness_cut {
+                continue;
+            }
+            if let Some(proxy_t) = ds_proxy[child]
+                && p_priv_root != Some(proxy_t)
+            {
+                proxy_cut_edges.push((parent, proxy_t));
+                continue;
+            }
+            act_children[parent].push(c_u32);
+            act_in_deg[child] += 1;
+        }
+    }
+
+    // 6. Top-down propagation of active targets along `act_children` (plus cyclic fallback).
+    propagate_depset_tids(&act_children, &mut act_in_deg, &mut ds_active_tids);
+
+    // 7. Top-down propagation of pruned/declared targets along UNCUT `ds_children` (no-op if empty).
+    if has_any_pruned {
+        let mut pru_in_deg = full_in_deg;
+        propagate_depset_tids(&ds_children, &mut pru_in_deg, &mut ds_pruned_tids);
+    }
+
+    // 8. Build sparse old-target-level active & pruned reverse-dep adjacency lists.
+    let mut old_active_rdeps: Vec<Vec<u32>> = vec![Vec::new(); num_old];
+    let mut old_pruned_rdeps: Vec<Vec<u32>> = vec![Vec::new(); num_old];
+    for (parent, proxy_t) in proxy_cut_edges {
+        let p_idx = proxy_t as usize;
+        if p_idx < num_old {
+            for &cons in &ds_active_tids[parent] {
+                if cons != proxy_t {
+                    old_active_rdeps[p_idx].push(cons);
+                }
+            }
+        }
+    }
+    for (art_id, prods) in art_producers.iter().enumerate() {
+        if prods.is_empty() {
+            continue;
+        }
+        let dss = skr1.art_to_depsets.neighbors(art_id);
+        if dss.is_empty() {
+            continue;
+        }
+        let mut act_consumers: Vec<u32> = Vec::new();
+        let mut pru_consumers: Vec<u32> = Vec::new();
+        for &ds in dss {
+            if (ds as usize) < num_ds {
+                act_consumers.extend_from_slice(&ds_active_tids[ds as usize]);
+                if has_any_pruned {
+                    pru_consumers.extend_from_slice(&ds_pruned_tids[ds as usize]);
+                }
+            }
+        }
+        act_consumers.sort_unstable();
+        act_consumers.dedup();
+        if has_any_pruned {
+            pru_consumers.sort_unstable();
+            pru_consumers.dedup();
+        }
+        for &prod in prods {
+            let p_idx = prod as usize;
+            for &cons in &act_consumers {
+                if cons != prod {
+                    old_active_rdeps[p_idx].push(cons);
+                }
+            }
+            if has_any_pruned {
+                for &cons in &pru_consumers {
+                    if cons != prod && act_consumers.binary_search(&cons).is_err() {
+                        old_pruned_rdeps[p_idx].push(cons);
+                    }
+                }
+            }
+        }
+    }
+    for row in &mut old_active_rdeps {
+        row.sort_unstable();
+        row.dedup();
+    }
+    for row in &mut old_pruned_rdeps {
+        row.sort_unstable();
+        row.dedup();
+    }
+
+    DepsetConsumers {
+        ds_active_tids,
+        ds_pruned_tids,
+        old_active_rdeps,
+        old_pruned_rdeps,
+    }
+}
+
+fn propagate_depset_tids(
+    children: &[Vec<u32>],
+    in_deg: &mut [u32],
+    ds_tids: &mut [Vec<u32>],
+) {
+    let mut q = VecDeque::new();
+    for (ds, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            q.push_back(ds);
+        }
+    }
+    while let Some(parent) = q.pop_front() {
+        if !children[parent].is_empty() && !ds_tids[parent].is_empty() {
+            let p_tids = ds_tids[parent].clone();
+            for &child_u32 in &children[parent] {
+                let child = child_u32 as usize;
+                ds_tids[child].extend_from_slice(&p_tids);
+                in_deg[child] -= 1;
+                if in_deg[child] == 0 {
+                    ds_tids[child].sort_unstable();
+                    ds_tids[child].dedup();
+                    q.push_back(child);
+                }
+            }
+        } else {
+            for &child_u32 in &children[parent] {
+                let child = child_u32 as usize;
+                in_deg[child] -= 1;
+                if in_deg[child] == 0 {
+                    ds_tids[child].sort_unstable();
+                    ds_tids[child].dedup();
+                    q.push_back(child);
+                }
+            }
+        }
+    }
+    // Fallback least-fixed-point propagation when `depset_to_parents` contains a cycle.
+    let cyclic_nodes: Vec<usize> = in_deg
+        .iter()
+        .enumerate()
+        .filter_map(|(ds, &deg)| (deg > 0).then_some(ds))
+        .collect();
+    if !cyclic_nodes.is_empty() {
+        for &ds in &cyclic_nodes {
+            ds_tids[ds].sort_unstable();
+            ds_tids[ds].dedup();
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &parent in &cyclic_nodes {
+                if ds_tids[parent].is_empty() {
+                    continue;
+                }
+                let p_tids = ds_tids[parent].clone();
+                for &child_u32 in &children[parent] {
+                    let child = child_u32 as usize;
+                    let old_len = ds_tids[child].len();
+                    ds_tids[child].extend_from_slice(&p_tids);
+                    ds_tids[child].sort_unstable();
+                    ds_tids[child].dedup();
+                    if ds_tids[child].len() != old_len {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Tgr1Index {
     /// Losslessly compiles an `SKR1` index into a collapsed `TGR1` target reverse graph,
     /// contracting all eliminated non-main-repo targets across every seed & edge (P0-3) and
@@ -130,131 +513,23 @@ impl Tgr1Index {
             row.dedup();
         }
 
-        // 3. Propagate DepSetOfFiles -> old target IDs (active and pruned separately) in O(V + E).
+        // 3 & 4. Sparse witness-cut `DepSetOfFiles` -> target propagation and file seed maps.
         let num_ds = skr1.dep_set_count as usize;
-        let mut ds_active_tids: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
-        let mut ds_pruned_tids: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
-        let mut ds_in_deg = vec![0u32; num_ds];
-        let mut ds_children: Vec<Vec<u32>> = vec![Vec::new(); num_ds];
-        for child in 0..num_ds {
-            for &parent in skr1.depset_to_parents.neighbors(child) {
-                if (parent as usize) < num_ds {
-                    ds_children[parent as usize].push(child as u32);
-                    ds_in_deg[child] += 1;
-                }
-            }
-            for &aid in skr1.depset_to_actions.neighbors(child) {
-                if let Some(act) = skr1.actions.get(aid as usize) {
-                    ds_active_tids[child].push(act.target_id);
-                }
-            }
-            for &aid in skr1.declared_depset_to_actions.neighbors(child) {
-                if let Some(act) = skr1.actions.get(aid as usize) {
-                    ds_pruned_tids[child].push(act.target_id);
-                }
-            }
-            ds_active_tids[child].sort_unstable();
-            ds_active_tids[child].dedup();
-            ds_pruned_tids[child].sort_unstable();
-            ds_pruned_tids[child].dedup();
-        }
-        // Top-down propagation along `parent -> child` so each depset inherits all parent action owners.
-        let mut q = VecDeque::new();
-        for (ds, &deg) in ds_in_deg.iter().enumerate() {
-            if deg == 0 {
-                q.push_back(ds);
-            }
-        }
-        while let Some(parent) = q.pop_front() {
-            let p_act = ds_active_tids[parent].clone();
-            let p_pru = ds_pruned_tids[parent].clone();
-            for &child_u32 in &ds_children[parent] {
-                let child = child_u32 as usize;
-                if !p_act.is_empty() {
-                    ds_active_tids[child].extend_from_slice(&p_act);
-                }
-                if !p_pru.is_empty() {
-                    ds_pruned_tids[child].extend_from_slice(&p_pru);
-                }
-                ds_in_deg[child] -= 1;
-                if ds_in_deg[child] == 0 {
-                    ds_active_tids[child].sort_unstable();
-                    ds_active_tids[child].dedup();
-                    ds_pruned_tids[child].sort_unstable();
-                    ds_pruned_tids[child].dedup();
-                    q.push_back(child);
-                }
-            }
-        }
-        // Fallback least-fixed-point propagation when `depset_to_parents` contains a cycle
-        // (Kahn leaves cyclic/downstream depsets with `ds_in_deg > 0`; without this, their
-        // parent action owners would be silently dropped and violate `SKR1 ⊆ TGR1`).
-        let cyclic_nodes: Vec<usize> = ds_in_deg
-            .iter()
-            .enumerate()
-            .filter_map(|(ds, &deg)| (deg > 0).then_some(ds))
-            .collect();
-        if !cyclic_nodes.is_empty() {
-            for &ds in &cyclic_nodes {
-                ds_active_tids[ds].sort_unstable();
-                ds_active_tids[ds].dedup();
-                ds_pruned_tids[ds].sort_unstable();
-                ds_pruned_tids[ds].dedup();
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &parent in &cyclic_nodes {
-                    if ds_active_tids[parent].is_empty() && ds_pruned_tids[parent].is_empty() {
-                        continue;
-                    }
-                    let p_act = ds_active_tids[parent].clone();
-                    let p_pru = ds_pruned_tids[parent].clone();
-                    for &child_u32 in &ds_children[parent] {
-                        let child = child_u32 as usize;
-                        let old_a = ds_active_tids[child].len();
-                        let old_p = ds_pruned_tids[child].len();
-                        if !p_act.is_empty() {
-                            ds_active_tids[child].extend_from_slice(&p_act);
-                            ds_active_tids[child].sort_unstable();
-                            ds_active_tids[child].dedup();
-                        }
-                        if !p_pru.is_empty() {
-                            ds_pruned_tids[child].extend_from_slice(&p_pru);
-                            ds_pruned_tids[child].sort_unstable();
-                            ds_pruned_tids[child].dedup();
-                        }
-                        if ds_active_tids[child].len() != old_a
-                            || ds_pruned_tids[child].len() != old_p
-                        {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
+        let DepsetConsumers {
+            ds_active_tids,
+            ds_pruned_tids,
+            old_active_rdeps,
+            old_pruned_rdeps,
+        } = compute_depset_consumers(skr1);
 
-        // 4. Build old-target-level active & pruned edges + artifact producer map.
-        let mut art_producers: Vec<Vec<u32>> = vec![Vec::new(); skr1.artifacts.len()];
-        for (aid, act) in skr1.actions.iter().enumerate() {
-            for &out_art in skr1.action_outputs.neighbors(aid) {
-                if (out_art as usize) < art_producers.len() {
-                    art_producers[out_art as usize].push(act.target_id);
-                }
-            }
-        }
-        for row in &mut art_producers {
-            row.sort_unstable();
-            row.dedup();
-        }
-
-        let mut old_active_rdeps: Vec<Vec<u32>> = vec![Vec::new(); num_old];
-        let mut old_pruned_rdeps: Vec<Vec<u32>> = vec![Vec::new(); num_old];
         let mut raw_file_active: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         let mut raw_file_pruned: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         let mut raw_tree_active: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
 
         for (art_id, art) in skr1.artifacts.iter().enumerate() {
+            if art.path.is_empty() {
+                continue;
+            }
             let mut act_consumers = BTreeSet::new();
             let mut pru_consumers = BTreeSet::new();
             for &ds in skr1.art_to_depsets.neighbors(art_id) {
@@ -263,105 +538,72 @@ impl Tgr1Index {
                     pru_consumers.extend(&ds_pruned_tids[ds as usize]);
                 }
             }
-            if !art_producers[art_id].is_empty() {
-                for &prod in &art_producers[art_id] {
-                    for &cons in &act_consumers {
-                        if cons != prod {
-                            old_active_rdeps[prod as usize].push(cons);
-                        }
-                    }
-                    for &cons in &pru_consumers {
-                        if cons != prod && !act_consumers.contains(&cons) {
-                            old_pruned_rdeps[prod as usize].push(cons);
-                        }
-                    }
+            if art.is_tree {
+                let norm = art.path.trim_end_matches('/').to_string();
+                // P0.7: Fold both active and pruned tree consumers so contraction is a
+                // sound superset of SKR1 under stale drift without extra CSR bloat.
+                if !act_consumers.is_empty() || !pru_consumers.is_empty() {
+                    let e = raw_tree_active.entry(norm).or_default();
+                    e.extend(&act_consumers);
+                    e.extend(&pru_consumers);
+                }
+            } else {
+                if !act_consumers.is_empty() {
+                    raw_file_active
+                        .entry(art.path.clone())
+                        .or_default()
+                        .extend(&act_consumers);
+                }
+                if !pru_consumers.is_empty() {
+                    raw_file_pruned
+                        .entry(art.path.clone())
+                        .or_default()
+                        .extend(pru_consumers.difference(&act_consumers).copied());
                 }
             }
-            if !art.path.is_empty() {
-                if art.is_tree {
-                    let norm = art.path.trim_end_matches('/').to_string();
-                    // P0.7: Fold both active and pruned tree consumers so contraction is a
-                    // sound superset of SKR1 under stale drift without extra CSR bloat.
-                    if !act_consumers.is_empty() || !pru_consumers.is_empty() {
-                        let e = raw_tree_active.entry(norm).or_default();
-                        e.extend(&act_consumers);
-                        e.extend(&pru_consumers);
-                    }
-                } else {
-                    if !act_consumers.is_empty() {
-                        raw_file_active
-                            .entry(art.path.clone())
-                            .or_default()
-                            .extend(&act_consumers);
-                    }
-                    if !pru_consumers.is_empty() {
-                        raw_file_pruned
-                            .entry(art.path.clone())
-                            .or_default()
-                            .extend(pru_consumers.difference(&act_consumers).copied());
-                    }
-                }
-            }
-        }
-        for row in &mut old_active_rdeps {
-            row.sort_unstable();
-            row.dedup();
-        }
-        for row in &mut old_pruned_rdeps {
-            row.sort_unstable();
-            row.dedup();
         }
 
-        // 5. P0-3: Contract eliminated non-main targets to their first retained main-repo successors.
-        let contract_old_to_new = |old_tid: u32, allow_pruned: bool| -> (Vec<u32>, Vec<u32>) {
-            if let Some(nid) = old_to_new[old_tid as usize] {
+        // 5. P0-3: Memoized contraction of eliminated non-main targets to their first retained
+        //    main-repo successors (`O(V_ext + E_ext)` total via reverse-topological DP + cyclic
+        //    fallback, avoiding `O(V_ext^2)` on deep external chains `@@ext_0 -> ... -> @@ext_k`).
+        let contract_active = contract_eliminated_dag(&old_active_rdeps, &old_to_new);
+        let contract_all = if old_pruned_rdeps.iter().all(Vec::is_empty) {
+            None
+        } else {
+            let mut merged: Vec<Vec<u32>> = vec![Vec::new(); num_old];
+            for u in 0..num_old {
+                if old_to_new[u].is_none() {
+                    let row = &mut merged[u];
+                    row.extend_from_slice(&old_active_rdeps[u]);
+                    row.extend_from_slice(&old_pruned_rdeps[u]);
+                    row.sort_unstable();
+                    row.dedup();
+                }
+            }
+            Some(contract_eliminated_dag(&merged, &old_to_new))
+        };
+        let contract_old_to_new = |old_tid: u32| -> (Vec<u32>, Vec<u32>) {
+            let idx = old_tid as usize;
+            if let Some(nid) = old_to_new[idx] {
                 return (vec![nid], Vec::new());
             }
-            let mut ret_active = BTreeSet::new();
-            let mut ret_pruned = BTreeSet::new();
-            let mut seen_a = FxHashSet::default();
-            let mut q_a = VecDeque::new();
-            seen_a.insert(old_tid);
-            q_a.push_back(old_tid);
-            while let Some(u) = q_a.pop_front() {
-                for &v in &old_active_rdeps[u as usize] {
-                    if let Some(nid) = old_to_new[v as usize] {
-                        ret_active.insert(nid);
-                    } else if seen_a.insert(v) {
-                        q_a.push_back(v);
-                    }
-                }
-            }
-            if allow_pruned {
-                let mut seen_p = FxHashSet::default();
-                let mut q_p = VecDeque::new();
-                seen_p.insert(old_tid);
-                q_p.push_back(old_tid);
-                while let Some(u) = q_p.pop_front() {
-                    for &v in old_active_rdeps[u as usize]
-                        .iter()
-                        .chain(old_pruned_rdeps[u as usize].iter())
-                    {
-                        if let Some(nid) = old_to_new[v as usize] {
-                            if !ret_active.contains(&nid) {
-                                ret_pruned.insert(nid);
-                            }
-                        } else if seen_p.insert(v) {
-                            q_p.push_back(v);
-                        }
-                    }
-                }
-            }
-            (
-                ret_active.into_iter().collect(),
-                ret_pruned.into_iter().collect(),
-            )
+            let ra = contract_active[idx].clone();
+            let rp = if let Some(ref all_map) = contract_all {
+                all_map[idx]
+                    .iter()
+                    .copied()
+                    .filter(|nid| ra.binary_search(nid).is_err())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (ra, rp)
         };
 
         // Propagate `TGR1_TARGET_DISCOVERS_INPUTS` across eliminated external/non-main targets
         // so stale-drift uncovered-overlay guards and `!has_include_roots` seeding stay sound.
         for old_tid in old_discovers_tids {
-            let (ra, rp) = contract_old_to_new(old_tid, true);
+            let (ra, rp) = contract_old_to_new(old_tid);
             for nid in ra.into_iter().chain(rp) {
                 targets[nid as usize].flags |= TGR1_TARGET_DISCOVERS_INPUTS;
             }
@@ -374,7 +616,7 @@ impl Tgr1Index {
                 continue;
             };
             for &old_v in &old_active_rdeps[old_u] {
-                let (ra, rp) = contract_old_to_new(old_v, true);
+                let (ra, rp) = contract_old_to_new(old_v);
                 for r in ra {
                     if r != new_u {
                         target_rdeps_adj[new_u as usize].push(r);
@@ -387,7 +629,7 @@ impl Tgr1Index {
                 }
             }
             for &old_v in &old_pruned_rdeps[old_u] {
-                let (ra, rp) = contract_old_to_new(old_v, true);
+                let (ra, rp) = contract_old_to_new(old_v);
                 for r in ra.into_iter().chain(rp) {
                     if r != new_u {
                         pruned_rdeps_adj[new_u as usize].push(r);
@@ -410,7 +652,7 @@ impl Tgr1Index {
         let mut pruned_files_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for (path, old_set) in raw_file_active {
             for old_t in old_set {
-                let (ra, rp) = contract_old_to_new(old_t, true);
+                let (ra, rp) = contract_old_to_new(old_t);
                 if !ra.is_empty() {
                     files_map.entry(path.clone()).or_default().extend(ra);
                 }
@@ -421,7 +663,7 @@ impl Tgr1Index {
         }
         for (path, old_set) in raw_file_pruned {
             for old_t in old_set {
-                let (ra, rp) = contract_old_to_new(old_t, true);
+                let (ra, rp) = contract_old_to_new(old_t);
                 let all: Vec<u32> = ra.into_iter().chain(rp).collect();
                 if !all.is_empty() {
                     pruned_files_map
@@ -447,7 +689,7 @@ impl Tgr1Index {
                 }
             }
             for &ot in skr1.file_dep_targets.neighbors(i) {
-                let (ra, rp) = contract_old_to_new(ot, true);
+                let (ra, rp) = contract_old_to_new(ot);
                 for r in ra.into_iter().chain(rp) {
                     // Lossless dedup: `eval_raw` already seeds every target in `entry.0` via `pkg_targets`.
                     if !entry.0.contains(&targets[r as usize].pkg_id) {
@@ -470,7 +712,7 @@ impl Tgr1Index {
                 }
             }
             for &ot in skr1.listing_dir_targets.neighbors(i) {
-                let (ra, rp) = contract_old_to_new(ot, true);
+                let (ra, rp) = contract_old_to_new(ot);
                 for r in ra.into_iter().chain(rp) {
                     if !e.0.contains(&targets[r as usize].pkg_id) {
                         e.1.insert(r);
@@ -482,14 +724,14 @@ impl Tgr1Index {
             let norm = dir.trim_end_matches('/').to_string();
             let e = dirs_map.entry(norm).or_default();
             for &ot in skr1.include_root_targets.neighbors(i) {
-                let (ra, rp) = contract_old_to_new(ot, true);
+                let (ra, rp) = contract_old_to_new(ot);
                 e.2.extend(ra.into_iter().chain(rp));
             }
         }
         for (dir, old_set) in raw_tree_active {
             let e = dirs_map.entry(dir).or_default();
             for ot in old_set {
-                let (ra, rp) = contract_old_to_new(ot, true);
+                let (ra, rp) = contract_old_to_new(ot);
                 e.3.extend(ra.into_iter().chain(rp));
             }
         }
@@ -498,7 +740,7 @@ impl Tgr1Index {
         for (i, repo) in skr1.ext_repo_names.iter().enumerate() {
             let e = ext_map.entry(repo.clone()).or_default();
             for &ot in skr1.ext_repo_targets.neighbors(i) {
-                let (ra, rp) = contract_old_to_new(ot, true);
+                let (ra, rp) = contract_old_to_new(ot);
                 e.extend(ra.into_iter().chain(rp));
             }
         }
@@ -588,4 +830,94 @@ fn map_to_csr(map: BTreeMap<String, BTreeSet<u32>>) -> (Vec<String>, Csr) {
         adj.push(v.into_iter().collect());
     }
     (keys, Csr::from_adj(&adj))
+}
+
+/// Computes, for every eliminated node `u` (`old_to_new[u].is_none()`), the sorted set of first
+/// retained (`old_to_new[v].is_some()`) successors reachable from `u` along `edges` in
+/// `O(V_ext + E_ext)` time via reverse-topological DP with a least-fixed-point cycle fallback.
+fn contract_eliminated_dag(edges: &[Vec<u32>], old_to_new: &[Option<u32>]) -> Vec<Vec<u32>> {
+    let n = edges.len();
+    let mut reached: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut rev_elim: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut out_deg = vec![0u32; n];
+
+    for u in 0..n {
+        if old_to_new[u].is_some() {
+            continue;
+        }
+        for &v in &edges[u] {
+            let vi = v as usize;
+            if vi >= n {
+                continue;
+            }
+            if let Some(nid) = old_to_new[vi] {
+                reached[u].push(nid);
+            } else if vi != u {
+                rev_elim[vi].push(u as u32);
+                out_deg[u] += 1;
+            }
+        }
+        reached[u].sort_unstable();
+        reached[u].dedup();
+    }
+
+    let mut q = VecDeque::new();
+    for u in 0..n {
+        if old_to_new[u].is_none() && out_deg[u] == 0 {
+            q.push_back(u);
+        }
+    }
+    while let Some(v) = q.pop_front() {
+        let v_reach = if !rev_elim[v].is_empty() && !reached[v].is_empty() {
+            Some(reached[v].clone())
+        } else {
+            None
+        };
+        for &u_u32 in &rev_elim[v] {
+            let u = u_u32 as usize;
+            if let Some(ref vr) = v_reach {
+                reached[u].extend_from_slice(vr);
+            }
+            out_deg[u] -= 1;
+            if out_deg[u] == 0 {
+                reached[u].sort_unstable();
+                reached[u].dedup();
+                q.push_back(u);
+            }
+        }
+    }
+
+    // Cycle fallback for any eliminated SCC with remaining `out_deg > 0`.
+    let cyclic: Vec<usize> = (0..n)
+        .filter(|&u| old_to_new[u].is_none() && out_deg[u] > 0)
+        .collect();
+    if !cyclic.is_empty() {
+        for &u in &cyclic {
+            reached[u].sort_unstable();
+            reached[u].dedup();
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &u in &cyclic {
+                let old_len = reached[u].len();
+                let mut add = Vec::new();
+                for &v in &edges[u] {
+                    let vi = v as usize;
+                    if vi < n && old_to_new[vi].is_none() && !reached[vi].is_empty() {
+                        add.extend_from_slice(&reached[vi]);
+                    }
+                }
+                if !add.is_empty() {
+                    reached[u].extend_from_slice(&add);
+                    reached[u].sort_unstable();
+                    reached[u].dedup();
+                    if reached[u].len() != old_len {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    reached
 }
