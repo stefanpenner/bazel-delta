@@ -696,3 +696,68 @@ ext = module_extension(implementation = _ext)
     let fresh = bazel_delta::baseline::ReverseIndex::read_from_path(&fresh_path).unwrap().index;
     assert_eq!(fresh.baseline_sha(), c2, "rebuilt index must advance baseline_sha to C2");
 }
+
+/// Real-Bazel regression witness: multi-platform repos contain unreferenced `manual` targets
+/// with impossible/foreign `exec_compatible_with` alongside explicitly queried `manual` suites
+/// (`//... + //:matrix`). Default `index-skr1` must skip the unreferenced `manual` target and
+/// still index the explicit `manual` suite's members.
+#[test]
+fn index_skr1_skips_incompatible_unreferenced_manual_targets_while_keeping_explicit_manual_suite() {
+    if Command::new("bazel").arg("--version").output().is_err() {
+        return;
+    }
+    let ws = TestWorkspace::new();
+    let _guard = common::BazelShutdownGuard::new(ws.path());
+    ws.write(
+        "MODULE.bazel",
+        "module(name = \"manual_compat\")\nbazel_dep(name = \"platforms\", version = \"1.0.0\")\n",
+    );
+    ws.write(
+        "t.bzl",
+        r##"def _t_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(out, "#!/bin/sh\nexit 0\n", is_executable = True)
+    return [DefaultInfo(executable = out)]
+my_test = rule(implementation = _t_impl, test = True)
+"##,
+    );
+    ws.write(
+        "BUILD.bazel",
+        r#"load(":t.bzl", "my_test")
+genrule(name = "ok", outs = ["ok.txt"], cmd = "echo hi > $@")
+genrule(
+    name = "bad_manual",
+    outs = ["bad.txt"],
+    cmd = "echo bad > $@",
+    exec_compatible_with = ["@platforms//os:windows", "@platforms//os:macos"],
+    tags = ["manual"],
+)
+my_test(name = "manual_suite_member", tags = ["manual"])
+test_suite(name = "matrix", tests = [":manual_suite_member"], tags = ["manual"])
+"#,
+    );
+    ws.write(".gitignore", "bazel-*\nMODULE.bazel.lock\n");
+    ws.commit_all("c0");
+
+    let out_dir = TempDir::new().unwrap();
+    let out_idx = out_dir.path().join("idx.tgr1");
+    let out = ws.run_delta(&[
+        "index-skr1",
+        "-w",
+        ws.path().to_str().unwrap(),
+        "--query",
+        "//... + //:matrix",
+        "--bazel-arg=--lockfile_mode=off",
+        "--output",
+        out_idx.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "default index-skr1 must succeed with incompatible manual targets:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rev = bazel_delta::baseline::ReverseIndex::read_from_path(&out_idx).unwrap();
+    assert!(rev.index.target_id("//:ok").is_some());
+    assert!(rev.index.target_id("//:manual_suite_member").is_some());
+    assert!(rev.index.has_suite("//:matrix"));
+}

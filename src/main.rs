@@ -358,9 +358,9 @@ struct IndexSkr1Args {
     #[arg(long, value_enum, default_value_t = IndexFormatArg::Tgr1)]
     format: IndexFormatArg,
 
-    /// Graph extraction engine (`cquery` direct target graph by default; `aquery` for action-level
-    /// contraction or `--with-declared-overlay`).
-    #[arg(long, value_enum, default_value_t = IndexEngineArg::Cquery)]
+    /// Graph extraction engine (`aquery` by default for full multi-platform `manual` target
+    /// compatibility; `cquery` for direct target-graph indexing without action streaming).
+    #[arg(long, value_enum, default_value_t = IndexEngineArg::Aquery)]
     engine: IndexEngineArg,
 
     /// Zstd-compress the output (`rdeps.skr1.zst`).
