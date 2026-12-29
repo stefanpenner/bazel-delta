@@ -134,6 +134,14 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
             cmd.arg("cquery")
                 .arg("--noshow_progress")
                 .arg("--output=streamed_proto");
+            if opts.metadata_only {
+                cmd.arg("--noproto:default_values")
+                    .arg("--noproto:locations")
+                    .arg("--noproto:instantiation_stack")
+                    .arg("--noproto:definition_stack")
+                    .arg("--noproto:include_starlark_rule_env")
+                    .arg("--proto:output_rule_attrs=tags,actual,tests,includes");
+            }
             if let Some(plat) = &opts.platforms {
                 cmd.arg(format!("--platforms={plat}"));
             }
@@ -174,7 +182,14 @@ fn query_build_graph_once(opts: &BazelQueryOptions) -> Result<BuildGraph> {
                     }
                 }
                 QueryMode::Cquery => {
-                    BuildGraph::from_streamed_cquery(&mut StreamedCqueryReader::new(out), root)?
+                    if opts.metadata_only {
+                        BuildGraph::from_streamed_cquery_metadata_only(
+                            &mut StreamedCqueryReader::new(out),
+                            root,
+                        )?
+                    } else {
+                        BuildGraph::from_streamed_cquery(&mut StreamedCqueryReader::new(out), root)?
+                    }
                 }
             })
         })?;

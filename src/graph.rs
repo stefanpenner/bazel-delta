@@ -169,6 +169,24 @@ impl BuildGraph {
         reader: &mut StreamedCqueryReader<R>,
         workspace_root: Option<&std::path::Path>,
     ) -> io::Result<Self> {
+        Self::from_streamed_cquery_with_options(reader, workspace_root, false)
+    }
+
+    /// Lightweight variant of `from_streamed_cquery` for direct `cquery -> TGR1` indexing: skips
+    /// computing rule/file `intrinsic_hash` digests while retaining `configured_rule_input`,
+    /// `rule_class`, `tags`, `SourceFile` symlink resolution, and reverse edges.
+    pub fn from_streamed_cquery_metadata_only<R: BufRead>(
+        reader: &mut StreamedCqueryReader<R>,
+        workspace_root: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::from_streamed_cquery_with_options(reader, workspace_root, true)
+    }
+
+    fn from_streamed_cquery_with_options<R: BufRead>(
+        reader: &mut StreamedCqueryReader<R>,
+        workspace_root: Option<&std::path::Path>,
+        skip_intrinsic_hash: bool,
+    ) -> io::Result<Self> {
         let mut graph = Self::with_capacity(4096);
         let mut configs: FxHashMap<u32, Configuration> = FxHashMap::default();
         let mut pending_targets: Vec<crate::proto::ConfiguredTarget> = Vec::new();
@@ -206,12 +224,13 @@ impl BuildGraph {
                 .and_then(|id| configs.get(&id))
                 .or(ct.configuration.as_ref());
             if let Some(target) = ct.target {
-                graph.ingest_configured_target_with_configs(
+                graph.ingest_configured_target_with_options(
                     target,
                     cfg_ref,
                     None,
                     Some(&configs),
                     workspace_root,
+                    skip_intrinsic_hash,
                 );
             }
         }
@@ -432,12 +451,38 @@ impl BuildGraph {
         all_configs: Option<&FxHashMap<u32, Configuration>>,
         workspace_root: Option<&std::path::Path>,
     ) {
+        self.ingest_configured_target_with_options(
+            target,
+            cfg,
+            fallback_checksum,
+            all_configs,
+            workspace_root,
+            false,
+        );
+    }
+
+    fn ingest_configured_target_with_options(
+        &mut self,
+        target: Target,
+        cfg: Option<&Configuration>,
+        fallback_checksum: Option<&str>,
+        all_configs: Option<&FxHashMap<u32, Configuration>>,
+        workspace_root: Option<&std::path::Path>,
+        skip_intrinsic_hash: bool,
+    ) {
         if target.r#type.unwrap_or(0) == target_type::RULE {
             if let Some(rule) = target.rule {
-                self.ingest_rule(rule, true, cfg, fallback_checksum, all_configs, false);
+                self.ingest_rule(
+                    rule,
+                    true,
+                    cfg,
+                    fallback_checksum,
+                    all_configs,
+                    skip_intrinsic_hash,
+                );
             }
         } else {
-            self.ingest_target(target, workspace_root);
+            self.ingest_target_with_options(target, workspace_root, skip_intrinsic_hash);
         }
     }
 

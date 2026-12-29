@@ -74,6 +74,14 @@ enum IndexFormatArg {
     Skr1,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum IndexEngineArg {
+    /// Direct `bazel cquery` -> `TGR1` target graph (declared-complete, no action contraction).
+    Cquery,
+    /// Legacy `bazel aquery` -> `SKR1` -> `TGR1` action-graph contraction.
+    Aquery,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CacheKeyKind {
     Snapshot,
@@ -350,6 +358,11 @@ struct IndexSkr1Args {
     #[arg(long, value_enum, default_value_t = IndexFormatArg::Tgr1)]
     format: IndexFormatArg,
 
+    /// Graph extraction engine (`cquery` direct target graph by default; `aquery` for action-level
+    /// contraction or `--with-declared-overlay`).
+    #[arg(long, value_enum, default_value_t = IndexEngineArg::Cquery)]
+    engine: IndexEngineArg,
+
     /// Zstd-compress the output (`rdeps.skr1.zst`).
     #[arg(long)]
     compress: bool,
@@ -374,6 +387,16 @@ struct IndexSkr1Args {
     /// allowlist reuse (defaults to `--output` or the active `--cache-dir` branch baseline).
     #[arg(long = "previous")]
     previous: Option<PathBuf>,
+
+    /// Check the allowlist reuse gate only without running Bazel or writing files (exit 0 when
+    /// reusable, non-zero when a rebuild is required).
+    #[arg(long = "check-reuse-only")]
+    check_reuse_only: bool,
+
+    /// Optional Git commit/tree ref to evaluate in `--check-reuse-only` mode (reads Git ODB
+    /// directly without requiring the ref to be checked out cleanly in the working tree).
+    #[arg(long = "head")]
+    head: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -864,16 +887,68 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         no_query_meta,
         bazel_args,
         format,
+        engine,
         compress,
         tree_sha,
         require_clean_attribution,
         force_rebuild,
         previous,
+        check_reuse_only,
+        head,
     } = args;
     let t0 = Instant::now();
     if flags_hash.trim().is_empty() {
         anyhow::bail!("--flags-hash must not be empty");
     }
+    if head.is_some() && !check_reuse_only {
+        anyhow::bail!("--head is only supported with --check-reuse-only");
+    }
+    let effective_flags_hash =
+        index_flags_fingerprint_for_workspace(&workspace_path, &flags_hash, &bazel_args);
+    let effective_cache_dir: Option<PathBuf> = if let Some(ref dir) = cache_dir {
+        Some(dir.clone())
+    } else if output.is_none() {
+        Some(
+            cli_diff::discover_mq_cache_dir(&workspace_path)
+                .unwrap_or_else(|| workspace_path.join(".git/mq/cache")),
+        )
+    } else {
+        None
+    };
+
+    if check_reuse_only {
+        let target_oid = if let Some(ref h) = head {
+            let resolved = resolve_git_object(&workspace_path, h)
+                .ok_or_else(|| anyhow::anyhow!("cannot resolve --head `{h}` in Git ODB"))?;
+            if tree_sha { resolved.tree_oid } else { resolved.oid }
+        } else {
+            capture_clean_attribution(&workspace_path, tree_sha).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "allowlist reuse check failed: workspace `{}` is dirty, sparse, or non-Git",
+                    workspace_path.display()
+                )
+            })?
+        };
+        let reused = try_reuse_previous_tgr1(
+            &workspace_path,
+            &target_oid,
+            &effective_flags_hash,
+            &query,
+            no_query_meta,
+            &branch,
+            compress,
+            previous.as_deref(),
+            output.as_deref(),
+            effective_cache_dir.as_deref(),
+            true,
+            t0,
+        )?;
+        if reused {
+            return Ok(());
+        }
+        anyhow::bail!("allowlist reuse check requires a full index rebuild");
+    }
+
     let pre_attr = capture_clean_attribution(&workspace_path, tree_sha);
     if require_clean_attribution && pre_attr.is_none() {
         anyhow::bail!(
@@ -890,21 +965,6 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         );
         String::new()
     };
-    // Derive deterministic fingerprint from config-affecting `--bazel-arg` flags
-    // (and nested Git workspace prefix, if any) when `--flags-hash` was left at `"default"`.
-    let effective_flags_hash =
-        index_flags_fingerprint_for_workspace(&workspace_path, &flags_hash, &bazel_args);
-
-    let effective_cache_dir: Option<PathBuf> = if let Some(ref dir) = cache_dir {
-        Some(dir.clone())
-    } else if output.is_none() {
-        Some(
-            cli_diff::discover_mq_cache_dir(&workspace_path)
-                .unwrap_or_else(|| workspace_path.join(".git/mq/cache")),
-        )
-    } else {
-        None
-    };
 
     if !force_rebuild
         && let Some(ref current_oid) = pre_attr
@@ -919,96 +979,146 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
             previous.as_deref(),
             output.as_deref(),
             effective_cache_dir.as_deref(),
+            false,
             t0,
         )?
     {
         return Ok(());
     }
-    // Include transitive external action intermediaries (`deps(query)`) so
-    // `main -> external -> main` action chains are preserved and contracted cleanly by TGR1.
-    let aquery_expr = if query.contains("deps(") || query.contains("filter(") {
+
+    let effective_engine = if with_declared_overlay {
+        IndexEngineArg::Aquery
+    } else {
+        engine
+    };
+    let deps_expr = if query.contains("deps(") || query.contains("filter(") {
         query.clone()
     } else {
         format!("deps({query})")
     };
-    // When `--with-declared-overlay` is NOT separating pruned vs declared inputs, pass
-    // `--include_pruned_inputs` on the single `aquery` pass so `FEAT_DECLARED_OVERLAY`
-    // is guaranteed at zero extra Bazel cost (unblocking stale-drift widening).
-    let mut aquery_idx = query_action_index(
-        &bazel_path,
-        &workspace_path,
-        &aquery_expr,
-        !with_declared_overlay,
-        &bazel_args,
-        &baseline_sha,
-        &effective_flags_hash,
-    )?;
-    if with_declared_overlay {
-        let declared = query_action_index(
-            &bazel_path,
-            &workspace_path,
-            &aquery_expr,
-            true,
-            &bazel_args,
-            &baseline_sha,
-            &effective_flags_hash,
-        )?;
-        aquery_idx.attach_declared_overlay(&declared);
-    }
-    let query_graph = if no_query_meta {
-        None
-    } else {
-        let q_expr = if query.contains("//...") && !query.contains("//...:*") {
-            query.replace("//...", "//...:*")
-        } else {
-            query.clone()
-        };
-        let query_flags: Vec<String> = bazel_args
-            .iter()
-            .filter(|f| {
-                f.starts_with("--lockfile_mode")
-                    || f.starts_with("--repo_env")
-                    || f.starts_with("--override_module")
-                    || f.starts_with("--enable_bzlmod")
-                    || f.starts_with("--noenable_bzlmod")
-                    || f.starts_with("--deleted_packages")
-                    || f.starts_with("--package_path")
-                    || f.starts_with("--incompatible_")
-                    || f.starts_with("--noincompatible_")
-            })
-            .cloned()
-            .collect();
-        let qopts = BazelQueryOptions {
-            bazel_bin: bazel_path.clone(),
-            workspace_path: workspace_path.clone(),
-            query_expression: q_expr,
-            mode: QueryMode::Query,
-            command_flags: query_flags,
-            metadata_only: true,
-            ..Default::default()
-        };
-        Some(query_build_graph(&qopts)?)
+    let query_flags: Vec<String> = bazel_args
+        .iter()
+        .filter(|f| {
+            f.starts_with("--lockfile_mode")
+                || f.starts_with("--repo_env")
+                || f.starts_with("--override_module")
+                || f.starts_with("--enable_bzlmod")
+                || f.starts_with("--noenable_bzlmod")
+                || f.starts_with("--deleted_packages")
+                || f.starts_with("--package_path")
+                || f.starts_with("--incompatible_")
+                || f.starts_with("--noincompatible_")
+        })
+        .cloned()
+        .collect();
+
+    let tgr1 = match effective_engine {
+        IndexEngineArg::Cquery => {
+            let cquery_opts = BazelQueryOptions {
+                bazel_bin: bazel_path.clone(),
+                workspace_path: workspace_path.clone(),
+                query_expression: deps_expr,
+                mode: QueryMode::Cquery,
+                command_flags: bazel_args.clone(),
+                metadata_only: true,
+                ..Default::default()
+            };
+            let cquery_graph = query_build_graph(&cquery_opts)?;
+            let buildfiles_graph = if no_query_meta {
+                None
+            } else {
+                let bf_opts = BazelQueryOptions {
+                    bazel_bin: bazel_path.clone(),
+                    workspace_path: workspace_path.clone(),
+                    query_expression: format!("buildfiles({query})"),
+                    mode: QueryMode::Query,
+                    command_flags: query_flags,
+                    metadata_only: true,
+                    ..Default::default()
+                };
+                Some(query_build_graph(&bf_opts)?)
+            };
+            let verified_sha =
+                verify_clean_attribution_stable(&workspace_path, pre_attr.as_deref(), tree_sha);
+            if require_clean_attribution
+                && (verified_sha.is_empty()
+                    || cquery_graph.partial_keep_going
+                    || buildfiles_graph.as_ref().is_some_and(|g| g.partial_keep_going))
+            {
+                anyhow::bail!(
+                    "--require-clean-attribution failed after indexing: workspace became dirty, moved HEAD, or query was partial"
+                );
+            }
+            Tgr1Index::from_cquery_graph(
+                &cquery_graph,
+                buildfiles_graph.as_ref(),
+                Some(&workspace_path),
+                verified_sha,
+                effective_flags_hash,
+                is_workspace_complete_query(&query),
+            )
+        }
+        IndexEngineArg::Aquery => {
+            let mut aquery_idx = query_action_index(
+                &bazel_path,
+                &workspace_path,
+                &deps_expr,
+                !with_declared_overlay,
+                &bazel_args,
+                &baseline_sha,
+                &effective_flags_hash,
+            )?;
+            if with_declared_overlay {
+                let declared = query_action_index(
+                    &bazel_path,
+                    &workspace_path,
+                    &deps_expr,
+                    true,
+                    &bazel_args,
+                    &baseline_sha,
+                    &effective_flags_hash,
+                )?;
+                aquery_idx.attach_declared_overlay(&declared);
+            }
+            let query_graph = if no_query_meta {
+                None
+            } else {
+                let q_expr = if query.contains("//...") && !query.contains("//...:*") {
+                    query.replace("//...", "//...:*")
+                } else {
+                    query.clone()
+                };
+                let qopts = BazelQueryOptions {
+                    bazel_bin: bazel_path.clone(),
+                    workspace_path: workspace_path.clone(),
+                    query_expression: q_expr,
+                    mode: QueryMode::Query,
+                    command_flags: query_flags,
+                    metadata_only: true,
+                    ..Default::default()
+                };
+                Some(query_build_graph(&qopts)?)
+            };
+            let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
+            skr1.baseline_sha =
+                verify_clean_attribution_stable(&workspace_path, pre_attr.as_deref(), tree_sha);
+            if require_clean_attribution
+                && (skr1.baseline_sha.is_empty()
+                    || query_graph.as_ref().is_some_and(|g| g.partial_keep_going))
+            {
+                anyhow::bail!(
+                    "--require-clean-attribution failed after indexing: workspace became dirty, moved HEAD, or query was partial"
+                );
+            }
+            if is_workspace_complete_query(&query) {
+                skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
+            }
+            Tgr1Index::from_skr1(&skr1)
+        }
     };
-    let mut skr1 = Skr1Index::from_action_index(&aquery_idx, query_graph.as_ref());
-    // Re-verify HEAD and cleanliness/non-sparseness AFTER Bazel finishes so persistent mid-build
-    // edits or checkout moves refuse clean attribution.
-    skr1.baseline_sha =
-        verify_clean_attribution_stable(&workspace_path, pre_attr.as_deref(), tree_sha);
-    if require_clean_attribution
-        && (skr1.baseline_sha.is_empty()
-            || query_graph.as_ref().is_some_and(|g| g.partial_keep_going))
-    {
-        anyhow::bail!(
-            "--require-clean-attribution failed after indexing: workspace became dirty, moved HEAD, or query was partial"
-        );
-    }
-    if is_workspace_complete_query(&query) {
-        skr1.feature_flags |= FEAT_WORKSPACE_COMPLETE;
-    }
     if matches!(format, IndexFormatArg::Skr1) {
         tracing::warn!("--format skr1 is retired; writing TGR1 v1 index instead");
     }
-    let tgr1 = Tgr1Index::from_skr1(&skr1);
     if let Some(ref out_path) = output {
         write_tgr1_atomic(&tgr1, out_path, compress)?;
         println!("{}", out_path.display());
@@ -1018,6 +1128,7 @@ fn run_index_skr1(args: IndexSkr1Args) -> Result<()> {
         println!("{}", published.display());
     }
     info!(
+        engine = ?effective_engine,
         targets = tgr1.targets().len(),
         rdeps_edges = tgr1.target_rdeps().edges.len(),
         files = tgr1.file_paths().len(),
@@ -1040,6 +1151,7 @@ fn try_reuse_previous_tgr1(
     previous: Option<&Path>,
     output: Option<&Path>,
     effective_cache_dir: Option<&Path>,
+    check_only: bool,
     t0: Instant,
 ) -> Result<bool> {
     let cand_path = if let Some(prev_arg) = previous {
@@ -1116,14 +1228,26 @@ fn try_reuse_previous_tgr1(
     };
 
     let seeds = discover_global_seeds(workspace_path);
+    let mut extra_globs = seeds.posix_paths;
     // Require `MODULE.bazel.lock` to be tracked in Git at `current_obj.oid` (not an untracked
-    // `.gitignore`d leftover) whenever `MODULE.bazel` is present.
-    let lockfile_proven = if workspace_path.join("MODULE.bazel").is_file() {
-        seeds.lockfile_proven
-            && matches!(
-                read_file_at_ref(workspace_path, &current_obj.oid, "MODULE.bazel.lock"),
-                Ok(Some(ref bytes)) if BzlmodDigests::try_from_lockfile_bytes(bytes).is_ok()
-            )
+    // `.gitignore`d leftover) whenever `MODULE.bazel` exists at `current_obj.oid`.
+    let has_module_at_oid = matches!(
+        read_file_at_ref(workspace_path, &current_obj.oid, "MODULE.bazel"),
+        Ok(Some(_))
+    );
+    let lockfile_proven = if has_module_at_oid {
+        match read_file_at_ref(workspace_path, &current_obj.oid, "MODULE.bazel.lock") {
+            Ok(Some(bytes)) => match BzlmodDigests::try_from_lockfile_bytes(&bytes) {
+                Ok(digests) => {
+                    for p in digests.recorded_file_paths {
+                        extra_globs.push(p);
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        }
     } else {
         true
     };
@@ -1134,33 +1258,37 @@ fn try_reuse_previous_tgr1(
         require_query_meta: !no_query_meta,
         lockfile_proven,
         drift,
-        extra_full_globs: &seeds.posix_paths,
+        extra_full_globs: &extra_globs,
     });
 
     match decision {
         Tgr1ReuseDecision::ExactHit | Tgr1ReuseDecision::AllowlistSkip { .. } => {
-            let cand_canon = std::fs::canonicalize(&cand_path).ok();
-            if let Some(out_path) = output {
-                let same_file = cand_canon.is_some()
-                    && std::fs::canonicalize(out_path).ok() == cand_canon;
-                if !same_file {
-                    write_tgr1_atomic(&prev.index, out_path, compress)?;
+            if check_only {
+                println!("{}", cand_path.display());
+            } else {
+                let cand_canon = std::fs::canonicalize(&cand_path).ok();
+                if let Some(out_path) = output {
+                    let same_file = cand_canon.is_some()
+                        && std::fs::canonicalize(out_path).ok() == cand_canon;
+                    if !same_file {
+                        write_tgr1_atomic(&prev.index, out_path, compress)?;
+                    }
+                    println!("{}", out_path.display());
                 }
-                println!("{}", out_path.display());
-            }
-            if let Some(dir) = effective_cache_dir {
-                let existing_latest =
-                    resolve_latest_baseline_for_branch(dir, branch, effective_flags_hash);
-                let already_active = cand_canon.is_some()
-                    && existing_latest
-                        .as_deref()
-                        .and_then(|p| std::fs::canonicalize(p).ok())
-                        == cand_canon;
-                if already_active {
-                    println!("{}", cand_path.display());
-                } else {
-                    let published = publish_baseline_tgr1(dir, branch, &prev.index, compress)?;
-                    println!("{}", published.display());
+                if let Some(dir) = effective_cache_dir {
+                    let existing_latest =
+                        resolve_latest_baseline_for_branch(dir, branch, effective_flags_hash);
+                    let already_active = cand_canon.is_some()
+                        && existing_latest
+                            .as_deref()
+                            .and_then(|p| std::fs::canonicalize(p).ok())
+                            == cand_canon;
+                    if already_active {
+                        println!("{}", cand_path.display());
+                    } else {
+                        let published = publish_baseline_tgr1(dir, branch, &prev.index, compress)?;
+                        println!("{}", published.display());
+                    }
                 }
             }
             info!(

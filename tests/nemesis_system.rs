@@ -343,6 +343,8 @@ fn n04_n05_n18_provenance_dirty_workspace_flags_and_multi_baseline() {
     let dirty_out_path = fake_dir.path().join("dirty.tgr1");
     let idx_cmd = ws.run_delta(&[
         "index-skr1",
+        "--engine",
+        "aquery",
         "--workspacePath",
         ws.path().to_str().unwrap(),
         "--bazelPath",
@@ -1125,6 +1127,8 @@ fn r3_try_import_missing_symlink_bzl_subtraction_query_and_rdeps_build() {
     let sub_out = fake_sub_dir.path().join("sub.tgr1");
     let idx_res = rws.run_delta(&[
         "index-skr1",
+        "--engine",
+        "aquery",
         "--workspacePath",
         rws.path().to_str().unwrap(),
         "--bazelPath",
@@ -1317,6 +1321,8 @@ fn r4_symlinks_nested_lockfile_module_include_bazelrc_comments_args_and_relative
         let bad_idx = fake_dir.path().join("bad.tgr1");
         let out_noart = ws.run_delta(&[
             "index-skr1",
+            "--engine",
+            "aquery",
             "--workspacePath",
             ws.path().to_str().unwrap(),
             "--bazelPath",
@@ -1332,6 +1338,8 @@ fn r4_symlinks_nested_lockfile_module_include_bazelrc_comments_args_and_relative
         let cfg_idx = fake_dir.path().join("cfg.tgr1");
         let out_cfg = ws.run_delta(&[
             "index-skr1",
+            "--engine",
+            "aquery",
             "--workspacePath",
             ws.path().to_str().unwrap(),
             "--bazelPath",

@@ -6,6 +6,7 @@ pub mod baseline;
 pub mod bazel;
 pub mod bzlmod;
 pub mod cache;
+pub mod cquery_index;
 pub mod fs_atomic;
 pub mod git;
 pub mod glob;

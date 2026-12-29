@@ -1720,6 +1720,8 @@ fn ax_aquery_05_deps_external_action_intermediaries_preserved() {
         let out = Command::new(bazel_delta_bin())
             .args([
                 "index-skr1",
+                "--engine",
+                "aquery",
                 "--workspacePath",
                 ws.to_str().unwrap(),
                 "--bazelPath",
@@ -2077,6 +2079,8 @@ fn ax_cfg_01_order_sensitive_bazel_arg_fingerprinting() {
             let mut cmd = Command::new(bazel_delta_bin());
             cmd.args([
                 "index-skr1",
+                "--engine",
+                "aquery",
                 "--workspacePath",
                 ws.to_str().unwrap(),
                 "--bazelPath",
@@ -2428,6 +2432,8 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
             let mut cmd = Command::new(bazel_delta_bin());
             cmd.args([
                 "index-skr1",
+                "--engine",
+                "aquery",
                 "--workspacePath",
                 ws.to_str().unwrap(),
                 "--bazelPath",
@@ -2482,6 +2488,26 @@ fn ax_cfg_05_index_skr1_allowlist_reuse_gate_soundness() {
             "--force-rebuild must bypass reuse and invoke Bazel"
         );
         let _ = fs::remove_file(&forbid_marker);
+
+        // 3c. `--check-reuse-only --head <sha>` succeeds even from a dirty worktree (0 Bazel calls)
+        //     and returns non-zero without invoking Bazel when reuse is rejected.
+        write_rel(ws, "untracked_dirty.tmp", b"dirty\n");
+        let check_ok = run_idx(&forbid_bazel, false, &["--check-reuse-only", "--head", &c1]);
+        assert!(
+            check_ok.status.success() && !forbid_marker.exists(),
+            "--check-reuse-only --head must succeed from dirty worktree without calling Bazel: {}",
+            String::from_utf8_lossy(&check_ok.stderr)
+        );
+        let check_bad_flags = run_idx(
+            &forbid_bazel,
+            false,
+            &["--check-reuse-only", "--head", &c1, "--flags-hash", "other"],
+        );
+        assert!(
+            !check_bad_flags.status.success() && !forbid_marker.exists(),
+            "--check-reuse-only must fail without spawning Bazel when flags mismatch"
+        );
+        let _ = fs::remove_file(ws.join("untracked_dirty.tmp"));
 
         // Downstream diff --skr1 at C1 -> C1_pr must resolve //p:lib with 0 Bazel calls!
         write_rel(ws, "p/a.rs", b"pub fn a() -> i32 { 3 }\n");
